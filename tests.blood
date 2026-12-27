@@ -1,0 +1,306 @@
+namespace ffmpeg_blood.tests
+
+priv fn has_arg(args: Vec<str>, needle: str) -> bool {
+    for a in args {
+        if a == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "planner upgrades x264 and aac to zero-copy videotoolbox" {
+    let p = ffmpeg_blood.planner.build_plan(
+        [
+            "-y", "-i", "in.mp4", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "out.mp4",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p.rewritten
+    assert p.hw_pool
+    assert p.can_fallback
+    assert has_arg(p.args, "videotoolbox_vld")
+    assert has_arg(p.args, "h264_videotoolbox")
+    assert has_arg(p.args, "aac_at")
+    assert arg_after(p.args, "-q:v") == .Some("72")
+    assert !has_arg(p.args, "-preset")
+    assert !has_arg(p.args, "-pix_fmt")
+}
+
+test "planner reorders fps before scale_vt with bt709 and drops auto_scale_0 triggers" {
+    let p = ffmpeg_blood.planner.build_plan(
+        [
+            "-y", "-i", "in.mp4", "-vf", "scale=960:540:flags=lanczos,fps=30",
+            "-c:v", "libx264", "-crf", "24", "-colorspace", "bt709",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-an", "out.mp4",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p.hw_pool
+    assert has_arg(p.args, "videotoolbox_vld")
+    assert arg_after(p.args, "-vf") == .Some("fps=30,scale_vt=960:540:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709")
+    assert !has_arg(p.args, "-colorspace")
+    assert !has_arg(p.args, "-color_primaries")
+    assert !has_arg(p.args, "-color_trc")
+}
+
+test "planner rewrites transpose and yadif into zero-copy vt filters" {
+    let p = ffmpeg_blood.planner.build_plan(
+        [
+            "-y", "-i", "in.mov", "-vf", "yadif,transpose=1,scale=720:1280,fps=30",
+            "-c:v", "libx264", "-crf", "20", "-an", "out.mp4",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p.hw_pool
+    assert has_arg(p.args, "videotoolbox_vld")
+    assert arg_after(p.args, "-vf") == .Some("fps=30,yadif_videotoolbox,transpose_vt=dir=clock,scale_vt=720:1280")
+}
+
+test "planner upgrades x265 with hvc1 tag and prores to videotoolbox" {
+    let p = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mov", "-c:v", "libx265", "-crf", "22", "-an", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p.hw_pool
+    assert has_arg(p.args, "hevc_videotoolbox")
+    assert arg_after(p.args, "-tag:v") == .Some("hvc1")
+
+    let pr = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "prores_ks", "-an", "out.mov"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert pr.hw_pool
+    assert has_arg(pr.args, "prores_videotoolbox")
+    assert !has_arg(pr.args, "-prio_speed")
+}
+
+test "planner supports nvenc backend cross-machine" {
+    let p = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-preset", "slow", "-crf", "21", "-an", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.Nvenc,
+    )
+    assert p.rewritten
+    assert p.hw_pool
+    assert arg_after(p.args, "-hwaccel") == .Some("cuda")
+    assert arg_after(p.args, "-c:v") == .Some("h264_nvenc")
+    assert arg_after(p.args, "-preset") == .Some("p5")
+    assert arg_after(p.args, "-cq") == .Some("21")
+}
+
+test "planner respects x264_params, lossless, 10bit, and stdout guards" {
+    let p1 = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-x264-params", "keyint=60", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert !p1.hw_pool
+    assert has_arg(p1.args, "libx264")
+
+    let p2 = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-crf", "0", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert !p2.hw_pool
+    assert has_arg(p2.args, "libx264")
+
+    let p3 = ffmpeg_blood.planner.build_plan(
+        [
+            "-i", "in.mp4", "-vf", "select='eq(n,0)',showinfo,scale=320:180:force_original_aspect_ratio=decrease",
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert !p3.hw_pool
+    assert !p3.can_fallback
+    // Image extraction avoids GPU->CPU readback overhead
+    assert !has_arg(p3.args, "-hwaccel")
+    assert !has_arg(p3.args, "videotoolbox_vld")
+    assert has_arg(p3.args, "-filter_threads")
+}
+
+test "planner detects pure faststart remux and ignores trimmed copy" {
+    let fs = ffmpeg_blood.planner.detect_faststart_remux(
+        ["-y", "-i", "in.mp4", "-c", "copy", "-movflags", "+faststart", "out.mp4"],
+    )
+    assert fs.is_some()
+
+    let trimmed = ffmpeg_blood.planner.detect_faststart_remux(
+        ["-y", "-ss", "2", "-i", "in.mp4", "-c", "copy", "-movflags", "+faststart", "out.mp4"],
+    )
+    assert trimmed.is_none()
+
+    let same_path = ffmpeg_blood.planner.detect_faststart_remux(
+        ["-y", "-i", "in.mp4", "-c", "copy", "-movflags", "+faststart", "in.mp4"],
+    )
+    assert same_path.is_none()
+}
+
+test "mp4_faststart relocates moov before mdat and shifts stco offsets" {
+    // Build a minimal valid MP4 with ftyp (16B) + mdat (16B) + moov (stco pointing to mdat payload @24)
+    let stco = std.bytes.Bytes.new()
+    stco.push_u32_be(20u32) // size
+    stco.push_str("stco")
+    stco.push_u32_be(0u32)  // version/flags
+    stco.push_u32_be(1u32)  // entry_count = 1
+    stco.push_u32_be(24u32) // original chunk offset = 16 (ftyp) + 8 (mdat hdr)
+
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_u32_be((8u64 + stco.len()).to_u32())
+    stbl.push_str("stbl")
+    stbl.push_bytes(stco.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    minf.push_u32_be((8u64 + stbl.len()).to_u32())
+    minf.push_str("minf")
+    minf.push_bytes(stbl.view_of())
+
+    let mdia = std.bytes.Bytes.new()
+    mdia.push_u32_be((8u64 + minf.len()).to_u32())
+    mdia.push_str("mdia")
+    mdia.push_bytes(minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be((8u64 + mdia.len()).to_u32())
+    trak.push_str("trak")
+    trak.push_bytes(mdia.view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_u32_be((8u64 + trak.len()).to_u32())
+    moov.push_str("moov")
+    moov.push_bytes(trak.view_of())
+    let moov_len = moov.len()
+
+    let file = std.bytes.Bytes.new()
+    // ftyp (16 bytes)
+    file.push_u32_be(16u32)
+    file.push_str("ftyp")
+    file.push_str("isom")
+    file.push_u32_be(0u32)
+    // mdat (16 bytes)
+    file.push_u32_be(16u32)
+    file.push_str("mdat")
+    file.push_str("PAYLOAD!")
+    // moov at end
+    file.push_bytes(moov.view_of())
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_faststart_")?
+        defer dir.close()?
+        let in_path = std.path.join(dir.path(), "slow.mp4")
+        let out_path = std.path.join(dir.path(), "fast.mp4")
+        std.sys.Fs.write(in_path, std.bytes.Bytes.into_vec(move file))?
+
+        let ok = ffmpeg_blood.mp4_faststart.run_faststart_remux(in_path, out_path, true)
+        assert ok
+
+        let out_bytes = std.sys.Fs.read(out_path)?
+        // Top-level order must now be ftyp @0, moov @16, mdat @(16+moov_len)
+        let v = out_bytes.view_of()
+        assert v[4u64] == 102u8 && v[5u64] == 116u8 // ft
+        assert v[20u64] == 109u8 && v[21u64] == 111u8 && v[22u64] == 111u8 && v[23u64] == 118u8 // moov
+        let mdat_off = 16u64 + moov_len
+        assert v[mdat_off + 4u64] == 109u8 && v[mdat_off + 5u64] == 100u8 // md
+
+        // Shifted stco entry (last 4 bytes of moov) must equal 24 + moov_len
+        let stco_entry_pos = 16u64 + moov_len - 4u64
+        let shifted = ((v[stco_entry_pos].to_u64()) << 24u64)
+            | ((v[stco_entry_pos + 1u64].to_u64()) << 16u64)
+            | ((v[stco_entry_pos + 2u64].to_u64()) << 8u64)
+            | v[stco_entry_pos + 3u64].to_u64()
+        assert shifted == 24u64 + moov_len
+    }
+}
+
+test "probe_native parses ffprobe CLI flags and formats PNG + WAV natively" {
+    let q_json = ffmpeg_blood.probe_native.parse_ffprobe_args(
+        ["-v", "error", "-show_format", "-show_streams", "-of", "json", "clip.mp4"],
+    )
+    assert q_json.is_some()
+
+    let q_packets = ffmpeg_blood.probe_native.parse_ffprobe_args(
+        ["-v", "error", "-show_entries", "packet=pts_time,pos,flags", "-of", "csv=p=0", "clip.mp4"],
+    )
+    assert q_packets.is_none()
+
+    assert ffmpeg_blood.probe_native.format_duration_us(10000000u64) == "10.000000"
+    assert ffmpeg_blood.probe_native.format_duration_us(1505000u64) == "1.505000"
+
+    // Minimal valid 1280x720 RGBA PNG header (33 bytes)
+    let png = std.bytes.Bytes.new()
+    png.push_byte(137u8)
+    png.push_str("PNG")
+    png.push_byte(13u8)
+    png.push_byte(10u8)
+    png.push_byte(26u8)
+    png.push_byte(10u8)
+    png.push_u32_be(13u32)
+    png.push_str("IHDR")
+    png.push_u32_be(1280u32)
+    png.push_u32_be(720u32)
+    png.push_byte(8u8) // bit depth
+    png.push_byte(6u8) // RGBA
+    png.push_byte(0u8)
+    png.push_byte(0u8)
+    png.push_byte(0u8)
+    png.push_u32_be(0u32) // CRC placeholder
+
+    // Minimal 1-second 48kHz stereo 16-bit PCM WAV header
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(192036u32)
+    wav.push_str("WAVE")
+    wav.push_str("fmt ")
+    wav.push_u32_le(16u32)
+    wav.push_u16_le(1u16)      // PCM
+    wav.push_u16_le(2u16)      // stereo
+    wav.push_u32_le(48000u32)  // sample rate
+    wav.push_u32_le(192000u32) // byte rate
+    wav.push_u16_le(4u16)      // block align
+    wav.push_u16_le(16u16)     // bits per sample
+    wav.push_str("data")
+    wav.push_u32_le(192000u32) // 1.000000 s
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_probe_")?
+        defer dir.close()?
+        let png_path = std.path.join(dir.path(), "frame.png")
+        let wav_path = std.path.join(dir.path(), "tone.wav")
+        std.sys.Fs.write(png_path, std.bytes.Bytes.into_vec(move png))?
+        std.sys.Fs.write(wav_path, std.bytes.Bytes.into_vec(move wav))?
+
+        let .Some(pinfo) = ffmpeg_blood.probe_native.inspect_file(png_path) else { assert false }
+        assert pinfo.streams.len() == 1u64
+        assert pinfo.streams[0u64].codec_name == "png"
+        assert pinfo.streams[0u64].width == 1280u64
+        assert pinfo.streams[0u64].height == 720u64
+        assert pinfo.streams[0u64].pix_fmt == "rgba"
+
+        let .Some(winfo) = ffmpeg_blood.probe_native.inspect_file(wav_path) else { assert false }
+        assert winfo.format_name == "wav"
+        assert winfo.duration_us == 1000000u64
+        assert winfo.streams[0u64].codec_name == "pcm_s16le"
+        assert winfo.streams[0u64].sample_rate == 48000u64
+        assert winfo.streams[0u64].channels == 2u64
+
+        let .Some(q) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-v", "error", "-show_entries", "format=duration:stream=codec_name,width,height", "-of", "json", png_path],
+        ) else { assert false }
+        let json_bytes = ffmpeg_blood.probe_native.format_probe_output(pinfo, q)
+        let json_str = json_bytes.to_str()?
+        assert json_str.contains("\"codec_name\": \"png\"")
+        assert json_str.contains("\"width\": 1280")
+        assert json_str.contains("\"height\": 720")
+    }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "ffmpeg_blood"
+    version: "0.1.0"
+    entry: "ffmpeg_blood.main"
+    ffi: Ffi {
+        symbols: ["fb_*"]
+        common: Link {
+            c_sources: ["c/sys_shim.c"]
+            c_flags: ["-O3"]
+        }
+    }
+}

@@ -1,0 +1,301 @@
+namespace ffmpeg_blood
+
+pub const VERSION: str = "0.1.0"
+pub const REPO_URL: str = "https://github.com/adityuhkapoor/ffmpeg-blood"
+
+priv fn env_flag(primary: str, legacy: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        if v == "1" { return true }
+    }
+    if !legacy.is_empty() {
+        if std.sys.Env.var(legacy) is .Some(v) {
+            if v == "1" { return true }
+        }
+    }
+    false
+}
+
+priv fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let parsed = try {
+            std.num.parse_u64(v)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fallback
+        }
+        if parsed > 0u64 { return parsed }
+    }
+    fallback
+}
+
+priv fn discover_real_binary(env_name: str, tool_name: str) -> str needs { std.sys.Env, ffmpeg_blood.sys_native.NativeSys } {
+    if std.sys.Env.var(env_name) is .Some(p) {
+        if !p.is_empty() {
+            return p
+        }
+    }
+    let candidates: Vec<str> = [
+        "/opt/homebrew/bin/$tool_name",
+        "/usr/local/bin/$tool_name",
+        "/usr/bin/$tool_name",
+    ]
+    for cand in candidates {
+        if ffmpeg_blood.sys_native.is_executable(cand) {
+            return cand.clone()
+        }
+    }
+    tool_name.clone()
+}
+
+priv fn invoked_as_ffprobe() -> bool needs { std.sys.Env } {
+    let argv0_opt = std.os.argv0_bytes()
+    let .Some(b) = argv0_opt else { return false }
+    let s = std.text.from_utf8_lossy(b.view_of())
+    let lower = ffmpeg_blood.planner.to_ascii_lower(s)
+    lower.ends_with("ffprobe") || lower.ends_with("ffprobe.exe") || lower.ends_with("ffprobe-blood")
+}
+
+priv fn write_stderr_quiet(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blood.sys_native.Backend)
+    needs { std.sys.Stdio, std.sys.Process, ffmpeg_blood.sys_native.NativeSys }
+    fails { std.sys.IoError }
+{
+    let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "unknown" }
+    let hw_slots = ffmpeg_blood.sys_native.NativeSys.adaptive_slots(8u64)
+    let cpu_slots = ffmpeg_blood.sys_native.NativeSys.adaptive_slots(3u64)
+    let cpus = ffmpeg_blood.sys_native.NativeSys.cpu_count()
+    let bname = ffmpeg_blood.sys_native.backend_name(backend)
+    let msg = "ffmpeg-blood v$VERSION (Blood 0.0.24)\n"
+    msg.push("repo: $REPO_URL\n")
+    msg.push("binary: $self_bin\n")
+    msg.push("backend: $bname (cpus=$cpus)\n")
+    msg.push("real_ffmpeg: $real_ffmpeg\n")
+    msg.push("real_ffprobe: $real_ffprobe\n")
+    msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG) | native-mp4-faststart (-c copy -movflags +faststart)\n")
+    msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1\n")
+    std.sys.Stdio.write_out(msg)?
+}
+
+priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ffmpeg_blood.sys_native.NativeSys }
+{
+    let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
+
+    if passthrough || no_fastpath || args.is_empty() {
+        return ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
+    }
+
+    let timer = std.time.Timer.start()
+    if ffmpeg_blood.probe_native.parse_ffprobe_args(args) is .Some(query) {
+        if ffmpeg_blood.probe_native.inspect_file(query.path) is .Some(info) {
+            let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
+            let ok = try {
+                std.sys.Stdio.write_out(out.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=native-probe elapsed_us=$us")
+                }
+                return 0i32
+            }
+        }
+    }
+
+    if trace {
+        std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=fallback-exec real=$real_ffprobe")
+    }
+    ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
+}
+
+priv fn resolve_backend(force_sw: bool) -> ffmpeg_blood.sys_native.Backend
+    needs { std.sys.Env, ffmpeg_blood.sys_native.NativeSys }
+{
+    if force_sw {
+        return ffmpeg_blood.sys_native.Backend.Software
+    }
+    if std.sys.Env.var("FFMPEG_BLOOD_BACKEND") is .Some(ov) {
+        if ffmpeg_blood.sys_native.parse_backend_override(ov) is .Some(b) {
+            return b
+        }
+    }
+    ffmpeg_blood.sys_native.detect_backend()
+}
+
+priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys }
+{
+    let real_ffmpeg = discover_real_binary("FFMPEG_REAL", "ffmpeg")
+    let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
+    let force_sw = env_flag("FFMPEG_BLOOD_SW", "FFMPEG_SW")
+    let backend = resolve_backend(force_sw)
+
+    if args.len() == 1u64 && (args[0u64] == "--ffmpeg-blood-info" || args[0u64] == "--apple-silicon-info") {
+        let ok = try {
+            print_self_info(real_ffmpeg, real_ffprobe, backend)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return if ok { 0i32 } else { 1i32 }
+    }
+
+    // Explicit multi-call probe mode: `ffmpeg-blood --probe ...`
+    if args.len() >= 1u64 && args[0u64] == "--probe" {
+        let rest: Vec<str> = []
+        let pi: u64 = 1u64
+        while pi < args.len() {
+            rest.push(args[pi].clone())
+            pi = pi + 1u64
+        }
+        return run_ffprobe_mode(rest, trace, passthrough, no_fastpath)
+    }
+
+    let has_info = false
+    for a in args {
+        if ffmpeg_blood.planner.is_info_flag(a) {
+            has_info = true
+        }
+    }
+    if passthrough || args.is_empty() || has_info {
+        return ffmpeg_blood.sys_native.exec_in_place(real_ffmpeg, args)
+    }
+
+    let plan = ffmpeg_blood.planner.build_plan(args, backend)
+
+    // Native pure-Blood `+faststart` MP4 remux fast-path (zero subprocess spawn!).
+    if !no_fastpath {
+        if plan.faststart_remux is .Some(remux) {
+            let timer = std.time.Timer.start()
+            if ffmpeg_blood.mp4_faststart.run_faststart_remux(remux.input, remux.output, remux.overwrite) {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-faststart elapsed_us=$us in=${remux.input} out=${remux.output}")
+                }
+                return 0i32
+            }
+        }
+    }
+
+    ffmpeg_blood.sys_native.NativeSys.install_signal_forwarders()
+
+    let fg = env_flag("FFMPEG_BLOOD_FG", "FFMPEG_FG")
+    let already_held = env_flag("FFMPEG_BLOOD_HELD", "")
+
+    if trace {
+        let pool_label = if plan.hw_pool { "ffmpeg-hw" } else { "ffmpeg-cpu" }
+        let bname = ffmpeg_blood.sys_native.backend_name(plan.backend)
+        let joined = std.text.join(plan.args, " ")
+        std.sys.Stdio.eprintln("[ffmpeg-blood] backend=$bname pool=$pool_label rewritten=${plan.rewritten} fallback=${plan.can_fallback} args=[$joined]")
+    }
+
+    if plan.streaming {
+        let res = ffmpeg_blood.sys_native.spawn_and_wait(
+            real_ffmpeg,
+            plan.args,
+            ffmpeg_blood.sys_native.SpawnConfig {
+                nice: if fg { .None } else { .Some(12i32) },
+                capture_stderr: false,
+            },
+        )
+        return res.code
+    }
+
+    let hw_slots_base = env_u64_or("FFMPEG_HW_SLOTS", 8u64)
+    let cpu_slots_base = env_u64_or("FFMPEG_CPU_SLOTS", 3u64)
+
+    let pool_name = if plan.hw_pool { "ffmpeg-hw" } else { "ffmpeg-cpu" }
+    let base_slots = if plan.hw_pool { hw_slots_base } else { cpu_slots_base }
+    // On Apple Silicon, nice >= 10 pushes threads onto E-cores; keep HW Media Engine feeder
+    // threads at nice=0 (near-zero CPU usage) and background CPU jobs polite at nice=5.
+    let nice_opt: Option<i32> = if fg || plan.hw_pool { .None } else { .Some(5i32) }
+
+    let guard: Option<ffmpeg_blood.sys_native.SlotGuard> = if fg || already_held {
+        .None
+    } else {
+        let eff_slots = ffmpeg_blood.sys_native.NativeSys.adaptive_slots(base_slots)
+        ffmpeg_blood.sys_native.acquire_slot(pool_name, eff_slots)
+    }
+
+    let res = ffmpeg_blood.sys_native.spawn_and_wait(
+        real_ffmpeg,
+        plan.args,
+        ffmpeg_blood.sys_native.SpawnConfig {
+            nice: nice_opt,
+            capture_stderr: plan.can_fallback,
+        },
+    )
+
+    match guard {
+        .Some(g) => g.release(),
+        .None => {}
+    }
+
+    if res.code == 0i32 {
+        if !res.stderr.is_empty() {
+            let _ = write_stderr_quiet(res.stderr.view_of())
+        }
+        return 0i32
+    }
+
+    if plan.can_fallback {
+        if trace {
+            std.sys.Stdio.eprintln("[ffmpeg-blood] HW exited ${res.code}; retrying transparently with original SW args")
+        }
+        let sw_guard: Option<ffmpeg_blood.sys_native.SlotGuard> = if fg || already_held {
+            .None
+        } else {
+            let eff_cpu = ffmpeg_blood.sys_native.NativeSys.adaptive_slots(cpu_slots_base)
+            ffmpeg_blood.sys_native.acquire_slot("ffmpeg-cpu", eff_cpu)
+        }
+        let sw_plan = ffmpeg_blood.planner.build_plan(args, ffmpeg_blood.sys_native.Backend.Software)
+        let sw_res = ffmpeg_blood.sys_native.spawn_and_wait(
+            real_ffmpeg,
+            sw_plan.args,
+            ffmpeg_blood.sys_native.SpawnConfig {
+                nice: if fg { .None } else { .Some(5i32) },
+                capture_stderr: false,
+            },
+        )
+        match sw_guard {
+            .Some(sg) => sg.release(),
+            .None => {}
+        }
+        return sw_res.code
+    }
+
+    if !res.stderr.is_empty() {
+        let _ = write_stderr_quiet(res.stderr.view_of())
+    }
+    res.code
+}
+
+pub fn main() {
+    provide { std.sys.Host, ffmpeg_blood.sys_native.NativeSys } {
+        let args = std.os.args()
+        let trace = env_flag("FFMPEG_BLOOD_TRACE", "FFMPEG_DEBUG")
+        let passthrough = env_flag("FFMPEG_BLOOD_PASSTHROUGH", "FFMPEG_RAW")
+        let no_fastpath = env_flag("FFMPEG_BLOOD_NO_FASTPATH", "")
+
+        let code = if invoked_as_ffprobe() {
+            run_ffprobe_mode(args, trace, passthrough, no_fastpath)
+        } else {
+            run_ffmpeg_mode(args, trace, passthrough, no_fastpath)
+        }
+        if code != 0i32 {
+            let exit_u8: u8 = if code < 0i32 { 1u8 } else { (code & 255i32).to_u8() }
+            std.sys.Process.exit(exit_u8)
+        }
+    }
+}

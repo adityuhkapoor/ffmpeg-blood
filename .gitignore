@@ -1,0 +1,12 @@
+.blood/
+.DS_Store
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/ffmpeg_blood
+/ffmpeg-blood
+/ffprobe-blood

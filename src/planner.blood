@@ -1,0 +1,861 @@
+namespace ffmpeg_blood.planner
+
+pub fn is_info_flag(arg: str) -> bool {
+    arg == "-version"
+        || arg == "-buildconf"
+        || arg == "-formats"
+        || arg == "-muxers"
+        || arg == "-demuxers"
+        || arg == "-devices"
+        || arg == "-codecs"
+        || arg == "-decoders"
+        || arg == "-encoders"
+        || arg == "-bsfs"
+        || arg == "-protocols"
+        || arg == "-filters"
+        || arg == "-pix_fmts"
+        || arg == "-layouts"
+        || arg == "-sample_fmts"
+        || arg == "-dispositions"
+        || arg == "-colors"
+        || arg == "-hwaccels"
+        || arg == "-L"
+        || arg == "-license"
+        || arg == "-h"
+        || arg == "-?"
+        || arg == "-help"
+        || arg == "--help"
+}
+
+pub fn is_no_arg_flag(arg: str) -> bool {
+    arg == "-y"
+        || arg == "-n"
+        || arg == "-an"
+        || arg == "-vn"
+        || arg == "-sn"
+        || arg == "-dn"
+        || arg == "-nostdin"
+        || arg == "-stdin"
+        || arg == "-nostats"
+        || arg == "-stats"
+        || arg == "-hide_banner"
+        || arg == "-re"
+        || arg == "-report"
+        || arg == "-benchmark"
+        || arg == "-benchmark_all"
+        || arg == "-copyts"
+        || arg == "-start_at_zero"
+        || arg == "-shortest"
+        || arg == "-accurate_seek"
+        || arg == "-noaccurate_seek"
+        || arg == "-ignore_unknown"
+        || arg == "-copy_unknown"
+        || arg == "-fix_sub_duration"
+        || arg == "-intra"
+        || arg == "-recast_media"
+        || arg == "-xerror"
+        || arg == "-abort_on"
+        || arg == "-dump"
+        || arg == "-hex"
+        || arg == "-psnr"
+        || arg == "-qphist"
+        || arg == "-override_ffserver"
+        || arg == "-autoscale"
+        || arg == "-noautoscale"
+        || arg == "-bitexact"
+}
+
+pub fn is_streaming_arg(arg: str) -> bool {
+    arg == "pipe:0"
+        || arg == "pipe:1"
+        || arg.starts_with("rtsp://")
+        || arg.starts_with("rtmp://")
+        || arg.starts_with("udp://")
+        || arg.starts_with("srt://")
+        || arg == "avfoundation"
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_hw_decodable_path(path: str) -> bool {
+    if path == "-" || path.starts_with("pipe:") || path.contains("%") {
+        return false
+    }
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".m4v")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".m2ts")
+        || lower.ends_with(".webm")
+}
+
+pub fn is_image_output_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+}
+
+pub fn is_mp4_like_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".m4v")
+}
+
+pub fn is_hw_decodable_format(fmt: Option<str>) -> bool {
+    match fmt {
+        .None => true,
+        .Some(f) => {
+            let l = to_ascii_lower(f)
+            l == "mp4" || l == "mov" || l == "matroska" || l == "mpegts" || l == "webm"
+        }
+    }
+}
+
+pub fn map_crf_to_vt_q(crf_str: str) -> u64 {
+    let crf: f64 = try { std.num.parse_f64(crf_str)? } catch { std.Malformed { .. } => 20.0 }
+    if crf <= 15.0 {
+        78u64
+    } else if crf <= 17.0 {
+        72u64
+    } else if crf <= 19.0 {
+        68u64
+    } else if crf <= 21.0 {
+        64u64
+    } else if crf <= 23.0 {
+        58u64
+    } else if crf <= 26.0 {
+        54u64
+    } else {
+        48u64
+    }
+}
+
+pub fn map_preset_to_nvenc(preset: str) -> str {
+    let p = to_ascii_lower(preset)
+    if p == "ultrafast" || p == "superfast" {
+        "p1"
+    } else if p == "veryfast" {
+        "p2"
+    } else if p == "faster" {
+        "p3"
+    } else if p == "fast" || p == "medium" {
+        "p4"
+    } else if p == "slow" {
+        "p5"
+    } else if p == "slower" {
+        "p6"
+    } else if p == "veryslow" {
+        "p7"
+    } else {
+        "p4"
+    }
+}
+
+priv fn is_simple_fps_value(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 47u8 // 0-9 . /
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn parse_f64_or(s: str, fb: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fb }
+}
+
+priv fn map_transpose_dir(val: str) -> Option<str> {
+    if val == "0" || val == "cclock_flip" {
+        .Some("cclock_flip")
+    } else if val == "1" || val == "clock" {
+        .Some("clock")
+    } else if val == "2" || val == "cclock" {
+        .Some("cclock")
+    } else if val == "3" || val == "clock_flip" {
+        .Some("clock_flip")
+    } else {
+        .None
+    }
+}
+
+/// Try to rewrite a simple `-vf` chain (`fps=N`, even numeric `scale=W:H(:flags=...)`,
+/// `transpose=0..3`, and `yadif`) into a zero-copy VideoToolbox/Metal hardware filter chain
+/// for `videotoolbox_vld` frames.
+/// Emits `fps=` BEFORE `yadif_videotoolbox` / `scale_vt` / `transpose_vt` so the GPU processes
+/// only kept frames (e.g., 2x less GPU work on 60->30fps downscales).
+pub fn try_rewrite_vf_to_vt(vf: str, bt709: bool) -> Option<str> {
+    let fps_parts: Vec<str> = []
+    let gpu_parts: Vec<str> = []
+    let raw_parts = vf.split(",")
+    for raw_part in raw_parts {
+        let part = raw_part.trim()
+        if part.is_empty() {
+            continue
+        }
+        if part.starts_with("fps=") {
+            let rest = part[4u64..part.len()]
+            if is_simple_fps_value(rest) {
+                fps_parts.push(part.clone())
+                continue
+            }
+            return .None
+        }
+        if part.starts_with("scale=") {
+            let rest = part[6u64..part.len()].clone()
+            let segs = rest.split(":")
+            if segs.len() < 2u64 {
+                return .None
+            }
+            let .Some(w) = parse_u64_opt(segs[0u64]) else { return .None }
+            let .Some(h) = parse_u64_opt(segs[1u64]) else { return .None }
+            if w < 16u64 || h < 16u64 || (w % 2u64) != 0u64 || (h % 2u64) != 0u64 {
+                return .None
+            }
+            let si: u64 = 2u64
+            while si < segs.len() {
+                if !segs[si].starts_with("flags=") {
+                    return .None
+                }
+                si = si + 1u64
+            }
+            let vt = if bt709 {
+                "scale_vt=$w:$h:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
+            } else {
+                "scale_vt=$w:$h"
+            }
+            gpu_parts.push(move vt)
+            continue
+        }
+        if part.starts_with("transpose=") {
+            let rest = part[10u64..part.len()]
+            let .Some(dir) = map_transpose_dir(rest) else { return .None }
+            gpu_parts.push("transpose_vt=dir=$dir")
+            continue
+        }
+        if part == "yadif" || part == "yadif=0" || part == "yadif=mode=0" {
+            gpu_parts.push("yadif_videotoolbox")
+            continue
+        }
+        return .None
+    }
+
+    let out: Vec<str> = []
+    for p in move fps_parts {
+        out.push(move p)
+    }
+    for p in move gpu_parts {
+        out.push(move p)
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(out, ","))
+    }
+}
+
+pub struct InputEntry {
+    pub idx: u64,
+    pub path: str,
+    pub has_hwaccel: bool,
+    pub has_vcodec: bool,
+    pub fmt: Option<str>,
+}
+
+pub struct FaststartRemux {
+    pub input: str,
+    pub output: str,
+    pub overwrite: bool,
+}
+
+pub struct Plan {
+    pub args: Vec<str>,
+    pub rewritten: bool,
+    pub hw_pool: bool,
+    pub can_fallback: bool,
+    pub streaming: bool,
+    pub backend: ffmpeg_blood.sys_native.Backend,
+    pub faststart_remux: Option<FaststartRemux>,
+}
+
+priv fn contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect pure `-i in.mp4 -c copy -movflags +faststart out.mp4` invocations that can be
+/// handled natively in pure Blood without spawning an ffmpeg subprocess.
+pub fn detect_faststart_remux(orig: Vec<str>) -> Option<FaststartRemux> {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let overwrite = false
+    let has_copy = false
+    let has_faststart = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if input.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_mp4_like_path(p) || p == "-" || p.starts_with("pipe:") {
+                return .None
+            }
+            input = .Some(p.clone())
+            i = i + 2u64
+        } else if (a == "-c" || a == "-codec") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy = true
+            i = i + 2u64
+        } else if a == "-movflags" && i + 1u64 < orig.len() {
+            let mf = orig[i + 1u64]
+            if mf == "+faststart" || mf == "faststart" {
+                has_faststart = true
+                i = i + 2u64
+            } else {
+                return .None
+            }
+        } else if a.starts_with("-") {
+            // Any other option (trim, map, metadata, codec, etc.) -> real ffmpeg.
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            if !is_mp4_like_path(a) || a == "-" || a.starts_with("pipe:") {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    if !has_copy || !has_faststart {
+        return .None
+    }
+    match (input, output) {
+        (.Some(inp), .Some(outp)) => {
+            if inp == outp {
+                .None
+            } else {
+                .Some(FaststartRemux { input: inp, output: outp, overwrite })
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
+    let allow_hw = backend != ffmpeg_blood.sys_native.Backend.Software
+    let is_vt = backend == ffmpeg_blood.sys_native.Backend.VideoToolbox
+    let is_nvenc = backend == ffmpeg_blood.sys_native.Backend.Nvenc
+
+    let streaming = false
+    for a in orig {
+        if is_streaming_arg(a) {
+            streaming = true
+        }
+    }
+
+    let faststart_remux = detect_faststart_remux(orig)
+
+    let input_entries: Vec<InputEntry> = []
+    let has_input_threads = false
+    let has_output_threads = false
+    let has_filter_threads = false
+    let has_filter_complex_threads = false
+    let has_filter_complex = false
+    let has_vf = false
+    let has_vn = false
+    let has_stream_copy_v = false
+    let has_stream_copy_all = false
+    let has_stdin_input = false
+
+    let cur_has_hwaccel = false
+    let cur_has_vcodec = false
+    let cur_fmt: Option<str> = .None
+
+    let last_input_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-i" && i + 1u64 < orig.len() {
+            let path = orig[i + 1u64].clone()
+            if path == "-" || path.starts_with("pipe:") {
+                has_stdin_input = true
+            }
+            let fmt_taken = std.mem.replace(mut cur_fmt, Option.None)
+            input_entries.push(InputEntry {
+                idx: i,
+                path,
+                has_hwaccel: cur_has_hwaccel,
+                has_vcodec: cur_has_vcodec,
+                fmt: fmt_taken,
+            })
+            cur_has_hwaccel = false
+            cur_has_vcodec = false
+            last_input_end = i + 2u64
+            i = i + 2u64
+        } else if a == "-threads" && i + 1u64 < orig.len() {
+            has_input_threads = true
+            i = i + 2u64
+        } else if a == "-filter_threads" && i + 1u64 < orig.len() {
+            has_filter_threads = true
+            i = i + 2u64
+        } else if a == "-filter_complex_threads" && i + 1u64 < orig.len() {
+            has_filter_complex_threads = true
+            i = i + 2u64
+        } else if a == "-hwaccel" && i + 1u64 < orig.len() {
+            cur_has_hwaccel = true
+            i = i + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            cur_has_vcodec = true
+            i = i + 2u64
+        } else if a == "-f" && i + 1u64 < orig.len() {
+            cur_fmt = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if is_no_arg_flag(a) {
+            i = i + 1u64
+        } else if a.starts_with("-") && a.len() > 1u64 && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let out_vcodec: Option<str> = .None
+    let out_acodec: Option<str> = .None
+    let out_fmt: Option<str> = .None
+    let out_pix_fmt: Option<str> = .None
+    let out_vf: Option<str> = .None
+    let has_bv = false
+    let has_qv = false
+    let has_prio_speed = false
+    let has_allow_sw = false
+    let has_tag_v = false
+    let has_bt709 = false
+    let has_color_flag = false
+    let out_forbid_hw_enc = false
+    let out_forbid_aac_at = false
+    let out_is_stdout = false
+    let output_path: Option<str> = .None
+
+    let j: u64 = last_input_end
+    while j < orig.len() {
+        let a = orig[j]
+        if a == "-threads" && j + 1u64 < orig.len() {
+            has_output_threads = true
+            j = j + 2u64
+        } else if a == "-vn" {
+            has_vn = true
+            j = j + 1u64
+        } else if (a == "-c" || a == "-codec") && j + 1u64 < orig.len() {
+            if orig[j + 1u64] == "copy" {
+                has_stream_copy_all = true
+            }
+            j = j + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && j + 1u64 < orig.len() {
+            let v = orig[j + 1u64].clone()
+            if v == "copy" {
+                has_stream_copy_v = true
+            }
+            out_vcodec = .Some(v)
+            j = j + 2u64
+        } else if (a == "-c:a" || a == "-acodec" || a == "-codec:a") && j + 1u64 < orig.len() {
+            out_acodec = .Some(orig[j + 1u64].clone())
+            j = j + 2u64
+        } else if a == "-f" && j + 1u64 < orig.len() {
+            let f = orig[j + 1u64].clone()
+            if f == "null" || f == "rawvideo" || f == "framemd5" || f == "md5"
+                || f == "hash" || f == "image2" || f == "image2pipe" {
+                out_forbid_hw_enc = true
+            }
+            out_fmt = .Some(f)
+            j = j + 2u64
+        } else if a == "-pix_fmt" && j + 1u64 < orig.len() {
+            let pf = orig[j + 1u64].clone()
+            if pf != "yuv420p" && pf != "nv12" {
+                out_forbid_hw_enc = true
+            }
+            out_pix_fmt = .Some(pf)
+            j = j + 2u64
+        } else if (a == "-vf" || a == "-filter:v") && j + 1u64 < orig.len() {
+            has_vf = true
+            out_vf = .Some(orig[j + 1u64].clone())
+            j = j + 2u64
+        } else if (a == "-filter_complex" || a == "-lavfi") && j + 1u64 < orig.len() {
+            has_filter_complex = true
+            j = j + 2u64
+        } else if (a == "-b:v" || a == "-vb") && j + 1u64 < orig.len() {
+            has_bv = true
+            j = j + 2u64
+        } else if (a == "-q:v" || a == "-qscale:v") && j + 1u64 < orig.len() {
+            has_qv = true
+            j = j + 2u64
+        } else if a == "-prio_speed" && j + 1u64 < orig.len() {
+            has_prio_speed = true
+            j = j + 2u64
+        } else if a == "-allow_sw" && j + 1u64 < orig.len() {
+            has_allow_sw = true
+            j = j + 2u64
+        } else if (a == "-tag:v" || a == "-vtag") && j + 1u64 < orig.len() {
+            has_tag_v = true
+            j = j + 2u64
+        } else if a == "-colorspace" && j + 1u64 < orig.len() {
+            has_color_flag = true
+            if orig[j + 1u64] == "bt709" {
+                has_bt709 = true
+            }
+            j = j + 2u64
+        } else if (a == "-color_primaries" || a == "-color_trc") && j + 1u64 < orig.len() {
+            has_color_flag = true
+            j = j + 2u64
+        } else if a == "-crf" && j + 1u64 < orig.len() {
+            let crf_v = parse_f64_or(orig[j + 1u64], 20.0)
+            if crf_v <= 0.0 {
+                out_forbid_hw_enc = true
+            }
+            j = j + 2u64
+        } else if a == "-x264-params" || a == "-x264opts" || a == "-x265-params"
+            || a == "-x265opts" || a == "-pass" || a == "-passlogfile" || a == "-tune"
+            || a == "-qp" || a == "-bf" || a == "-keyint_min" || a == "-sc_threshold" {
+            out_forbid_hw_enc = true
+            j = j + if j + 1u64 < orig.len() { 2u64 } else { 1u64 }
+        } else if a == "-intra" {
+            out_forbid_hw_enc = true
+            j = j + 1u64
+        } else if a == "-aac_coder" || a == "-aac_pns" || a == "-aac_is" || a == "-aac_ms"
+            || a == "-aac_tns" || a == "-aac_ltp" || a == "-aac_pred" || a == "-profile:a" {
+            out_forbid_aac_at = true
+            j = j + if j + 1u64 < orig.len() { 2u64 } else { 1u64 }
+        } else if is_no_arg_flag(a) {
+            j = j + 1u64
+        } else if a.starts_with("-") && a.len() > 1u64 && j + 1u64 < orig.len() {
+            j = j + 2u64
+        } else {
+            if a == "-" || a.starts_with("pipe:") {
+                out_is_stdout = true
+            }
+            output_path = .Some(a.clone())
+            j = j + 1u64
+        }
+    }
+
+    let is_stream_copy = has_stream_copy_all || has_stream_copy_v
+
+    // Determine hardware encoder upgrade based on active backend.
+    let upgrade_vcodec: Option<str> = if allow_hw && !out_forbid_hw_enc && !out_is_stdout {
+        if out_vcodec is .Some(vc) {
+            if is_vt {
+                if vc == "libx264" {
+                    .Some("h264_videotoolbox")
+                } else if vc == "libx265" {
+                    .Some("hevc_videotoolbox")
+                } else if vc == "prores" || vc == "prores_ks" || vc == "prores_aw" {
+                    .Some("prores_videotoolbox")
+                } else {
+                    .None
+                }
+            } else if is_nvenc {
+                if vc == "libx264" {
+                    .Some("h264_nvenc")
+                } else if vc == "libx265" {
+                    .Some("hevc_nvenc")
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let eff_vc = match upgrade_vcodec {
+        .Some(v) => Option.Some(v.clone()),
+        .None => out_vcodec.clone(),
+    }
+
+    let final_vcodec_is_vt = if eff_vc is .Some(vc) {
+        vc == "h264_videotoolbox" || vc == "hevc_videotoolbox" || vc == "prores_videotoolbox"
+    } else {
+        false
+    }
+
+    let final_vcodec_is_hw = if eff_vc is .Some(vc) {
+        final_vcodec_is_vt || vc == "h264_nvenc" || vc == "hevc_nvenc"
+    } else {
+        false
+    }
+
+    let upgrade_aac_at = is_vt
+        && !out_forbid_aac_at
+        && !out_is_stdout
+        && (if out_acodec is .Some(ac) { ac == "aac" } else { false })
+
+    let is_image_output = (if output_path is .Some(op) { is_image_output_path(op) } else { false })
+        || (if out_fmt is .Some(of) { of == "image2" || of == "image2pipe" } else { false })
+        || (if out_vcodec is .Some(vc) {
+            vc == "png" || vc == "mjpeg" || vc == "webp" || vc == "bmp"
+        } else {
+            false
+        })
+
+    // Determine inputs eligible for hardware decode.
+    // Skip GPU hardware decode for image sequence extraction (PNG/JPG/etc.) to avoid
+    // costly GPU->CPU CVPixelBuffer readback when most frames are dropped by `fps=`/`select=`.
+    let hwdec_input_idx: Vec<u64> = []
+    if (is_vt || is_nvenc) && !has_vn && !is_stream_copy && !is_image_output {
+        for ent in input_entries {
+            if !ent.has_hwaccel
+                && !ent.has_vcodec
+                && is_hw_decodable_format(ent.fmt)
+                && is_hw_decodable_path(ent.path) {
+                hwdec_input_idx.push(ent.idx)
+            }
+        }
+    }
+
+    let rewritten_vf_vt: Option<str> = if is_vt {
+        if out_vf is .Some(vf) {
+            try_rewrite_vf_to_vt(vf, has_bt709)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let vt_has_scale = if rewritten_vf_vt is .Some(vf) {
+        vf.contains("scale_vt=")
+    } else {
+        false
+    }
+
+    // FFmpeg 8/9 inserts CPU `auto_scale_0` when `-colorspace/-color_primaries/-color_trc`
+    // is passed without `scale_vt` handling color tags; only keep zero-copy when either
+    // no color tags were requested or `scale_vt` stamps bt709 directly on the GPU.
+    let color_ok_for_zero_copy = !has_color_flag || (has_bt709 && vt_has_scale)
+
+    let use_zero_copy = is_vt
+        && hwdec_input_idx.len() == 1u64
+        && final_vcodec_is_vt
+        && !has_filter_complex
+        && !out_is_stdout
+        && color_ok_for_zero_copy
+        && (!has_vf || rewritten_vf_vt.is_some())
+
+    let hw_pool = is_stream_copy
+        || (final_vcodec_is_hw && !has_filter_complex && (!has_vf || use_zero_copy))
+        || (has_vn && !has_filter_complex)
+
+    let new_args: Vec<str> = Vec.with_capacity(orig.len() + 18u64)
+    let rewritten = false
+
+    let cpu_threads = if is_image_output { "6" } else { "4" }
+    if !has_input_threads {
+        new_args.push("-threads")
+        new_args.push(if hw_pool { "2" } else { cpu_threads.clone() })
+    }
+    if !hw_pool {
+        if has_vf && !has_filter_threads {
+            new_args.push("-filter_threads")
+            new_args.push(if is_image_output { "4" } else { "2" })
+        }
+        if has_filter_complex && !has_filter_complex_threads {
+            new_args.push("-filter_complex_threads")
+            new_args.push("2")
+        }
+    }
+
+    let injected_out_threads = has_output_threads
+    let k: u64 = 0u64
+    while k < orig.len() {
+        if contains_u64(hwdec_input_idx, k) {
+            new_args.push("-hwaccel")
+            if is_vt {
+                new_args.push("videotoolbox")
+                if use_zero_copy {
+                    new_args.push("-hwaccel_output_format")
+                    new_args.push("videotoolbox_vld")
+                }
+            } else {
+                new_args.push("cuda")
+            }
+            rewritten = true
+            new_args.push(orig[k].clone())
+            new_args.push(orig[k + 1u64].clone())
+            k = k + 2u64
+            continue
+        }
+
+        if k == last_input_end && !injected_out_threads && last_input_end > 0u64 {
+            new_args.push("-threads")
+            new_args.push(if hw_pool { "2" } else { cpu_threads.clone() })
+            injected_out_threads = true
+        }
+
+        if k >= last_input_end {
+            let a = orig[k]
+            if upgrade_vcodec is .Some(hw_enc) {
+                if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && k + 1u64 < orig.len() {
+                    new_args.push(orig[k].clone())
+                    new_args.push(hw_enc.clone())
+                    if is_vt {
+                        if !has_prio_speed && hw_enc != "prores_videotoolbox" {
+                            new_args.push("-prio_speed")
+                            new_args.push("1")
+                        }
+                        if !has_allow_sw && hw_enc != "prores_videotoolbox" {
+                            new_args.push("-allow_sw")
+                            new_args.push("1")
+                        }
+                    }
+                    if (hw_enc == "hevc_videotoolbox" || hw_enc == "hevc_nvenc") && !has_tag_v {
+                        let is_mp4ish = (if output_path is .Some(op) { is_mp4_like_path(op) } else { false })
+                            || (if out_fmt is .Some(of) { of == "mp4" || of == "mov" } else { false })
+                        if is_mp4ish {
+                            new_args.push("-tag:v")
+                            new_args.push("hvc1")
+                        }
+                    }
+                    rewritten = true
+                    k = k + 2u64
+                    continue
+                }
+                if a == "-preset" && k + 1u64 < orig.len() {
+                    if is_nvenc {
+                        new_args.push("-preset")
+                        new_args.push(map_preset_to_nvenc(orig[k + 1u64]))
+                    }
+                    rewritten = true
+                    k = k + 2u64
+                    continue
+                }
+                if a == "-crf" && k + 1u64 < orig.len() {
+                    if !has_bv && !has_qv {
+                        if is_vt {
+                            let q = map_crf_to_vt_q(orig[k + 1u64])
+                            new_args.push("-q:v")
+                            new_args.push("$q")
+                        } else if is_nvenc {
+                            new_args.push("-rc")
+                            new_args.push("vbr")
+                            new_args.push("-cq")
+                            new_args.push(orig[k + 1u64].clone())
+                        }
+                    }
+                    rewritten = true
+                    k = k + 2u64
+                    continue
+                }
+            }
+
+            if upgrade_aac_at && (a == "-c:a" || a == "-acodec" || a == "-codec:a") && k + 1u64 < orig.len() {
+                new_args.push(orig[k].clone())
+                new_args.push("aac_at")
+                rewritten = true
+                k = k + 2u64
+                continue
+            }
+
+            if use_zero_copy {
+                if (a == "-vf" || a == "-filter:v") && k + 1u64 < orig.len() {
+                    if rewritten_vf_vt is .Some(vt_vf) {
+                        new_args.push(orig[k].clone())
+                        new_args.push(vt_vf.clone())
+                        rewritten = true
+                        k = k + 2u64
+                        continue
+                    }
+                }
+                if a == "-pix_fmt" && k + 1u64 < orig.len() {
+                    if out_pix_fmt is .Some(pf) {
+                        if pf == "yuv420p" {
+                            rewritten = true
+                            k = k + 2u64
+                            continue
+                        }
+                    }
+                }
+                // Drop redundant bt709 output color flags when Metal `scale_vt` already
+                // stamps bt709 in hardware (prevents FFmpeg 8/9 auto_scale_0 -78 errors).
+                if vt_has_scale
+                    && has_bt709
+                    && (a == "-colorspace" || a == "-color_primaries" || a == "-color_trc")
+                    && k + 1u64 < orig.len()
+                    && orig[k + 1u64] == "bt709" {
+                    rewritten = true
+                    k = k + 2u64
+                    continue
+                }
+            }
+        }
+
+        new_args.push(orig[k].clone())
+        k = k + 1u64
+    }
+
+    let can_fallback = rewritten && !out_is_stdout && !has_stdin_input && !streaming
+
+    Plan {
+        args: new_args,
+        rewritten,
+        hw_pool,
+        can_fallback,
+        streaming,
+        backend,
+        faststart_remux,
+    }
+}
