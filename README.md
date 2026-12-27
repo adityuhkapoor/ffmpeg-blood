@@ -53,6 +53,7 @@ argv[0] / flags
    - Rewrites `libx264` → `h264_videotoolbox`, `libx265` → `hevc_videotoolbox` (auto-adding `-tag:v hvc1` for MP4/MOV), `prores`/`prores_ks`/`prores_aw` → `prores_videotoolbox`, and `aac` → `aac_at`.
    - Rewrites simple `-vf` chains (`fps=N`, even `scale=W:H`, `transpose=0..3`, `yadif`) into zero-copy `videotoolbox_vld` chains (`fps=N,yadif_videotoolbox,transpose_vt=...,scale_vt=...`), placing `fps=` first so the GPU scales fewer frames.
    - Drops redundant trailing `-pix_fmt yuv420p` and `-colorspace/-color_primaries/-color_trc bt709` once Metal `scale_vt` stamps BT.709 directly on the GPU — preventing FFmpeg 8/9's `auto_scale_0` `-78 (Function not implemented)` failure in zero-copy pipelines.
+   - With `-n`, runs the requested codecs and filters once. This preserves explicit hardware options and prevents a failed automatic hardware attempt from leaving a partial file that blocks the software retry.
    - Skips `-hwaccel` readback for CPU image sequence outputs (`.png`, `.jpg`, `.webp`, `image2`), keeping frame extraction fast.
    - Respects x264/x265-specific guards (`-x264-params`, `-x265-params`, `-pass`, `-tune`, `-qp`, `-crf 0`, `-bf`, 10-bit/4:4:4 pixel formats, `-f null`, pipes).
 4. **Cross-Machine NVENC Support**
