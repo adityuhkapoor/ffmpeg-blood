@@ -130,6 +130,60 @@ test "planner respects x264_params, lossless, 10bit, and stdout guards" {
     assert has_arg(p3.args, "-filter_threads")
 }
 
+test "no-clobber luma export does not retry over a partial output" {
+    let p = ffmpeg_blood.planner.build_plan(
+        [
+            "-nostdin", "-n", "-i", "in.mp4", "-an", "-vf", "extractplanes=y",
+            "-pix_fmt", "gray", "-f", "rawvideo", "samples.y",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert has_arg(p.args, "-n")
+    assert !has_arg(p.args, "-y")
+    assert !has_arg(p.args, "-hwaccel")
+    assert !p.rewritten
+    assert !p.can_fallback
+}
+
+test "no-clobber after inputs preserves codec and filter choices" {
+    let opts: Vec<str> = [
+        "-i", "in.mp4", "-n", "-vf", "scale=360:640", "-c:v", "libx264",
+        "-preset", "fast", "-c:a", "aac", "out.mp4",
+    ]
+    for backend in [ffmpeg_blood.sys_native.Backend.VideoToolbox, ffmpeg_blood.sys_native.Backend.Nvenc] {
+        let p = ffmpeg_blood.planner.build_plan(opts, backend)
+        assert has_arg(p.args, "-n")
+        assert !has_arg(p.args, "-y")
+        assert !has_arg(p.args, "-hwaccel")
+        assert arg_after(p.args, "-c:v") == .Some("libx264")
+        assert arg_after(p.args, "-c:a") == .Some("aac")
+        assert arg_after(p.args, "-vf") == .Some("scale=360:640")
+        assert arg_after(p.args, "-preset") == .Some("fast")
+        assert !p.rewritten
+        assert !p.can_fallback
+    }
+}
+
+test "an input path named -n is not an option" {
+    let p = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "-n", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert arg_after(p.args, "-i") == .Some("-n")
+    assert has_arg(p.args, "h264_videotoolbox")
+    assert p.can_fallback
+}
+
+test "no-clobber still honors explicit hardware options" {
+    let p = ffmpeg_blood.planner.build_plan(
+        ["-n", "-hwaccel", "videotoolbox", "-i", "in.mp4", "-c:v", "h264_videotoolbox", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert arg_after(p.args, "-hwaccel") == .Some("videotoolbox")
+    assert arg_after(p.args, "-c:v") == .Some("h264_videotoolbox")
+    assert !p.can_fallback
+}
+
 test "planner detects pure faststart remux and ignores trimmed copy" {
     let fs = ffmpeg_blood.planner.detect_faststart_remux(
         ["-y", "-i", "in.mp4", "-c", "copy", "-movflags", "+faststart", "out.mp4"],

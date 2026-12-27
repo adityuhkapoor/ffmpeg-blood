@@ -394,10 +394,6 @@ pub fn detect_faststart_remux(orig: Vec<str>) -> Option<FaststartRemux> {
 }
 
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
-    let allow_hw = backend != ffmpeg_blood.sys_native.Backend.Software
-    let is_vt = backend == ffmpeg_blood.sys_native.Backend.VideoToolbox
-    let is_nvenc = backend == ffmpeg_blood.sys_native.Backend.Nvenc
-
     let streaming = false
     for a in orig {
         if is_streaming_arg(a) {
@@ -418,6 +414,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let has_stream_copy_v = false
     let has_stream_copy_all = false
     let has_stdin_input = false
+    let no_overwrite = false
 
     let cur_has_hwaccel = false
     let cur_has_vcodec = false
@@ -462,6 +459,9 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         } else if a == "-f" && i + 1u64 < orig.len() {
             cur_fmt = .Some(orig[i + 1u64].clone())
             i = i + 2u64
+        } else if a == "-n" {
+            no_overwrite = true
+            i = i + 1u64
         } else if is_no_arg_flag(a) {
             i = i + 1u64
         } else if a.starts_with("-") && a.len() > 1u64 && i + 1u64 < orig.len() {
@@ -590,6 +590,13 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     }
 
     let is_stream_copy = has_stream_copy_all || has_stream_copy_v
+
+    // A failed acceleration attempt can create the output before it fails.
+    // With -n that blocks the retry, and the file might belong to a different
+    // writer. Run the requested codecs once, leaving explicit hardware flags intact.
+    let allow_hw = !no_overwrite && backend != ffmpeg_blood.sys_native.Backend.Software
+    let is_vt = allow_hw && backend == ffmpeg_blood.sys_native.Backend.VideoToolbox
+    let is_nvenc = allow_hw && backend == ffmpeg_blood.sys_native.Backend.Nvenc
 
     // Determine hardware encoder upgrade based on active backend.
     let upgrade_vcodec: Option<str> = if allow_hw && !out_forbid_hw_enc && !out_is_stdout {
