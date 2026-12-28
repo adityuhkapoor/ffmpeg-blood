@@ -14,6 +14,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -188,6 +190,167 @@ void fb_install_signal_forwarders(void) {
     signal(SIGTERM, fb_forward_signal);
     signal(SIGHUP, fb_forward_signal);
 }
+
+static char *fb_copy_cstr(const char *s) {
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, s, n + 1);
+    return out;
+}
+
+static int fb_get_self_stat(struct stat *out) {
+#if defined(__linux__)
+    return stat("/proc/self/exe", out) == 0;
+#elif defined(__APPLE__)
+    char stack_buf[PATH_MAX];
+    uint32_t size = (uint32_t)sizeof(stack_buf);
+    if (_NSGetExecutablePath(stack_buf, &size) == 0) {
+        return stat(stack_buf, out) == 0;
+    }
+    char *heap_buf = (char *)malloc(size);
+    if (!heap_buf) return 0;
+    int ok = (_NSGetExecutablePath(heap_buf, &size) == 0 && stat(heap_buf, out) == 0);
+    free(heap_buf);
+    return ok;
+#else
+    (void)out;
+    return 0;
+#endif
+}
+
+static int fb_same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+// Resolve `prog` to an executable regular file that is NOT this binary.
+// Returns 1 with heap-allocated *resolved_out on success.
+// Returns 0 with *is_self_out = 1 if only this binary matched.
+// Returns -1 if not found / not executable (with *err_out set to errno for path lookups).
+static int fb_resolve_exec_path(const char *prog, char **resolved_out, int *is_self_out, int *err_out) {
+    *resolved_out = NULL;
+    *is_self_out = 0;
+    *err_out = 0;
+
+    if (!prog || prog[0] == '\0') {
+        *err_out = ENOENT;
+        return -1;
+    }
+
+    struct stat self_st;
+    int has_self = fb_get_self_stat(&self_st);
+
+    if (strchr(prog, '/') != NULL) {
+        struct stat st;
+        if (stat(prog, &st) != 0) {
+            *err_out = errno;
+            return -1;
+        }
+        if (!S_ISREG(st.st_mode) || access(prog, X_OK) != 0) {
+            *err_out = (access(prog, X_OK) != 0) ? errno : EACCES;
+            return -1;
+        }
+        if (has_self && fb_same_file(&st, &self_st)) {
+            *is_self_out = 1;
+            return 0;
+        }
+        char *dup = fb_copy_cstr(prog);
+        if (!dup) {
+            *err_out = ENOMEM;
+            return -1;
+        }
+        *resolved_out = dup;
+        return 1;
+    }
+
+    const char *path_env = getenv("PATH");
+    if (!path_env || path_env[0] == '\0') {
+        *err_out = ENOENT;
+        return -1;
+    }
+
+    size_t prog_len = strlen(prog);
+    int saw_self = 0;
+    const char *p = path_env;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+        const char *dir = (dir_len == 0) ? "." : p;
+        size_t eff_len = (dir_len == 0) ? 1 : dir_len;
+        int need_slash = (dir[eff_len - 1] != '/');
+
+        char *cand = (char *)malloc(eff_len + (size_t)need_slash + prog_len + 1);
+        if (cand) {
+            memcpy(cand, dir, eff_len);
+            size_t pos = eff_len;
+            if (need_slash) cand[pos++] = '/';
+            memcpy(cand + pos, prog, prog_len + 1);
+
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) && access(cand, X_OK) == 0) {
+                if (has_self && fb_same_file(&st, &self_st)) {
+                    saw_self = 1;
+                } else {
+                    *resolved_out = cand;
+                    return 1;
+                }
+            }
+            free(cand);
+        }
+
+        if (!colon) break;
+        p = colon + 1;
+    }
+
+    if (saw_self) {
+        *is_self_out = 1;
+        return 0;
+    }
+    *err_out = ENOENT;
+    return -1;
+}
+
+static void fb_format_resolve_error(
+    const char *prog,
+    int is_self,
+    int err,
+    int capture_stderr,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint64_t *err_len_out
+) {
+    char msg[512];
+    int n = 0;
+    if (is_self) {
+        n = snprintf(
+            msg, sizeof(msg),
+            "ffmpeg-blood: refusing to recursively exec self (%s); install upstream ffmpeg/ffprobe or set FFMPEG_REAL/FFPROBE_REAL\n",
+            prog
+        );
+    } else if (strchr(prog, '/') == NULL && err == ENOENT) {
+        n = snprintf(
+            msg, sizeof(msg),
+            "ffmpeg-blood: %s not found on PATH; install upstream ffmpeg/ffprobe or set FFMPEG_REAL/FFPROBE_REAL\n",
+            prog
+        );
+    } else {
+        n = snprintf(
+            msg, sizeof(msg),
+            "ffmpeg-blood: exec %s failed: %s\n",
+            prog, strerror(err ? err : ENOENT)
+        );
+    }
+    if (n <= 0) return;
+    size_t len = (size_t)n;
+    if (len >= sizeof(msg)) len = sizeof(msg) - 1;
+    if (capture_stderr && err_buf && err_cap > 0) {
+        size_t take = len < err_cap ? len : err_cap;
+        memcpy(err_buf, msg, take);
+        if (err_len_out) *err_len_out = (uint64_t)take;
+    } else {
+        (void)fwrite(msg, 1, len, stderr);
+    }
+}
 #else
 void fb_install_signal_forwarders(void) {}
 #endif
@@ -218,12 +381,19 @@ int32_t fb_exec_packed(
     if (rc < 0) return 127;
     return (int32_t)rc;
 #else
-    execv(prog, argv);
-    // Fallback to PATH lookup if not an absolute/relative path with '/'
-    if (strchr(prog, '/') == NULL) {
-        execvp(prog, argv);
+    char *resolved = NULL;
+    int is_self = 0;
+    int res_err = 0;
+    if (fb_resolve_exec_path(prog, &resolved, &is_self, &res_err) != 1) {
+        fb_format_resolve_error(prog, is_self, res_err, 0, NULL, 0, NULL);
+        free(argv);
+        free(copy);
+        free(prog);
+        return 127;
     }
-    fprintf(stderr, "ffmpeg-blood: exec %s failed: %s\n", prog, strerror(errno));
+    execv(resolved, argv);
+    fprintf(stderr, "ffmpeg-blood: exec %s failed: %s\n", resolved, strerror(errno));
+    free(resolved);
     free(argv);
     free(copy);
     free(prog);
@@ -267,6 +437,17 @@ int32_t fb_spawn_wait_packed(
     if (rc < 0) return 127;
     return (int32_t)rc;
 #else
+    char *resolved = NULL;
+    int is_self = 0;
+    int res_err = 0;
+    if (fb_resolve_exec_path(prog, &resolved, &is_self, &res_err) != 1) {
+        fb_format_resolve_error(prog, is_self, res_err, capture_stderr, err_buf, err_cap, err_len_out);
+        free(argv);
+        free(copy);
+        free(prog);
+        return 127;
+    }
+
     int err_pipe[2] = {-1, -1};
     if (capture_stderr) {
         if (pipe(err_pipe) != 0) {
@@ -283,6 +464,7 @@ int32_t fb_spawn_wait_packed(
             close(err_pipe[1]);
         }
         fprintf(stderr, "ffmpeg-blood: fork failed: %s\n", strerror(errno));
+        free(resolved);
         free(argv);
         free(copy);
         free(prog);
@@ -303,11 +485,8 @@ int32_t fb_spawn_wait_packed(
             if (clamped > 20) clamped = 20;
             (void)setpriority(PRIO_PROCESS, 0, clamped);
         }
-        execv(prog, argv);
-        if (strchr(prog, '/') == NULL) {
-            execvp(prog, argv);
-        }
-        fprintf(stderr, "ffmpeg-blood: exec %s failed: %s\n", prog, strerror(errno));
+        execv(resolved, argv);
+        fprintf(stderr, "ffmpeg-blood: exec %s failed: %s\n", resolved, strerror(errno));
         _exit(127);
     }
 
@@ -350,6 +529,7 @@ int32_t fb_spawn_wait_packed(
 
     if (err_len_out) *err_len_out = (uint64_t)captured;
 
+    free(resolved);
     free(argv);
     free(copy);
     free(prog);
@@ -377,6 +557,30 @@ int32_t fb_is_executable_file(const uint8_t *path_ptr, size_t path_len) {
 #else
     struct stat st;
     int ok = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0) ? 1 : 0;
+    free(path);
+    return ok;
+#endif
+}
+
+// Returns 1 iff `path` is an executable regular file that is NOT this binary.
+int32_t fb_is_upstream_executable_file(const uint8_t *path_ptr, size_t path_len) {
+    char *path = (char *)malloc(path_len + 1);
+    if (!path) return 0;
+    if (path_len > 0) memcpy(path, path_ptr, path_len);
+    path[path_len] = '\0';
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(path);
+    free(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
+    struct stat st;
+    int ok = 0;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0) {
+        struct stat self_st;
+        if (!fb_get_self_stat(&self_st) || !fb_same_file(&st, &self_st)) {
+            ok = 1;
+        }
+    }
     free(path);
     return ok;
 #endif
