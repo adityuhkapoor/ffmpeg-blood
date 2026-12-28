@@ -15,7 +15,17 @@ pub enum OutputFormat {
     Csv,
 }
 
+pub struct VideoConfig {
+    pub profile: str,
+    pub level: u64,
+    pub color_range: str,
+    pub color_space: str,
+    pub color_transfer: str,
+    pub color_primaries: str,
+}
+
 pub struct StreamInfo {
+    pub video_config: Option<VideoConfig>,
     pub index: u64,
     pub codec_name: str,
     pub codec_long_name: str,
@@ -319,6 +329,45 @@ priv fn map_isobmff_codec(fourcc: str) -> (str, str) {
     }
 }
 
+priv fn avc_profile(id: u8, flags: u8) -> str {
+    let intra = (flags & 16u8) != 0u8
+    match id {
+        66u8 => if (flags & 64u8) != 0u8 { "Constrained Baseline" } else { "Baseline" },
+        77u8 => "Main",
+        88u8 => "Extended",
+        100u8 => "High",
+        110u8 => if intra { "High 10 Intra" } else { "High 10" },
+        122u8 => if intra { "High 4:2:2 Intra" } else { "High 4:2:2" },
+        244u8 => if intra { "High 4:4:4 Intra" } else { "High 4:4:4 Predictive" },
+        _ => "",
+    }
+}
+
+// ISO/IEC 23091-2 code points. Leave unknown values unset.
+priv fn color_name(id: u64, field: str) -> str {
+    if id == 1u64 { return "bt709" }
+    if id == 6u64 { return "smpte170m" }
+    if id == 7u64 { return "smpte240m" }
+    if field == "matrix" {
+        match id {
+            0u64 => "gbr", 4u64 => "fcc", 5u64 => "bt470bg",
+            8u64 => "ycgco", 9u64 => "bt2020nc", 10u64 => "bt2020c",
+            14u64 => "ictcp", _ => "",
+        }
+    } else if field == "transfer" {
+        match id {
+            4u64 => "bt470m", 5u64 => "bt470bg", 8u64 => "linear",
+            13u64 => "iec61966-2-1", 14u64 => "bt2020-10", 15u64 => "bt2020-12",
+            16u64 => "smpte2084", 18u64 => "arib-std-b67", _ => "",
+        }
+    } else {
+        match id {
+            4u64 => "bt470m", 5u64 => "bt470bg", 9u64 => "bt2020",
+            11u64 => "smpte431", 12u64 => "smpte432", _ => "",
+        }
+    }
+}
+
 priv fn parse_avcc_pix_fmt(d: [u8], start: u64, end: u64) -> str {
     // avcC: version(1), profile(1), compat(1), level(1), ...
     if start + 4u64 > end {
@@ -350,6 +399,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     let stsd_w: u64 = 0u64
     let stsd_h: u64 = 0u64
     let pix_fmt = ""
+    let video_config: Option<VideoConfig> = .None
     let sample_rate: u64 = 0u64
     let channels: u64 = 0u64
     let stts_samples: u64 = 0u64
@@ -530,6 +580,10 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         stsd_h = u16_be(d, es + 34u64)
                                         pix_fmt = "yuv420p"
                                         // Inspect child config boxes (e.g. avcC) after 86-byte VisualSampleEntry header
+                                        let cfg = VideoConfig {
+                                            profile: "", level: 0u64, color_range: "",
+                                            color_space: "", color_transfer: "", color_primaries: "",
+                                        }
                                         let cp = es + 86u64
                                         while cp + 8u64 <= entry_end {
                                             let csz = u32_be(d, cp)
@@ -537,9 +591,24 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                             let ck = tag4(d, cp + 4u64)
                                             if ck == "avcC" {
                                                 pix_fmt = parse_avcc_pix_fmt(d, cp + 8u64, cp + csz)
+                                                if csz >= 15u64 && d[cp + 8u64] == 1u8 {
+                                                    cfg.profile = avc_profile(d[cp + 9u64], d[cp + 10u64])
+                                                    cfg.level = d[cp + 11u64].to_u64()
+                                                }
+                                            } else if ck == "colr" && csz >= 18u64 {
+                                                let kind = tag4(d, cp + 8u64)
+                                                if kind == "nclc" || (kind == "nclx" && csz >= 19u64) {
+                                                    cfg.color_primaries = color_name(u16_be(d, cp + 12u64), "primaries")
+                                                    cfg.color_transfer = color_name(u16_be(d, cp + 14u64), "transfer")
+                                                    cfg.color_space = color_name(u16_be(d, cp + 16u64), "matrix")
+                                                    if kind == "nclx" {
+                                                        cfg.color_range = if (d[cp + 18u64] & 128u8) != 0u8 { "pc" } else { "tv" }
+                                                    }
+                                                }
                                             }
                                             cp = cp + csz
                                         }
+                                        video_config = .Some(cfg)
                                     } else if codec_type == "audio" && es + 36u64 <= entry_end {
                                         channels = u16_be(d, es + 24u64)
                                         sample_rate = u32_be(d, es + 32u64) >> 16u64
@@ -630,6 +699,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     let _ = elst_media_time
 
     .Some(StreamInfo {
+        video_config,
         index: stream_index,
         codec_name,
         codec_long_name: codec_long,
@@ -867,6 +937,7 @@ priv fn probe_wav(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
     let streams: Vec<StreamInfo> = [
         StreamInfo {
+            video_config: .None,
             index: 0u64,
             codec_name: codec_name.clone(),
             codec_long_name: codec_name,
@@ -938,6 +1009,7 @@ priv fn probe_png(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
     let streams: Vec<StreamInfo> = [
         StreamInfo {
+            video_config: .None,
             index: 0u64,
             codec_name: "png",
             codec_long_name: "PNG (Portable Network Graphics) image",
@@ -1057,6 +1129,7 @@ priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
 
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
+                    video_config: .None,
                     index: 0u64,
                     codec_name: "mjpeg",
                     codec_long_name: "Motion JPEG",
@@ -1129,6 +1202,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let pix_fmt = if has_alpha { "yuva420p" } else { "yuv420p" }
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
+                    video_config: .None,
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1175,6 +1249,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             if width == 0u64 || height == 0u64 { return .None }
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
+                    video_config: .None,
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1218,6 +1293,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let height = ((bits >> 14u64) & 16383u64) + 1u64
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
+                    video_config: .None,
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1368,6 +1444,7 @@ priv fn probe_gif(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
     let streams: Vec<StreamInfo> = [
         StreamInfo {
+            video_config: .None,
             index: 0u64,
             codec_name: "gif",
             codec_long_name: "CompuServe GIF (Graphics Interchange Format)",
@@ -1434,6 +1511,7 @@ priv fn probe_flac(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
 
     let streams: Vec<StreamInfo> = [
         StreamInfo {
+            video_config: .None,
             index: 0u64,
             codec_name: "flac",
             codec_long_name: "FLAC (Free Lossless Audio Codec)",
@@ -1624,6 +1702,7 @@ priv fn probe_mp3(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
                     let streams: Vec<StreamInfo> = [
                         StreamInfo {
+                            video_config: .None,
                             index: 0u64,
                             codec_name: "mp3",
                             codec_long_name: "MP3 (MPEG audio layer 3)",
@@ -1760,6 +1839,7 @@ priv fn probe_ogg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
     let streams: Vec<StreamInfo> = [
         StreamInfo {
+            video_config: .None,
             index: 0u64,
             codec_name: codec_name.clone(),
             codec_long_name: codec_long,
@@ -2104,6 +2184,7 @@ priv fn probe_ebml(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     }
                     let pfmt = if ctype == "video" { "yuv420p" } else { "" }
                     streams.push(StreamInfo {
+                        video_config: .None,
                         index: streams.len(),
                         codec_name: mapped.0,
                         codec_long_name: mapped.1,
@@ -2259,7 +2340,31 @@ priv fn is_supported_format_field(f: str) -> bool {
         || f == "duration" || f == "size" || f == "bit_rate"
 }
 
+priv fn is_video_config_field(f: str) -> bool {
+    f == "profile" || f == "level" || f == "color_range" || f == "color_space"
+        || f == "color_transfer" || f == "color_primaries"
+}
+
+// Preserve the existing probe path for explicitly requested fields that need
+// other codec headers, e.g. HEVC or color described only in the bitstream.
+pub fn needs_video_config(info: MediaInfo, q: ProbeQuery) -> bool {
+    for field in q.stream_fields {
+        if !is_video_config_field(field) { continue }
+        let i = 0u64
+        while i < info.streams.len() {
+            if stream_matches_selector(info.streams, i, q.select_stream)
+                && (info.streams[i].codec_type == "video" || field == "profile")
+                && stream_field_value(info.streams[i], field).is_none() {
+                return true
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
 priv fn is_supported_stream_field(f: str) -> bool {
+    if is_video_config_field(f) { return true }
     f == "index" || f == "codec_name" || f == "codec_long_name" || f == "codec_type"
         || f == "codec_tag_string" || f == "codec_tag" || f == "width" || f == "height"
         || f == "pix_fmt" || f == "avg_frame_rate" || f == "r_frame_rate"
@@ -3138,6 +3243,21 @@ priv fn stream_field_value(st: StreamInfo, field: str) -> Option<(str, bool)> {
     else if field == "codec_name" { .Some((st.codec_name.clone(), false)) }
     else if field == "codec_long_name" { .Some((st.codec_long_name.clone(), false)) }
     else if field == "codec_type" { .Some((st.codec_type.clone(), false)) }
+    else if is_video_config_field(field) {
+        let .Some(cfg) = st.video_config else { return .None }
+        if field == "level" {
+            if cfg.level == 0u64 { return .None }
+            return .Some(("${cfg.level}", true))
+        }
+        let value = match field {
+            "profile" => cfg.profile,
+            "color_range" => cfg.color_range,
+            "color_space" => cfg.color_space,
+            "color_transfer" => cfg.color_transfer,
+            _ => cfg.color_primaries,
+        }
+        if value.is_empty() { .None } else { .Some((value.clone(), false)) }
+    }
     else if field == "codec_tag_string" { .Some((st.codec_tag_string.clone(), false)) }
     else if field == "codec_tag" { .Some((st.codec_tag_hex.clone(), false)) }
     else if field == "width" && st.codec_type == "video" && st.width > 0u64 { .Some(("${st.width}", true)) }
@@ -3209,8 +3329,9 @@ priv fn format_field_value(info: MediaInfo, field: str) -> Option<(str, bool)> {
 
 priv fn default_stream_field_order() -> Vec<str> {
     [
-        "index", "codec_name", "codec_long_name", "codec_type", "codec_tag_string",
-        "codec_tag", "width", "height", "pix_fmt", "r_frame_rate", "avg_frame_rate",
+        "index", "codec_name", "codec_long_name", "profile", "codec_type", "codec_tag_string",
+        "codec_tag", "width", "height", "pix_fmt", "level", "color_range", "color_space",
+        "color_transfer", "color_primaries", "r_frame_rate", "avg_frame_rate",
         "time_base", "start_pts", "start_time", "duration_ts", "duration",
         "bit_rate", "nb_frames", "nb_read_frames", "sample_rate", "channels",
     ]

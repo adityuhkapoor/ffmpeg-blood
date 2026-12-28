@@ -925,10 +925,23 @@ priv fn make_full_trak(
     hdlr.push_u32_be(0u32); hdlr.push_u32_be(0u32); hdlr.push_u32_be(0u32)
 
     let stsd = std.bytes.Bytes.new()
-    stsd.push_u32_be(32u32); stsd.push_str("stsd")
+    let avc = stsd_tag == "avc1"
+    let entry_size = if avc { 120u32 } else { 16u32 }
+    stsd.push_u32_be(16u32 + entry_size); stsd.push_str("stsd")
     stsd.push_u32_be(0u32); stsd.push_u32_be(1u32)
-    stsd.push_u32_be(16u32); stsd.push_str(stsd_tag)
+    stsd.push_u32_be(entry_size); stsd.push_str(stsd_tag)
     stsd.push_u32_be(0u32); stsd.push_u32_be(1u32)
+    if avc {
+        // Complete the 86-byte VisualSampleEntry, then append avcC and nclx.
+        let pad = 0u64
+        while pad < 70u64 { stsd.push_byte(0u8); pad = pad + 1u64 }
+        stsd.push_u32_be(15u32); stsd.push_str("avcC")
+        stsd.push_byte(1u8); stsd.push_byte(100u8); stsd.push_byte(0u8); stsd.push_byte(42u8)
+        stsd.push_byte(255u8); stsd.push_byte(224u8); stsd.push_byte(0u8)
+        stsd.push_u32_be(19u32); stsd.push_str("colr"); stsd.push_str("nclx")
+        stsd.push_u16_be(1u16); stsd.push_u16_be(1u16); stsd.push_u16_be(1u16)
+        stsd.push_byte(0u8)
+    }
 
     let stts = std.bytes.Bytes.new()
     stts.push_u32_be(24u32); stts.push_str("stts")
@@ -1699,6 +1712,27 @@ test "probe_native supports avg_frame_rate, start_time, start_pts, duration_ts, 
         assert sjson.contains("\"duration_ts\": 4000")
         assert sjson.contains("\"nb_frames\": \"4\"")
         assert !sjson.contains("nb_read_frames")
+
+        let .Some(vq) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile,level,color_range,color_space,color_transfer,color_primaries", "-of", "json", mp4_path.clone()],
+        ) else { assert false }
+        assert !ffmpeg_blood.probe_native.needs_video_config(info, vq)
+        let video = ffmpeg_blood.probe_native.format_probe_output(info, vq).to_str()?
+        assert video.contains("\"profile\": \"High\"")
+        assert video.contains("\"level\": 42")
+        assert video.contains("\"color_range\": \"tv\"")
+        assert video.contains("\"color_space\": \"bt709\"")
+        assert video.contains("\"color_transfer\": \"bt709\"")
+        assert video.contains("\"color_primaries\": \"bt709\"")
+        let .Some(all) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-show_streams", "-of", "json", mp4_path.clone()],
+        ) else { assert false }
+        let streams = ffmpeg_blood.probe_native.format_probe_output(info, all).to_str()?
+        assert streams.contains("\"profile\": \"High\"")
+        let .Some(aq) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-select_streams", "a:0", "-show_entries", "stream=profile", mp4_path.clone()],
+        ) else { assert false }
+        assert ffmpeg_blood.probe_native.needs_video_config(info, aq)
 
         // Packet table CSV (p=0)
         let .Some(pq_csv) = ffmpeg_blood.probe_native.parse_ffprobe_args(
