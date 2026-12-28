@@ -1,0 +1,666 @@
+namespace ffmpeg_blood.fallback_ledger
+
+// Deterministic, bounded JSONL fallback ledger for ffmpeg-blood.
+// Logs every fallback to upstream ffprobe or software/unaccelerated ffmpeg
+// with sanitized codec/flag/extension summaries (never full file paths or URLs).
+
+pub const MAX_LEDGER_BYTES: u64 = 1048576u64 // ~1 MiB
+pub const ROTATE_KEEP_BYTES: u64 = 524288u64 // ~512 KiB retained on rotation
+pub const MAX_SUMMARY_BYTES: u64 = 160u64
+
+pub struct LedgerEntry {
+    pub ts: u64,
+    pub tool: str,
+    pub mode: str,
+    pub reason: str,
+    pub summary: str,
+    pub elapsed_ms: u64,
+}
+
+pub struct AggBucket {
+    pub mode: str,
+    pub reason: str,
+    pub count: u64,
+    pub examples: Vec<str>,
+}
+
+pub struct StatsReport {
+    pub total: u64,
+    pub buckets: Vec<AggBucket>,
+}
+
+priv fn is_disabled_value(v: str) -> bool {
+    let lower = ffmpeg_blood.planner.to_ascii_lower(v.trim())
+    lower == "0" || lower == "off" || lower == "false"
+}
+
+/// Resolve the ledger path using the priority order:
+/// 1. FFMPEG_BLOOD_FALLBACK_LOG (disabled when "0", "off", or "false")
+/// 2. $XDG_CACHE_HOME/ffmpeg-blood/fallbacks.jsonl
+/// 3. $HOME/.cache/ffmpeg-blood/fallbacks.jsonl
+/// 4. /tmp/ffmpeg-blood-cache/fallbacks.jsonl
+pub fn resolve_ledger_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("FFMPEG_BLOOD_FALLBACK_LOG") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            if is_disabled_value(trimmed) {
+                return .None
+            }
+            return .Some(trimmed.clone())
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return .Some(std.path.join(std.path.join(t, "ffmpeg-blood"), "fallbacks.jsonl"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            let cache = std.path.join(t, ".cache")
+            return .Some(std.path.join(std.path.join(cache, "ffmpeg-blood"), "fallbacks.jsonl"))
+        }
+    }
+    .Some("/tmp/ffmpeg-blood-cache/fallbacks.jsonl")
+}
+
+priv fn warn_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("FFMPEG_BLOOD_FALLBACK_WARN") is .Some(v) {
+        return v.trim() == "1"
+    }
+    false
+}
+
+priv fn is_safe_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) // 0-9
+        || (b >= 65u8 && b <= 90u8) // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 95u8 // _
+        || b == 45u8 // -
+        || b == 58u8 // :
+        || b == 43u8 // +
+        || b == 46u8 // .
+}
+
+priv fn is_safe_filter_name_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) // 0-9
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 95u8 // _
+}
+
+priv fn is_known_media_ext(ext_lower: str) -> bool {
+    ext_lower == ".mp4" || ext_lower == ".mov" || ext_lower == ".m4v" || ext_lower == ".m4a"
+        || ext_lower == ".mkv" || ext_lower == ".webm" || ext_lower == ".ts" || ext_lower == ".m2ts"
+        || ext_lower == ".avi" || ext_lower == ".flv" || ext_lower == ".wmv" || ext_lower == ".mpg"
+        || ext_lower == ".mpeg" || ext_lower == ".3gp" || ext_lower == ".png" || ext_lower == ".jpg"
+        || ext_lower == ".jpeg" || ext_lower == ".webp" || ext_lower == ".gif" || ext_lower == ".bmp"
+        || ext_lower == ".tif" || ext_lower == ".tiff" || ext_lower == ".wav" || ext_lower == ".flac"
+        || ext_lower == ".mp3" || ext_lower == ".ogg" || ext_lower == ".opus" || ext_lower == ".aac"
+        || ext_lower == ".m4b" || ext_lower == ".aiff" || ext_lower == ".y" || ext_lower == ".yuv"
+        || ext_lower == ".raw" || ext_lower == ".srt" || ext_lower == ".ass" || ext_lower == ".vtt"
+        || ext_lower == ".json"
+}
+
+priv fn extract_extension_token(tok: str) -> Option<str> {
+    if tok == "-" || tok.starts_with("pipe:") {
+        return .Some("pipe")
+    }
+    if tok.contains("://") {
+        return .Some("url")
+    }
+    // Find last '.' after last '/' or '\\'
+    let last_sep: u64 = 0u64
+    let has_sep = false
+    let last_dot: u64 = 0u64
+    let has_dot = false
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b == 47u8 || b == 92u8 { // / or \
+            last_sep = i
+            has_sep = true
+        } else if b == 46u8 { // .
+            last_dot = i
+            has_dot = true
+        }
+        i = i + 1u64
+    }
+    if has_dot && (!has_sep || last_dot > last_sep) {
+        let ext_len = tok.len() - last_dot
+        if ext_len >= 2u64 && ext_len <= 8u64 {
+            let ext = ffmpeg_blood.planner.to_ascii_lower(tok[last_dot..tok.len()].clone())
+            if is_known_media_ext(ext) {
+                return .Some(ext)
+            }
+        }
+    }
+    .None
+}
+
+priv fn clean_safe_token(tok: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if tok.len() < max_len { tok.len() } else { max_len })
+    let i: u64 = 0u64
+    while i < tok.len() && out.len() < max_len {
+        let b = tok.byte(i)
+        if is_safe_token_byte(b) {
+            out.push_byte(b)
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn sanitize_show_entries(spec: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(if spec.len() < 80u64 { spec.len() } else { 80u64 })
+    let i: u64 = 0u64
+    while i < spec.len() && out.len() < 80u64 {
+        let b = spec.byte(i)
+        if is_safe_token_byte(b) || b == 61u8 || b == 44u8 { // = ,
+            out.push_byte(b)
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn sanitize_filter_names(expr: str) -> str {
+    let names: Vec<str> = []
+    for raw_part in expr.split(",") {
+        let p = raw_part.trim()
+        // Skip filtergraph labels like [0:v]
+        let start: u64 = 0u64
+        while start < p.len() {
+            if p.byte(start) == 91u8 { // '['
+                let found_close = false
+                let k = start + 1u64
+                while k < p.len() {
+                    if p.byte(k) == 93u8 { // ']'
+                        start = k + 1u64
+                        found_close = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if !found_close { break }
+            } else {
+                break
+            }
+        }
+        let nb = std.bytes.Bytes.with_capacity(24u64)
+        let j = start
+        while j < p.len() && nb.len() < 24u64 {
+            let b = p.byte(j)
+            if is_safe_filter_name_byte(b) {
+                nb.push_byte(b)
+            } else {
+                break
+            }
+            j = j + 1u64
+        }
+        if nb.len() > 0u64 {
+            let nstr = try { nb.to_str()? } catch { std.Malformed { .. } => "" }
+            if !nstr.is_empty() && !names.contains(nstr) && names.len() < 6u64 {
+                names.push(move nstr)
+            }
+        }
+    }
+    std.text.join(names, ",")
+}
+
+priv fn is_codec_or_format_flag(flag: str) -> bool {
+    flag == "-c" || flag == "-codec" || flag == "-c:v" || flag == "-vcodec" || flag == "-codec:v"
+        || flag == "-c:a" || flag == "-acodec" || flag == "-codec:a" || flag == "-f"
+        || flag == "-of" || flag == "-print_format" || flag == "-pix_fmt" || flag == "-preset"
+        || flag == "-crf" || flag == "-movflags" || flag == "-select_streams" || flag == "-hwaccel"
+        || flag == "-profile:v" || flag == "-profile:a" || flag == "-tag:v" || flag == "-tune"
+        || flag == "-v" || flag == "-loglevel"
+}
+
+/// Produce a compact, privacy-safe summary containing only flag, codec, filter-name,
+/// format, pipe/url marker, and media file extension tokens.
+/// Never emits full file paths, basenames, usernames, home dirs, or URLs.
+pub fn sanitize_summary(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let total_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() && total_len < MAX_SUMMARY_BYTES {
+        let a = args[i]
+        let emitted = ""
+        if a == "-show_entries" && i + 1u64 < args.len() {
+            let se = sanitize_show_entries(args[i + 1u64])
+            emitted = if se.is_empty() { "-show_entries" } else { "-show_entries $se" }
+            i = i + 2u64
+        } else if (a == "-vf" || a == "-filter:v" || a == "-filter_complex" || a == "-lavfi") && i + 1u64 < args.len() {
+            let fn_names = sanitize_filter_names(args[i + 1u64])
+            emitted = if fn_names.is_empty() { a.clone() } else { "$a $fn_names" }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < args.len() {
+            let val = args[i + 1u64]
+            if extract_extension_token(val) is .Some(ext) {
+                emitted = "-i $ext"
+            } else {
+                emitted = "-i"
+            }
+            i = i + 2u64
+        } else if is_codec_or_format_flag(a) && i + 1u64 < args.len() {
+            let val = args[i + 1u64]
+            let safe_val = if a == "-of" || a == "-print_format" {
+                sanitize_show_entries(val)
+            } else if val.contains("/") || val.contains("\\") || val.contains("://") {
+                ""
+            } else {
+                clean_safe_token(val, 28u64)
+            }
+            emitted = if safe_val.is_empty() { a.clone() } else { "$a $safe_val" }
+            i = i + 2u64
+        } else if a.starts_with("-") && a.len() > 1u64 {
+            let safe_f = clean_safe_token(a, 24u64)
+            if !safe_f.is_empty() {
+                emitted = safe_f
+            }
+            i = i + 1u64
+        } else {
+            if extract_extension_token(a) is .Some(ext) {
+                emitted = ext
+            }
+            i = i + 1u64
+        }
+
+        if !emitted.is_empty() {
+            let next_len = total_len + emitted.len() + 1u64
+            if next_len <= MAX_SUMMARY_BYTES {
+                total_len = next_len
+                parts.push(move emitted)
+            } else {
+                break
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+pub fn format_entry_jsonl(entry: LedgerEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"ts\":")
+    out.push_u64(entry.ts)
+    out.push_str(",\"tool\":")
+    push_json_escaped(mut out, entry.tool)
+    out.push_str(",\"mode\":")
+    push_json_escaped(mut out, entry.mode)
+    out.push_str(",\"reason\":")
+    push_json_escaped(mut out, entry.reason)
+    out.push_str(",\"summary\":")
+    push_json_escaped(mut out, entry.summary)
+    out.push_str(",\"elapsed_ms\":")
+    out.push_u64(entry.elapsed_ms)
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// Append a JSONL line to `path`, rotating down to the newest ~half when file size >= `max_bytes`.
+pub fn append_line_with_rotation(path: str, line: str, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    if line.is_empty() {
+        return false
+    }
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => { return false }
+            }
+        }
+    }
+
+    let cur_size: u64 = try {
+        let st = std.sys.Fs.stat(path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+
+    if max_bytes > 0u64 && cur_size + line.len() > max_bytes {
+        let keep_target = max_bytes / 2u64
+        let kept = std.bytes.Bytes.with_capacity(keep_target + line.len() + 16u64)
+        let read_start: u64 = if cur_size > keep_target { cur_size - keep_target } else { 0u64 }
+        let tail_len = cur_size - read_start
+        if tail_len > 0u64 {
+            let rd_opt: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            match rd_opt {
+                .Some(rfd) => {
+                    let tail_buf = std.bytes.Bytes.with_capacity(tail_len)
+                    let got = try {
+                        std.sys.Fs.read_at(rfd, read_start, tail_len, mut tail_buf)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64
+                    }
+                    close_fd_quiet(move rfd)
+                    if got > 0u64 {
+                        let tv = tail_buf.view_of()
+                        let slice_start: u64 = 0u64
+                        if read_start > 0u64 {
+                            // Drop partial leading line
+                            while slice_start < got && tv[slice_start] != 10u8 {
+                                slice_start = slice_start + 1u64
+                            }
+                            if slice_start < got {
+                                slice_start = slice_start + 1u64
+                            }
+                        }
+                        if slice_start < got {
+                            kept.push_bytes(tv[slice_start..got])
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        kept.push_str(line)
+        let wrote = try {
+            std.sys.Fs.write_atomic(path, kept.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return wrote
+    }
+
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return false }
+    let ok = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    close_fd_quiet(move fd)
+    ok
+}
+
+/// Record a fallback event to the configured ledger (and emit a 1-line stderr notice
+/// ONLY when FFMPEG_BLOOD_FALLBACK_WARN=1).
+pub fn record(mode: str, reason: str, summary: str, elapsed_ms: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ffmpeg_blood.sys_native.NativeSys }
+{
+    if warn_enabled() {
+        let notice = if summary.is_empty() {
+            "[ffmpeg-blood] fallback mode=$mode reason=$reason"
+        } else {
+            "[ffmpeg-blood] fallback mode=$mode reason=$reason summary=$summary"
+        }
+        std.sys.Stdio.eprintln(notice)
+    }
+
+    let .Some(path) = resolve_ledger_path() else { return }
+    let ts = ffmpeg_blood.sys_native.unix_seconds()
+    let line = format_entry_jsonl(LedgerEntry {
+        ts,
+        tool: "ffmpeg-blood",
+        mode: mode.clone(),
+        reason: reason.clone(),
+        summary: summary.clone(),
+        elapsed_ms,
+    })
+    let _ = append_line_with_rotation(path, line, MAX_LEDGER_BYTES)
+}
+
+// ---------- Minimal JSONL reader & aggregator ----------
+
+priv fn skip_ws(s: str, pos_in: u64) -> u64 {
+    let p = pos_in
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            p = p + 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn parse_json_string(s: str, pos_in: u64) -> Option<(str, u64)> {
+    let p = skip_ws(s, pos_in)
+    if p >= s.len() || s.byte(p) != 34u8 { // '"'
+        return .None
+    }
+    p = p + 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 34u8 {
+            let val = try { out.to_str()? } catch { std.Malformed { .. } => { return .None } }
+            return .Some((val, p + 1u64))
+        } else if b == 92u8 { // '\\'
+            p = p + 1u64
+            if p >= s.len() { return .None }
+            let esc = s.byte(p)
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(esc) }
+            p = p + 1u64
+        } else {
+            out.push_byte(b)
+            p = p + 1u64
+        }
+    }
+    .None
+}
+
+priv fn extract_json_string_field(line: str, field_key: str) -> Option<str> {
+    let needle = "\"$field_key\":"
+    let idx_opt: Option<u64> = try {
+        Option.Some(line.find(needle)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    let .Some(idx) = idx_opt else { return .None }
+    if parse_json_string(line, idx + needle.len()) is .Some(pair) {
+        .Some(pair.0)
+    } else {
+        .None
+    }
+}
+
+priv fn bucket_cmp(a: AggBucket, b: AggBucket) -> std.Ordering {
+    // Descending by count; ties broken by mode then reason ascending.
+    if a.count > b.count {
+        std.Ordering.Less
+    } else if a.count < b.count {
+        std.Ordering.Greater
+    } else if a.mode < b.mode {
+        std.Ordering.Less
+    } else if a.mode > b.mode {
+        std.Ordering.Greater
+    } else if a.reason < b.reason {
+        std.Ordering.Less
+    } else if a.reason > b.reason {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn aggregate_jsonl(content: str) -> StatsReport {
+    let buckets: Vec<AggBucket> = []
+    let total: u64 = 0u64
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || !line.starts_with("{") {
+            continue
+        }
+        let mode_opt = extract_json_string_field(line, "mode")
+        let reason_opt = extract_json_string_field(line, "reason")
+        let .Some(mode) = mode_opt else { continue }
+        let .Some(reason) = reason_opt else { continue }
+        let summary = extract_json_string_field(line, "summary") ?? ""
+
+        total = total + 1u64
+
+        let found_idx: Option<u64> = .None
+        let bi: u64 = 0u64
+        while bi < buckets.len() {
+            if buckets[bi].mode == mode && buckets[bi].reason == reason {
+                found_idx = .Some(bi)
+                break
+            }
+            bi = bi + 1u64
+        }
+
+        match found_idx {
+            .Some(idx) => {
+                buckets[idx].count = buckets[idx].count + 1u64
+                if !summary.is_empty() && buckets[idx].examples.len() < 3u64 && !buckets[idx].examples.contains(summary) {
+                    buckets[idx].examples.push(move summary)
+                }
+            }
+            .None => {
+                let examples: Vec<str> = []
+                if !summary.is_empty() {
+                    examples.push(move summary)
+                }
+                buckets.push(AggBucket {
+                    mode,
+                    reason,
+                    count: 1u64,
+                    examples,
+                })
+            }
+        }
+    }
+
+    buckets.sort_by(bucket_cmp)
+    StatsReport { total, buckets }
+}
+
+pub fn read_stats(path: str) -> StatsReport needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    aggregate_jsonl(text)
+}
+
+pub fn clear_ledger(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn format_stats_text(report: StatsReport, ledger_path: str) -> str {
+    let out = "ffmpeg-blood fallback stats (ledger: $ledger_path, total: ${report.total})\n"
+    if report.buckets.is_empty() {
+        out.push("  (no fallbacks recorded)\n")
+        return out
+    }
+    for b in report.buckets {
+        out.push("  ${b.count}\t${b.mode}\t${b.reason}")
+        if !b.examples.is_empty() {
+            let joined = std.text.join(b.examples, " | ")
+            out.push("  [$joined]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn format_stats_json(report: StatsReport, ledger_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ledger\":")
+    push_json_escaped(mut out, ledger_path)
+    out.push_str(",\"total\":")
+    out.push_u64(report.total)
+    out.push_str(",\"entries\":[")
+    let first = true
+    for b in report.buckets {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        out.push_str("{\"mode\":")
+        push_json_escaped(mut out, b.mode)
+        out.push_str(",\"reason\":")
+        push_json_escaped(mut out, b.reason)
+        out.push_str(",\"count\":")
+        out.push_u64(b.count)
+        out.push_str(",\"examples\":[")
+        let ef = true
+        for ex in b.examples {
+            if !ef {
+                out.push_str(",")
+            }
+            ef = false
+            push_json_escaped(mut out, ex)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"total\":0,\"entries\":[]}\n" }
+}

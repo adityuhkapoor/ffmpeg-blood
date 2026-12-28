@@ -358,3 +358,507 @@ test "probe_native parses ffprobe CLI flags and formats PNG + WAV natively" {
         assert json_str.contains("\"height\": 720")
     }
 }
+
+priv fn make_trak_box(hdlr_fourcc: str, stco_offset: u32) -> std.bytes.Bytes {
+    let stco = std.bytes.Bytes.new()
+    stco.push_u32_be(20u32)
+    stco.push_str("stco")
+    stco.push_u32_be(0u32)
+    stco.push_u32_be(1u32)
+    stco.push_u32_be(stco_offset)
+
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_u32_be((8u64 + stco.len()).to_u32())
+    stbl.push_str("stbl")
+    stbl.push_bytes(stco.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    minf.push_u32_be((8u64 + stbl.len()).to_u32())
+    minf.push_str("minf")
+    minf.push_bytes(stbl.view_of())
+
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(32u32)
+    hdlr.push_str("hdlr")
+    hdlr.push_u32_be(0u32) // version + flags
+    hdlr.push_u32_be(0u32) // pre_defined
+    hdlr.push_str(hdlr_fourcc)
+    hdlr.push_u32_be(0u32) // reserved
+    hdlr.push_u32_be(0u32)
+    hdlr.push_u32_be(0u32)
+
+    let mdia = std.bytes.Bytes.new()
+    mdia.push_u32_be((8u64 + hdlr.len() + minf.len()).to_u32())
+    mdia.push_str("mdia")
+    mdia.push_bytes(hdlr.view_of())
+    mdia.push_bytes(minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be((8u64 + mdia.len()).to_u32())
+    trak.push_str("trak")
+    trak.push_bytes(mdia.view_of())
+    trak
+}
+
+test "planner exposes explicit fallback_reason strings" {
+    let hw = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-crf", "20", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert hw.fallback_reason == ""
+
+    let sw = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.Software,
+    )
+    assert sw.fallback_reason == "software_backend"
+
+    let pipe_in = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "pipe:0", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert pipe_in.fallback_reason == "stdin_pipe"
+
+    let stream = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "rtsp://example.invalid/live", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert stream.fallback_reason == "streaming"
+
+    let fc = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-filter_complex", "[0:v]negate[v]", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert fc.fallback_reason == "filter_complex"
+
+    let x264p = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-x264-params", "ref=4", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert x264p.fallback_reason == "x264_params"
+
+    let lossless = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-crf", "0", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert lossless.fallback_reason == "lossless"
+
+    let tenbit = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-pix_fmt", "yuv420p10le", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert tenbit.fallback_reason == "10bit"
+
+    let swf = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-vf", "eq=contrast=1.1", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert swf.fallback_reason == "sw_filter"
+
+    let copy = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c", "copy", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert copy.fallback_reason == "copy_only"
+
+    let nocl = ffmpeg_blood.planner.build_plan(
+        ["-n", "-i", "in.mp4", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert nocl.fallback_reason == "no_overwrite"
+}
+
+test "fallback_ledger sanitizes, aggregates, rotates, and clears" {
+    let summary = ffmpeg_blood.fallback_ledger.sanitize_summary([
+        "-y", "-i", "/home/example/videos/secret_clip.mp4",
+        "-vf", "select='eq(n,0)',scale=640:360",
+        "-c:v", "libx264", "-x264-params", "aq-mode=2",
+        "https://example.invalid/private/token.m3u8",
+        "/tmp/out_dir/result.mov",
+    ])
+    assert !summary.contains("example")
+    assert !summary.contains("secret_clip")
+    assert !summary.contains("private")
+    assert !summary.contains("token")
+    assert summary.contains("-i .mp4")
+    assert summary.contains("-c:v libx264")
+    assert summary.contains("select")
+    assert summary.contains("scale")
+    assert summary.contains("url")
+    assert summary.contains(".mov")
+
+    let l1 = ffmpeg_blood.fallback_ledger.format_entry_jsonl(ffmpeg_blood.fallback_ledger.LedgerEntry {
+        ts: 100u64, tool: "ffmpeg-blood", mode: "ffprobe", reason: "unsupported_entry", summary: "-show_entries packet=pts", elapsed_ms: 0u64,
+    })
+    let l2 = ffmpeg_blood.fallback_ledger.format_entry_jsonl(ffmpeg_blood.fallback_ledger.LedgerEntry {
+        ts: 101u64, tool: "ffmpeg-blood", mode: "sw-plan", reason: "x264_params", summary: "-c:v libx264 -x264-params", elapsed_ms: 1u64,
+    })
+    let l3 = ffmpeg_blood.fallback_ledger.format_entry_jsonl(ffmpeg_blood.fallback_ledger.LedgerEntry {
+        ts: 102u64, tool: "ffmpeg-blood", mode: "ffprobe", reason: "unsupported_entry", summary: "-show_entries frame=pict_type", elapsed_ms: 2u64,
+    })
+    let combined = "$l1$l2$l3"
+    let report = ffmpeg_blood.fallback_ledger.aggregate_jsonl(combined)
+    assert report.total == 3u64
+    assert report.buckets.len() == 2u64
+    assert report.buckets[0u64].mode == "ffprobe"
+    assert report.buckets[0u64].count == 2u64
+    assert report.buckets[0u64].examples.len() == 2u64
+    assert report.buckets[1u64].mode == "sw-plan"
+    assert report.buckets[1u64].count == 1u64
+
+    let json_out = ffmpeg_blood.fallback_ledger.format_stats_json(report, "fallbacks.jsonl")
+    assert json_out.contains("\"total\":3")
+    assert json_out.contains("\"reason\":\"unsupported_entry\"")
+
+    let text_out = ffmpeg_blood.fallback_ledger.format_stats_text(report, "fallbacks.jsonl")
+    assert text_out.contains("total: 3")
+    assert text_out.contains("unsupported_entry")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_ledger_")?
+        defer dir.close()?
+        let log_path = std.path.join(dir.path(), "fallbacks.jsonl")
+
+        let idx: u64 = 0u64
+        while idx < 12u64 {
+            let entry_line = ffmpeg_blood.fallback_ledger.format_entry_jsonl(ffmpeg_blood.fallback_ledger.LedgerEntry {
+                ts: 1000u64 + idx,
+                tool: "ffmpeg-blood",
+                mode: "sw-plan",
+                reason: "lossless",
+                summary: "-i .mp4 -c:v libx264 -crf 0",
+                elapsed_ms: idx,
+            })
+            assert ffmpeg_blood.fallback_ledger.append_line_with_rotation(log_path, entry_line, 400u64)
+            idx = idx + 1u64
+        }
+        let st = std.sys.Fs.stat(log_path)?
+        assert st.len <= 400u64
+        let after_rot = ffmpeg_blood.fallback_ledger.read_stats(log_path)
+        assert after_rot.total >= 1u64 && after_rot.total < 12u64
+
+        assert ffmpeg_blood.fallback_ledger.clear_ledger(log_path)
+        assert !(std.sys.Fs.exists(log_path)?)
+    }
+}
+
+test "probe_native supports JPEG, WebP, GIF, FLAC, MP3, OGG and exact fallback reasons" {
+    // Exact fallback reasons
+    let r_empty = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason([])
+    assert r_empty.query.is_none() && r_empty.fallback_reason == "empty_args"
+
+    let r_entry = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
+        ["-v", "error", "-show_entries", "packet=pts", "a.mp4"],
+    )
+    assert r_entry.query.is_none() && r_entry.fallback_reason == "unsupported_entry"
+
+    let r_of = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
+        ["-v", "error", "-show_format", "-of", "xml", "a.mp4"],
+    )
+    assert r_of.query.is_none() && r_of.fallback_reason == "unsupported_of"
+
+    let r_flag = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
+        ["-v", "error", "-count_frames", "-show_streams", "a.mp4"],
+    )
+    assert r_flag.query.is_none() && r_flag.fallback_reason == "unsupported_flag"
+
+    let r_net = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
+        ["-v", "error", "-show_format", "https://example.invalid/v.mp4"],
+    )
+    assert r_net.query.is_none() && r_net.fallback_reason == "network_or_pipe"
+
+    // Common agent flag combos must stay on the native fast-path
+    let r_combo = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason([
+        "-v", "error", "-hide_banner", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,codec_name,r_frame_rate,nb_frames:format=duration,size,bit_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1", "clip.mp4",
+    ])
+    assert r_combo.query.is_some() && r_combo.fallback_reason == ""
+
+    // 1. Synthetic JPEG (SOF0 640x480 yuvj420p)
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_byte(255u8); jpg.push_byte(216u8) // SOI
+    jpg.push_byte(255u8); jpg.push_byte(224u8) // APP0
+    jpg.push_u16_be(6u16); jpg.push_str("JFIF")
+    jpg.push_byte(255u8); jpg.push_byte(192u8) // SOF0
+    jpg.push_u16_be(17u16) // len = 2 + 15
+    jpg.push_byte(8u8)     // precision
+    jpg.push_u16_be(480u16) // height
+    jpg.push_u16_be(640u16) // width
+    jpg.push_byte(3u8)     // 3 components
+    jpg.push_byte(1u8); jpg.push_byte(34u8); jpg.push_byte(0u8) // Y 2x2
+    jpg.push_byte(2u8); jpg.push_byte(17u8); jpg.push_byte(1u8) // Cb 1x1
+    jpg.push_byte(3u8); jpg.push_byte(17u8); jpg.push_byte(1u8) // Cr 1x1
+
+    // 2. Synthetic WebP VP8L (320x240 argb) and VP8X (1920x1080 yuva420p)
+    let webp_l = std.bytes.Bytes.new()
+    webp_l.push_str("RIFF"); webp_l.push_u32_le(18u32); webp_l.push_str("WEBP")
+    webp_l.push_str("VP8L"); webp_l.push_u32_le(5u32)
+    webp_l.push_byte(47u8) // 0x2F signature
+    let wl_bits: u32 = (319u32) | (239u32 << 14u32)
+    webp_l.push_u32_le(wl_bits)
+    webp_l.push_byte(0u8) // padding
+
+    let webp_x = std.bytes.Bytes.new()
+    webp_x.push_str("RIFF"); webp_x.push_u32_le(22u32); webp_x.push_str("WEBP")
+    webp_x.push_str("VP8X"); webp_x.push_u32_le(10u32)
+    webp_x.push_byte(16u8) // alpha flag
+    webp_x.push_byte(0u8); webp_x.push_byte(0u8); webp_x.push_byte(0u8)
+    // width-1 = 1919 (0x00077F)
+    webp_x.push_byte(127u8); webp_x.push_byte(7u8); webp_x.push_byte(0u8)
+    // height-1 = 1079 (0x000437)
+    webp_x.push_byte(55u8); webp_x.push_byte(4u8); webp_x.push_byte(0u8)
+
+    // 3. Synthetic GIF89a (120x80, 2 frames, 25cs + 25cs = 500000us)
+    let gif = std.bytes.Bytes.new()
+    gif.push_str("GIF89a")
+    gif.push_u16_le(120u16); gif.push_u16_le(80u16)
+    gif.push_byte(0u8); gif.push_byte(0u8); gif.push_byte(0u8) // no GCT
+    // Frame 1 GCE (25 cs) + image
+    gif.push_byte(33u8); gif.push_byte(249u8); gif.push_byte(4u8); gif.push_byte(0u8)
+    gif.push_u16_le(25u16); gif.push_byte(0u8); gif.push_byte(0u8)
+    gif.push_byte(44u8); gif.push_u16_le(0u16); gif.push_u16_le(0u16); gif.push_u16_le(120u16); gif.push_u16_le(80u16); gif.push_byte(0u8)
+    gif.push_byte(2u8); gif.push_byte(1u8); gif.push_byte(0u8); gif.push_byte(0u8)
+    // Frame 2 GCE (25 cs) + image
+    gif.push_byte(33u8); gif.push_byte(249u8); gif.push_byte(4u8); gif.push_byte(0u8)
+    gif.push_u16_le(25u16); gif.push_byte(0u8); gif.push_byte(0u8)
+    gif.push_byte(44u8); gif.push_u16_le(0u16); gif.push_u16_le(0u16); gif.push_u16_le(120u16); gif.push_u16_le(80u16); gif.push_byte(0u8)
+    gif.push_byte(2u8); gif.push_byte(1u8); gif.push_byte(0u8); gif.push_byte(0u8)
+    gif.push_byte(59u8) // trailer
+
+    // 4. Synthetic FLAC (44100 Hz, stereo, 88200 samples = 2.000000 s)
+    let flac = std.bytes.Bytes.new()
+    flac.push_str("fLaC")
+    flac.push_byte(128u8) // last block, type=0 (STREAMINFO)
+    flac.push_u24_be(34u32)
+    flac.push_u16_be(4096u16); flac.push_u16_be(4096u16)
+    flac.push_u24_be(0u32); flac.push_u24_be(0u32)
+    // sample_rate=44100 (0x0AC44), channels=2 (bits=001), bps=16 (bits=01111)
+    let sr: u64 = 44100u64
+    flac.push_byte(((sr >> 12u64) & 255u64).to_u8())
+    flac.push_byte(((sr >> 4u64) & 255u64).to_u8())
+    flac.push_byte((((sr & 15u64) << 4u64) | 2u64 | 0u64).to_u8()) // ch=2 -> (1<<1)=2, bps_hi=0
+    flac.push_byte(240u8) // bps_lo=15 (16-1), total_samples_hi=0
+    flac.push_u32_be(88200u32) // 2.000000 s
+    let md5i: u64 = 0u64
+    while md5i < 16u64 {
+        flac.push_byte(0u8)
+        md5i = md5i + 1u64
+    }
+
+    // 5. Synthetic MP3 (ID3v2 + MPEG1 L3 128kbps 48kHz stereo + Xing 100 frames)
+    let mp3 = std.bytes.Bytes.new()
+    mp3.push_str("ID3")
+    mp3.push_byte(3u8); mp3.push_byte(0u8); mp3.push_byte(0u8)
+    mp3.push_byte(0u8); mp3.push_byte(0u8); mp3.push_byte(0u8); mp3.push_byte(4u8) // size = 4
+    mp3.push_u32_be(0u32)
+    // MPEG1 L3 header: FF FB 94 00 (ver=3, layer=1, no crc, br=9=128kbps, sr=1=48kHz, stereo)
+    mp3.push_byte(255u8); mp3.push_byte(251u8); mp3.push_byte(148u8); mp3.push_byte(0u8)
+    let si: u64 = 0u64
+    while si < 32u64 { // MPEG1 stereo side info
+        mp3.push_byte(0u8)
+        si = si + 1u64
+    }
+    mp3.push_str("Xing")
+    mp3.push_u32_be(1u32)   // frames flag
+    mp3.push_u32_be(100u32) // 100 frames * 1152 / 48000 = 2.400000 s
+
+    // 6. Synthetic OGG Opus (2 ch, 48000 Hz, pre_skip=312, granule=48312 -> 1.000000 s)
+    let ogg_opus = std.bytes.Bytes.new()
+    ogg_opus.push_str("OggS")
+    ogg_opus.push_byte(0u8) // version
+    ogg_opus.push_byte(2u8) // BOS
+    ogg_opus.push_u64_le(48312u64) // granule = 48000 + 312
+    ogg_opus.push_u32_le(77u32) // serial
+    ogg_opus.push_u32_le(0u32)  // seq
+    ogg_opus.push_u32_le(0u32)  // crc placeholder
+    ogg_opus.push_byte(1u8)     // 1 segment
+    ogg_opus.push_byte(19u8)    // segment size 19
+    ogg_opus.push_str("OpusHead")
+    ogg_opus.push_byte(1u8)     // version
+    ogg_opus.push_byte(2u8)     // channels
+    ogg_opus.push_u16_le(312u16) // pre_skip
+    ogg_opus.push_u32_le(48000u32) // input_sr
+    ogg_opus.push_u16_le(0u16)  // gain
+    ogg_opus.push_byte(0u8)     // mapping family
+
+    // 7. Synthetic OGG Vorbis (1 ch, 44100 Hz, granule=44100 -> 1.000000 s)
+    let ogg_vorbis = std.bytes.Bytes.new()
+    ogg_vorbis.push_str("OggS")
+    ogg_vorbis.push_byte(0u8)
+    ogg_vorbis.push_byte(2u8)
+    ogg_vorbis.push_u64_le(44100u64)
+    ogg_vorbis.push_u32_le(88u32)
+    ogg_vorbis.push_u32_le(0u32)
+    ogg_vorbis.push_u32_le(0u32)
+    ogg_vorbis.push_byte(1u8)
+    ogg_vorbis.push_byte(30u8)
+    ogg_vorbis.push_byte(1u8)
+    ogg_vorbis.push_str("vorbis")
+    ogg_vorbis.push_u32_le(0u32)      // version
+    ogg_vorbis.push_byte(1u8)         // channels
+    ogg_vorbis.push_u32_le(44100u32)  // sample_rate
+    ogg_vorbis.push_u32_le(0u32)      // br_max
+    ogg_vorbis.push_u32_le(96000u32)  // br_nominal
+    ogg_vorbis.push_u32_le(0u32)      // br_min
+    ogg_vorbis.push_byte(0u8)         // blocksize
+    ogg_vorbis.push_byte(1u8)         // framing
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_probe_ext_")?
+        defer dir.close()?
+
+        let jpg_p = std.path.join(dir.path(), "a.jpg")
+        let wl_p = std.path.join(dir.path(), "l.webp")
+        let wx_p = std.path.join(dir.path(), "x.webp")
+        let gif_p = std.path.join(dir.path(), "anim.gif")
+        let flac_p = std.path.join(dir.path(), "t.flac")
+        let mp3_p = std.path.join(dir.path(), "t.mp3")
+        let opus_p = std.path.join(dir.path(), "o.ogg")
+        let vorb_p = std.path.join(dir.path(), "v.ogg")
+
+        std.sys.Fs.write(jpg_p, std.bytes.Bytes.into_vec(move jpg))?
+        std.sys.Fs.write(wl_p, std.bytes.Bytes.into_vec(move webp_l))?
+        std.sys.Fs.write(wx_p, std.bytes.Bytes.into_vec(move webp_x))?
+        std.sys.Fs.write(gif_p, std.bytes.Bytes.into_vec(move gif))?
+        std.sys.Fs.write(flac_p, std.bytes.Bytes.into_vec(move flac))?
+        std.sys.Fs.write(mp3_p, std.bytes.Bytes.into_vec(move mp3))?
+        std.sys.Fs.write(opus_p, std.bytes.Bytes.into_vec(move ogg_opus))?
+        std.sys.Fs.write(vorb_p, std.bytes.Bytes.into_vec(move ogg_vorbis))?
+
+        let .Some(ji) = ffmpeg_blood.probe_native.inspect_file(jpg_p) else { assert false }
+        assert ji.streams[0u64].codec_name == "mjpeg"
+        assert ji.streams[0u64].width == 640u64 && ji.streams[0u64].height == 480u64
+        assert ji.streams[0u64].pix_fmt == "yuvj420p"
+
+        let .Some(wli) = ffmpeg_blood.probe_native.inspect_file(wl_p) else { assert false }
+        assert wli.streams[0u64].codec_name == "webp"
+        assert wli.streams[0u64].width == 320u64 && wli.streams[0u64].height == 240u64
+        assert wli.streams[0u64].pix_fmt == "argb"
+
+        let .Some(wxi) = ffmpeg_blood.probe_native.inspect_file(wx_p) else { assert false }
+        assert wxi.streams[0u64].codec_name == "webp"
+        assert wxi.streams[0u64].width == 1920u64 && wxi.streams[0u64].height == 1080u64
+        assert wxi.streams[0u64].pix_fmt == "yuva420p"
+
+        let .Some(gi) = ffmpeg_blood.probe_native.inspect_file(gif_p) else { assert false }
+        assert gi.streams[0u64].codec_name == "gif"
+        assert gi.streams[0u64].width == 120u64 && gi.streams[0u64].height == 80u64
+        assert gi.streams[0u64].pix_fmt == "bgra"
+        assert gi.streams[0u64].nb_frames == 2u64
+        assert gi.duration_us == 500000u64
+
+        let .Some(fi) = ffmpeg_blood.probe_native.inspect_file(flac_p) else { assert false }
+        assert fi.streams[0u64].codec_name == "flac"
+        assert fi.streams[0u64].sample_rate == 44100u64
+        assert fi.streams[0u64].channels == 2u64
+        assert fi.duration_us == 2000000u64
+
+        let .Some(mi) = ffmpeg_blood.probe_native.inspect_file(mp3_p) else { assert false }
+        assert mi.streams[0u64].codec_name == "mp3"
+        assert mi.streams[0u64].sample_rate == 48000u64
+        assert mi.streams[0u64].channels == 2u64
+        assert mi.streams[0u64].nb_frames == 100u64
+        assert mi.duration_us == 2400000u64
+
+        let .Some(oi) = ffmpeg_blood.probe_native.inspect_file(opus_p) else { assert false }
+        assert oi.streams[0u64].codec_name == "opus"
+        assert oi.streams[0u64].sample_rate == 48000u64
+        assert oi.streams[0u64].channels == 2u64
+        assert oi.duration_us == 1000000u64
+
+        let .Some(vi) = ffmpeg_blood.probe_native.inspect_file(vorb_p) else { assert false }
+        assert vi.streams[0u64].codec_name == "vorbis"
+        assert vi.streams[0u64].sample_rate == 44100u64
+        assert vi.streams[0u64].channels == 1u64
+        assert vi.duration_us == 1000000u64
+    }
+}
+
+test "mp4_copy detects -c copy -an, strips audio trak, patches stco, and guards mvex/-n" {
+    assert ffmpeg_blood.planner.detect_audio_strip_remux(
+        ["-y", "-i", "in.mp4", "-c", "copy", "-an", "out.mp4"],
+    ).is_some()
+    let with_fs = ffmpeg_blood.planner.detect_audio_strip_remux(
+        ["-n", "-i", "in.mov", "-c:v", "copy", "-an", "-movflags", "+faststart", "out.mov"],
+    )
+    assert with_fs.is_some()
+    assert !(with_fs ?? ffmpeg_blood.planner.AudioStripRemux { input: "", output: "", overwrite: true, faststart: false }).overwrite
+    assert (with_fs ?? ffmpeg_blood.planner.AudioStripRemux { input: "", output: "", overwrite: false, faststart: false }).faststart
+    assert ffmpeg_blood.planner.detect_audio_strip_remux(
+        ["-y", "-ss", "1", "-i", "in.mp4", "-c", "copy", "-an", "out.mp4"],
+    ).is_none()
+
+    // Case 1: moov after mdat + faststart -> drop soun trak, move moov before mdat, stco += new_moov_len
+    let vid_trak1 = make_trak_box("vide", 24u32)
+    let aud_trak1 = make_trak_box("soun", 28u32)
+    let new_moov_expected_len = 8u64 + vid_trak1.len()
+
+    let moov1 = std.bytes.Bytes.new()
+    moov1.push_u32_be((8u64 + vid_trak1.len() + aud_trak1.len()).to_u32())
+    moov1.push_str("moov")
+    moov1.push_bytes(vid_trak1.view_of())
+    moov1.push_bytes(aud_trak1.view_of())
+
+    let file1 = std.bytes.Bytes.new()
+    file1.push_u32_be(16u32); file1.push_str("ftyp"); file1.push_str("isom"); file1.push_u32_be(0u32)
+    file1.push_u32_be(16u32); file1.push_str("mdat"); file1.push_str("PAYLOAD!")
+    file1.push_bytes(moov1.view_of())
+
+    // Case 2: moov before mdat, no faststart -> drop soun trak, stco -= aud_trak_len
+    let vid_trak2 = make_trak_box("vide", 16u32 + moov1.len().to_u32() + 8u32)
+    let aud_trak2 = make_trak_box("soun", 16u32 + moov1.len().to_u32() + 12u32)
+    let aud_len = aud_trak2.len()
+    let old_stco2 = 16u64 + moov1.len() + 8u64
+
+    let moov2 = std.bytes.Bytes.new()
+    moov2.push_u32_be((8u64 + vid_trak2.len() + aud_trak2.len()).to_u32())
+    moov2.push_str("moov")
+    moov2.push_bytes(vid_trak2.view_of())
+    moov2.push_bytes(aud_trak2.view_of())
+
+    let file2 = std.bytes.Bytes.new()
+    file2.push_u32_be(16u32); file2.push_str("ftyp"); file2.push_str("isom"); file2.push_u32_be(0u32)
+    file2.push_bytes(moov2.view_of())
+    file2.push_u32_be(16u32); file2.push_str("mdat"); file2.push_str("PAYLOAD!")
+
+    // Case 3: fragmented mvex inside moov -> filter_moov_video_only must return None
+    let mvex_moov = std.bytes.Bytes.new()
+    let vid_trak3 = make_trak_box("vide", 24u32)
+    mvex_moov.push_u32_be((8u64 + vid_trak3.len() + 8u64).to_u32())
+    mvex_moov.push_str("moov")
+    mvex_moov.push_bytes(vid_trak3.view_of())
+    mvex_moov.push_u32_be(8u32); mvex_moov.push_str("mvex")
+    assert ffmpeg_blood.mp4_copy.filter_moov_video_only(mvex_moov.view_of(), 8u64).is_none()
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_mp4copy_")?
+        defer dir.close()?
+
+        let in1 = std.path.join(dir.path(), "in1.mp4")
+        let out1 = std.path.join(dir.path(), "out1.mp4")
+        std.sys.Fs.write(in1, std.bytes.Bytes.into_vec(move file1))?
+        assert ffmpeg_blood.mp4_copy.run_audio_strip_remux(in1, out1, true, true)
+        let ob1 = std.sys.Fs.read(out1)?
+        let v1 = ob1.view_of()
+        // ftyp(16) + new_moov + mdat(16)
+        assert v1.len() == 16u64 + new_moov_expected_len + 16u64
+        let moov_sz1 = ffmpeg_blood.mp4_faststart.read_u32_be(v1, 16u64).to_u64()
+        assert moov_sz1 == new_moov_expected_len
+        let stco1 = ffmpeg_blood.mp4_faststart.read_u32_be(v1, 16u64 + new_moov_expected_len - 4u64).to_u64()
+        assert stco1 == 24u64 + new_moov_expected_len
+
+        // -n safety: must refuse to overwrite existing out1
+        assert !ffmpeg_blood.mp4_copy.run_audio_strip_remux(in1, out1, false, true)
+
+        let in2 = std.path.join(dir.path(), "in2.mp4")
+        let out2 = std.path.join(dir.path(), "out2.mp4")
+        std.sys.Fs.write(in2, std.bytes.Bytes.into_vec(move file2))?
+        assert ffmpeg_blood.mp4_copy.run_audio_strip_remux(in2, out2, true, false)
+        let ob2 = std.sys.Fs.read(out2)?
+        let v2 = ob2.view_of()
+        assert v2.len() == 16u64 + new_moov_expected_len + 16u64
+        let stco2 = ffmpeg_blood.mp4_faststart.read_u32_be(v2, 16u64 + new_moov_expected_len - 4u64).to_u64()
+        assert stco2 == old_stco2 - aud_len
+    }
+}

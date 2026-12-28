@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -96,6 +97,11 @@ static uint64_t fb_popcount64(uint64_t x) {
     return (uint64_t)__builtin_popcountll(x);
 }
 #endif
+
+uint64_t fb_unix_seconds(void) {
+    time_t t = time(NULL);
+    return t > 0 ? (uint64_t)t : 0ULL;
+}
 
 uint64_t fb_cpu_count(void) {
 #if defined(__APPLE__)

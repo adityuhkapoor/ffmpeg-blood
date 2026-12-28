@@ -1,0 +1,312 @@
+namespace ffmpeg_blood.mp4_copy
+
+// Pure-Blood MP4/MOV `-c copy -an [-movflags +faststart]` remuxer.
+// Drops non-video `trak` boxes (`hdlr` != `vide`), optionally relocates `moov` before `mdat`,
+// and patches every remaining `stco`/`co64` chunk offset accurately with zero subprocess spawn.
+// Safely returns `false` on fragmented MP4 (`mvex`/`moof`), unexpected layouts, or `-n` collisions
+// so the caller falls back transparently to upstream `ffmpeg`.
+
+priv fn read_box_hdr(d: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    // Returns (box_size, header_size)
+    if pos + 8u64 > end {
+        return .None
+    }
+    let size32 = ffmpeg_blood.mp4_faststart.read_u32_be(d, pos).to_u64()
+    if size32 == 0u64 {
+        .Some((end - pos, 8u64))
+    } else if size32 == 1u64 {
+        if pos + 16u64 > end {
+            return .None
+        }
+        let sz64 = ffmpeg_blood.mp4_faststart.read_u64_be(d, pos + 8u64)
+        if sz64 < 16u64 || pos + sz64 > end {
+            .None
+        } else {
+            .Some((sz64, 16u64))
+        }
+    } else if size32 < 8u64 || pos + size32 > end {
+        .None
+    } else {
+        .Some((size32, 8u64))
+    }
+}
+
+/// Inspect a `trak` box and return `.Some(true)` if its `mdia -> hdlr` handler type is `vide`,
+/// `.Some(false)` if another valid handler type (e.g. `soun`, `subt`, `text`), or `.None` if malformed.
+priv fn trak_is_video(d: [u8], start: u64, end: u64) -> Option<bool> {
+    let pos = start
+    while pos + 8u64 <= end {
+        let .Some(hdr_info) = read_box_hdr(d, pos, end) else { return .None }
+        let bsize = hdr_info.0
+        let bhdr = hdr_info.1
+        if ffmpeg_blood.mp4_faststart.slice_tag_eq(d, pos + 4u64, 109u8, 100u8, 105u8, 97u8) { // mdia
+            let mp = pos + bhdr
+            let mend = pos + bsize
+            while mp + 8u64 <= mend {
+                let .Some(mh) = read_box_hdr(d, mp, mend) else { return .None }
+                let msize = mh.0
+                let mhdr = mh.1
+                if ffmpeg_blood.mp4_faststart.slice_tag_eq(d, mp + 4u64, 104u8, 100u8, 108u8, 114u8) { // hdlr
+                    let hstart = mp + mhdr
+                    if hstart + 12u64 > mp + msize {
+                        return .None
+                    }
+                    // hdlr: version(1) + flags(3) + pre_defined(4) + handler_type(4)
+                    return .Some(ffmpeg_blood.mp4_faststart.slice_tag_eq(d, hstart + 8u64, 118u8, 105u8, 100u8, 101u8)) // vide
+                }
+                mp = mp + msize
+            }
+        }
+        pos = pos + bsize
+    }
+    .None
+}
+
+/// Filter a raw `moov` box byte slice, keeping only `trak` boxes whose handler is `vide`
+/// and keeping all non-`trak` child boxes unchanged.
+/// Returns `.None` if `mvex` (fragmented MP4) is encountered, framing is malformed, or no video tracks remain.
+pub fn filter_moov_video_only(moov: [u8], header_size: u64) -> Option<std.bytes.Bytes> {
+    let moov_len = moov.len()
+    if header_size > moov_len || moov_len < 8u64 {
+        return .None
+    }
+
+    // First scan children to validate framing, reject mvex, and collect kept ranges.
+    let body = std.bytes.Bytes.with_capacity(moov_len)
+    let video_traks: u64 = 0u64
+    let pos = header_size
+
+    while pos < moov_len {
+        let .Some(hi) = read_box_hdr(moov, pos, moov_len) else { return .None }
+        let bsize = hi.0
+        let bhdr = hi.1
+
+        // Reject fragmented MP4 (`mvex`).
+        if ffmpeg_blood.mp4_faststart.slice_tag_eq(moov, pos + 4u64, 109u8, 118u8, 101u8, 120u8) {
+            return .None
+        }
+
+        if ffmpeg_blood.mp4_faststart.slice_tag_eq(moov, pos + 4u64, 116u8, 114u8, 97u8, 107u8) { // trak
+            let .Some(is_vid) = trak_is_video(moov, pos + bhdr, pos + bsize) else { return .None }
+            if is_vid {
+                body.push_bytes(moov[pos..(pos + bsize)])
+                video_traks = video_traks + 1u64
+            }
+        } else {
+            body.push_bytes(moov[pos..(pos + bsize)])
+        }
+
+        pos = pos + bsize
+    }
+
+    if pos != moov_len || video_traks == 0u64 {
+        return .None
+    }
+
+    let body_len = body.len()
+    let total_32 = 8u64 + body_len
+    let out = std.bytes.Bytes.with_capacity(if total_32 <= 4294967295u64 { total_32 } else { 16u64 + body_len })
+    if total_32 <= 4294967295u64 {
+        out.push_u32_be(total_32.to_u32())
+        out.push_str("moov")
+    } else {
+        out.push_u32_be(1u32)
+        out.push_str("moov")
+        out.push_u64_be(16u64 + body_len)
+    }
+    out.push_bytes(body.view_of())
+    .Some(out)
+}
+
+/// Pure-Blood MP4/MOV `-c copy -an [-movflags +faststart]` remuxer.
+/// Returns `true` on success, or `false` to fall back cleanly to upstream `ffmpeg`.
+pub fn run_audio_strip_remux(
+    input_path: str,
+    output_path: str,
+    overwrite: bool,
+    faststart: bool,
+) -> bool needs { std.sys.Fs } {
+    if !overwrite {
+        let dst_exists = try {
+            std.sys.Fs.exists(output_path)?
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        if dst_exists {
+            return false
+        }
+    }
+
+    let src_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(input_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(src_fd) = src_opt else { return false }
+
+    let file_size: u64 = try {
+        std.sys.Fs.size(src_fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if file_size < 16u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let boxes_opt = ffmpeg_blood.mp4_faststart.scan_top_boxes(src_fd, file_size)
+    let .Some(boxes) = boxes_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let ftyp_idx: Option<u64> = .None
+    let moov_idx: Option<u64> = .None
+    let first_mdat_idx: Option<u64> = .None
+    let moov_count: u64 = 0u64
+
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let k = boxes[bi].kind
+        if ffmpeg_blood.mp4_faststart.tag_eq(k, 102u8, 116u8, 121u8, 112u8) { // ftyp
+            if ftyp_idx.is_none() {
+                ftyp_idx = .Some(bi)
+            }
+        } else if ffmpeg_blood.mp4_faststart.tag_eq(k, 109u8, 111u8, 111u8, 118u8) { // moov
+            moov_idx = .Some(bi)
+            moov_count = moov_count + 1u64
+        } else if ffmpeg_blood.mp4_faststart.tag_eq(k, 109u8, 100u8, 97u8, 116u8) { // mdat
+            if first_mdat_idx.is_none() {
+                first_mdat_idx = .Some(bi)
+            }
+        } else if ffmpeg_blood.mp4_faststart.tag_eq(k, 109u8, 111u8, 111u8, 102u8) { // moof (fragmented)
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+            return false
+        }
+        bi = bi + 1u64
+    }
+
+    if moov_count != 1u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+    let .Some(m_idx) = moov_idx else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+    let .Some(d_idx) = first_mdat_idx else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let moov_box = boxes[m_idx]
+    if moov_box.size > 67108864u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let moov_raw = std.bytes.Bytes.with_capacity(moov_box.size)
+    let read_n = try {
+        std.sys.Fs.read_at(src_fd, moov_box.offset, moov_box.size, mut moov_raw)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if read_n != moov_box.size {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let new_moov_opt = filter_moov_video_only(moov_raw.view_of(), moov_box.header_size)
+    let .Some(new_moov) = new_moov_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let new_moov_size = new_moov.len()
+    let new_moov_hdr: u64 = if ffmpeg_blood.mp4_faststart.read_u32_be(new_moov.view_of(), 0u64) == 1u32 { 16u64 } else { 8u64 }
+
+    let moov_before_mdat = m_idx < d_idx
+    let relocate_before_mdat = !moov_before_mdat && faststart
+    let insert_after_ftyp = if ftyp_idx is .Some(fi) { fi == 0u64 } else { false }
+
+    // Exact chunk offset delta for the three top-level layouts:
+    // 1. moov already before mdat: mdat shifts by (new_moov_size - old_moov_size) (usually negative)
+    // 2. moov after mdat + faststart: mdat shifts forward by +new_moov_size
+    // 3. moov after mdat, no faststart: mdat does not move -> delta = 0
+    let delta: i64 = if moov_before_mdat {
+        new_moov_size.to_i64() - moov_box.size.to_i64()
+    } else if relocate_before_mdat {
+        new_moov_size.to_i64()
+    } else {
+        0i64
+    }
+
+    if delta != 0i64 {
+        if !ffmpeg_blood.mp4_faststart.patch_moov_offsets(
+            mut new_moov.slice_mut(0u64, new_moov_size),
+            new_moov_hdr,
+            new_moov_size,
+            delta,
+        ) {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+            return false
+        }
+    }
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let ok = true
+    if relocate_before_mdat {
+        if insert_after_ftyp {
+            ok = ffmpeg_blood.mp4_faststart.copy_range(src_fd, dst_fd, boxes[0u64].offset, boxes[0u64].size)
+        }
+        if ok {
+            ok = try {
+                std.sys.Fs.write_all(dst_fd, new_moov.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        if ok {
+            let wi: u64 = if insert_after_ftyp { 1u64 } else { 0u64 }
+            while wi < boxes.len() && ok {
+                if wi != m_idx {
+                    ok = ffmpeg_blood.mp4_faststart.copy_range(src_fd, dst_fd, boxes[wi].offset, boxes[wi].size)
+                }
+                wi = wi + 1u64
+            }
+        }
+    } else {
+        // Keep original top-level box order, substituting `new_moov` in place of `moov`.
+        let wi: u64 = 0u64
+        while wi < boxes.len() && ok {
+            if wi == m_idx {
+                ok = try {
+                    std.sys.Fs.write_all(dst_fd, new_moov.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            } else {
+                ok = ffmpeg_blood.mp4_faststart.copy_range(src_fd, dst_fd, boxes[wi].offset, boxes[wi].size)
+            }
+            wi = wi + 1u64
+        }
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}

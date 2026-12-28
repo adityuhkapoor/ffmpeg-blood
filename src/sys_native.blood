@@ -21,6 +21,7 @@ pub shareable extern service NativeSys {
     fn is_arm64() -> i32 = "fb_is_arm64";
     fn detect_gpu_backend() -> i32 = "fb_detect_gpu_backend";
     fn cpu_count() -> u64 = "fb_cpu_count";
+    fn unix_seconds() -> u64 = "fb_unix_seconds";
     fn adaptive_slots(requested: u64) -> u64 = "fb_adaptive_slots";
     fn install_signal_forwarders() = "fb_install_signal_forwarders";
     fn exec_packed(prog: [u8], argv_buf: [u8], argc: u64) -> i32 = "fb_exec_packed";
@@ -57,6 +58,10 @@ pub fn backend_from_id(id: i32) -> Backend {
 
 pub fn detect_backend() -> Backend needs { NativeSys } {
     backend_from_id(NativeSys.detect_gpu_backend())
+}
+
+pub fn unix_seconds() -> u64 needs { NativeSys } {
+    NativeSys.unix_seconds()
 }
 
 pub fn backend_name(b: Backend) -> str {
