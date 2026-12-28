@@ -630,6 +630,32 @@ priv fn patch_tkhd_duration(box_in: [u8], new_dur: u64) -> Option<std.bytes.Byte
     }
 }
 
+priv fn trak_is_video(d: [u8], trak_start: u64, trak_end: u64) -> bool {
+    let pos = trak_start
+    while pos < trak_end {
+        let .Some(hi) = read_box_hdr(d, pos, trak_end) else { return false }
+        let bend = pos + hi.0
+        if tag_is(d, pos + 4u64, 109u8, 100u8, 105u8, 97u8) { // mdia
+            let mp = pos + hi.1
+            while mp < bend {
+                let .Some(mhi) = read_box_hdr(d, mp, bend) else { return false }
+                let mend = mp + mhi.0
+                if tag_is(d, mp + 4u64, 104u8, 100u8, 108u8, 114u8) { // hdlr
+                    let hbody = mp + mhi.1
+                    if hbody + 12u64 > mend {
+                        return false
+                    }
+                    return tag_is(d, hbody + 8u64, 118u8, 105u8, 100u8, 101u8) // vide
+                }
+                mp = mend
+            }
+            return false
+        }
+        pos = bend
+    }
+    false
+}
+
 priv fn parse_trak(
     d: [u8],
     trak_start: u64,
@@ -1081,6 +1107,10 @@ priv fn parse_mp4_file(path: str, file_idx: u64, video_only: bool) -> Option<Par
             mvhd_ts = ts
             mvhd_box = .Some(b)
         } else if tag_is(d, pos + 4u64, 116u8, 114u8, 97u8, 107u8) { // trak
+            if video_only && !trak_is_video(d, pos + bhdr, bend) {
+                pos = bend
+                continue
+            }
             let .Some(tr) = parse_trak(d, pos + bhdr, bend, file_idx, file_size) else { return .None }
             if !video_only || tr.is_video {
                 tracks.push(tr)
@@ -1834,6 +1864,7 @@ pub fn run_trim(
 pub fn run_concat(
     list_path: str,
     output_path: str,
+    drop_audio: bool,
     overwrite: bool,
 ) -> bool needs { std.sys.Fs } {
     if dst_blocked(output_path, overwrite) {
@@ -1850,13 +1881,13 @@ pub fn run_concat(
         }
     }
 
-    let .Some(first) = parse_mp4_file(input_paths[0u64], 0u64, false) else { return false }
+    let .Some(first) = parse_mp4_file(input_paths[0u64], 0u64, drop_audio) else { return false }
     let n_tracks = first.tracks.len()
     let merged = first.tracks
 
     let fi: u64 = 1u64
     while fi < input_paths.len() {
-        let .Some(cur) = parse_mp4_file(input_paths[fi], fi, false) else { return false }
+        let .Some(cur) = parse_mp4_file(input_paths[fi], fi, drop_audio) else { return false }
         if cur.tracks.len() != n_tracks {
             return false
         }

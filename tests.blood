@@ -286,7 +286,12 @@ test "probe_native parses ffprobe CLI flags and formats PNG + WAV natively" {
     let q_packets = ffmpeg_blood.probe_native.parse_ffprobe_args(
         ["-v", "error", "-show_entries", "packet=pts_time,pos,flags", "-of", "csv=p=0", "clip.mp4"],
     )
-    assert q_packets.is_none()
+    assert q_packets.is_some()
+
+    let q_frames = ffmpeg_blood.probe_native.parse_ffprobe_args(
+        ["-v", "error", "-show_entries", "frame=pts_time,pict_type", "-of", "csv=p=0", "clip.mp4"],
+    )
+    assert q_frames.is_none()
 
     assert ffmpeg_blood.probe_native.format_duration_us(10000000u64) == "10.000000"
     assert ffmpeg_blood.probe_native.format_duration_us(1505000u64) == "1.505000"
@@ -548,7 +553,7 @@ test "probe_native supports JPEG, WebP, GIF, FLAC, MP3, OGG and exact fallback r
     assert r_empty.query.is_none() && r_empty.fallback_reason == "empty_args"
 
     let r_entry = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
-        ["-v", "error", "-show_entries", "packet=pts", "a.mp4"],
+        ["-v", "error", "-show_entries", "frame=pts", "a.mp4"],
     )
     assert r_entry.query.is_none() && r_entry.fallback_reason == "unsupported_entry"
 
@@ -1117,24 +1122,24 @@ test "mp4_edit trims with keyframe snap and concats matching tracks safely" {
         // Concat matching clips -> 8s total
         let txt_ok = "file 'a.mp4'\nfile 'b.mp4'\n"
         std.sys.Fs.write(list_ok, std.bytes.of_str(txt_ok))?
-        assert ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, true)
+        assert ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, false, true)
         let .Some(ji) = ffmpeg_blood.probe_native.inspect_file(joined) else { assert false }
         assert ji.streams.len() == 2u64
         assert ji.duration_us == 8000000u64
         assert ji.faststart == .Some(true)
 
         // -n safety on concat
-        assert !ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, false)
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, false, false)
 
         // Mismatched stsd codec -> must bail cleanly
         let txt_b1 = "file 'a.mp4'\nfile 'bad_codec.mp4'\n"
         std.sys.Fs.write(list_bad1, std.bytes.of_str(txt_b1))?
-        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad1, std.path.join(dir.path(), "out_b1.mp4"), true)
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad1, std.path.join(dir.path(), "out_b1.mp4"), false, true)
 
         // Mismatched timescale -> must bail cleanly
         let txt_b2 = "file 'a.mp4'\nfile 'bad_ts.mp4'\n"
         std.sys.Fs.write(list_bad2, std.bytes.of_str(txt_b2))?
-        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad2, std.path.join(dir.path(), "out_b2.mp4"), true)
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad2, std.path.join(dir.path(), "out_b2.mp4"), false, true)
     }
 }
 
@@ -1644,4 +1649,159 @@ test "planner detects image_op and safely declines unsupported expressions" {
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.jpg", "-vf", "scale=100:100", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "a.png", "-i", "b.png", "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]", "-map", "[other]", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-vf", "scale=100:100", "-pix_fmt", "gray", "out.png"]).is_none()
+}
+
+test "probe_native supports avg_frame_rate, start_time, start_pts, duration_ts, time_base, codec_tag, and packet tables" {
+    assert ffmpeg_blood.probe_native.format_ts_i64(0i64, 15360u64) == "0.000000"
+    assert ffmpeg_blood.probe_native.format_ts_i64(-1024i64, 15360u64) == "-0.066667"
+    assert ffmpeg_blood.probe_native.format_ts_i64(512i64, 15360u64) == "0.033333"
+    assert ffmpeg_blood.probe_native.format_ts_i64(1024i64, 15360u64) == "0.066667"
+    assert ffmpeg_blood.probe_native.format_ts_i64(-1024i64, 44100u64) == "-0.023220"
+
+    let mp4 = make_synthetic_mp4("avc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 1000u32, 1000u32)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_pkt_")?
+        defer dir.close()?
+        let mp4_path = std.path.join(dir.path(), "sample.mp4")
+        std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move mp4))?
+
+        let .Some(sq) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,codec_tag,width,height,avg_frame_rate,time_base,start_pts,start_time,duration_ts,duration,nb_frames,nb_read_frames", "-of", "json", mp4_path.clone()],
+        ) else { assert false }
+        let .Some(info) = ffmpeg_blood.probe_native.inspect_file(mp4_path) else { assert false }
+        let sjson = ffmpeg_blood.probe_native.format_probe_output(info, sq).to_str()?
+        assert sjson.contains("\"codec_name\": \"h264\"")
+        assert sjson.contains("\"codec_tag_string\": \"avc1\"")
+        assert sjson.contains("\"codec_tag\": \"0x31637661\"")
+        assert sjson.contains("\"codec_tag\": \"0x6134706d\"")
+        assert sjson.contains("\"avg_frame_rate\": \"1/1\"")
+        assert sjson.contains("\"time_base\": \"1/1000\"")
+        assert sjson.contains("\"start_pts\": 0")
+        assert sjson.contains("\"start_time\": \"0.000000\"")
+        assert sjson.contains("\"duration_ts\": 4000")
+        assert sjson.contains("\"nb_frames\": \"4\"")
+        assert !sjson.contains("nb_read_frames")
+
+        // Packet table CSV (p=0)
+        let .Some(pq_csv) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,pos,flags", "-of", "csv=p=0", mp4_path.clone()],
+        ) else { assert false }
+        assert pq_csv.show_packets
+        let .Some(pkt_res) = ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(mp4_path, pq_csv.select_stream).0 else { assert false }
+        assert pkt_res.1.len() == 4u64
+        let csv_out = ffmpeg_blood.probe_native.format_probe_output_with_packets(pkt_res.0, pq_csv, pkt_res.1).to_str()?
+        assert csv_out == "0.000000,24,K__\n1.000000,28,___\n2.000000,32,K__\n3.000000,36,___\n"
+
+        // Packet table JSON (all fields)
+        let .Some(pq_json) = ffmpeg_blood.probe_native.parse_ffprobe_args(
+            ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=stream_index,pts,pts_time,dts,dts_time,duration,duration_time,size,pos,flags", "-of", "json", mp4_path.clone()],
+        ) else { assert false }
+        let json_out = ffmpeg_blood.probe_native.format_probe_output_with_packets(pkt_res.0, pq_json, pkt_res.1).to_str()?
+        assert json_out.contains("\"packets\": [")
+        assert json_out.contains("\"stream_index\": 0")
+        assert json_out.contains("\"pts\": 2000")
+        assert json_out.contains("\"dts\": 2000")
+        assert json_out.contains("\"duration\": 1000")
+        assert json_out.contains("\"size\": \"4\"")
+        assert json_out.contains("\"pos\": \"32\"")
+        assert json_out.contains("\"flags\": \"K__\"")
+        assert json_out.contains("\"flags\": \"___\"")
+
+        // All-streams packet query sorts by byte offset
+        let .Some(all_res) = ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(mp4_path, .None).0 else { assert false }
+        assert all_res.1.len() == 8u64
+        assert all_res.1[0u64].pos <= all_res.1[4u64].pos
+        assert all_res.1[4u64].pos <= all_res.1[7u64].pos
+    }
+
+    // Unsupported packet field must still fall back cleanly
+    assert ffmpeg_blood.probe_native.parse_ffprobe_args(
+        ["-v", "error", "-show_entries", "packet=data_hash", "-of", "csv=p=0", "a.mp4"],
+    ).is_none()
+}
+
+test "detect_mp4_concat and mp4_edit support -an and -map 0:v:0 with differing audio" {
+    let c_an = ffmpeg_blood.planner.detect_mp4_concat(
+        ["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "-an", "out.mp4"],
+    )
+    assert c_an.is_some()
+    assert (c_an ?? ffmpeg_blood.planner.Mp4Concat { list_path: "", output: "", drop_audio: false, overwrite: false }).drop_audio
+
+    let c_map = ffmpeg_blood.planner.detect_mp4_concat(
+        ["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-map", "0:v:0", "-an", "-c:v", "copy", "out.mp4"],
+    )
+    assert c_map.is_some()
+    assert (c_map ?? ffmpeg_blood.planner.Mp4Concat { list_path: "", output: "", drop_audio: false, overwrite: false }).drop_audio
+
+    let c_full = ffmpeg_blood.planner.detect_mp4_concat(
+        ["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "out.mp4"],
+    )
+    assert c_full.is_some()
+    assert !(c_full ?? ffmpeg_blood.planner.Mp4Concat { list_path: "", output: "", drop_audio: true, overwrite: false }).drop_audio
+
+    // Audio-only map must still decline
+    assert ffmpeg_blood.planner.detect_mp4_concat(
+        ["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-map", "0:a:0", "-c", "copy", "out.mp4"],
+    ).is_none()
+
+    // Two clips with identical video but completely different audio codec/timescale/sample count
+    let a = make_synthetic_mp4("avc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 44100u32, 1024u32)
+    let b = make_synthetic_mp4("avc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 6u64, "Opus", 48000u32, 960u32)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_cat_an_")?
+        defer dir.close()?
+        let pa = std.path.join(dir.path(), "a.mp4")
+        let pb = std.path.join(dir.path(), "b.mp4")
+        let list_p = std.path.join(dir.path(), "list.txt")
+        let out_v = std.path.join(dir.path(), "out_v.mp4")
+        let out_both = std.path.join(dir.path(), "out_both.mp4")
+        std.sys.Fs.write(pa, std.bytes.Bytes.into_vec(move a))?
+        std.sys.Fs.write(pb, std.bytes.Bytes.into_vec(move b))?
+        std.sys.Fs.write(list_p, std.bytes.of_str("file 'a.mp4'\nfile 'b.mp4'\n"))?
+
+        // Without drop_audio, mismatched audio fails cleanly
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_p, out_both, false, true)
+        // With drop_audio, only video trak is checked & concatenated
+        assert ffmpeg_blood.mp4_edit.run_concat(list_p, out_v, true, true)
+        let .Some(vi) = ffmpeg_blood.probe_native.inspect_file(out_v) else { assert false }
+        assert vi.streams.len() == 1u64
+        assert vi.streams[0u64].codec_name == "h264"
+        assert vi.duration_us == 8000000u64
+        assert vi.faststart == .Some(true)
+    }
+}
+
+test "planner routes explicit HW encoder commands to hw_pool with empty fallback_reason" {
+    let orig_vt: Vec<str> = [
+        "-y", "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+        "-i", "in.mp4", "-vf", "scale_vt=1280:720", "-c:v", "h264_videotoolbox", "out.mp4",
+    ]
+    let p_vt = ffmpeg_blood.planner.build_plan(orig_vt, ffmpeg_blood.sys_native.Backend.VideoToolbox)
+    assert p_vt.hw_pool
+    assert p_vt.fallback_reason == ""
+    assert !p_vt.rewritten
+    assert !p_vt.can_fallback
+    assert p_vt.args.len() == orig_vt.len()
+    assert arg_after(p_vt.args, "-vf") == .Some("scale_vt=1280:720")
+    assert arg_after(p_vt.args, "-c:v") == .Some("h264_videotoolbox")
+
+    let p_nv = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-c:v", "hevc_nvenc", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.Software,
+    )
+    assert p_nv.hw_pool
+    assert p_nv.fallback_reason == ""
+    assert !p_nv.rewritten
+    assert !p_nv.can_fallback
+
+    let p_vaapi = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_vaapi.hw_pool
+    assert p_vaapi.fallback_reason == ""
+    assert !p_vaapi.rewritten
+    assert !p_vaapi.can_fallback
 }

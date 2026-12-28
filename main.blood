@@ -197,24 +197,58 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
     let fallback_reason = parsed.fallback_reason
 
     if parsed.query is .Some(query) {
-        let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(query.path)
-        fallback_reason = inspected.1
-        if inspected.0 is .Some(info) {
-            let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
-            let ok = try {
-                std.sys.Stdio.write_out(out.view_of())?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if ok {
-                if trace {
-                    let us = timer.elapsed_ns() / 1000u64
-                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=native-probe elapsed_us=$us")
+        if query.show_packets {
+            let inspected_pkt = ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(query.path, query.select_stream)
+            fallback_reason = inspected_pkt.1
+            if inspected_pkt.0 is .Some(pair) {
+                let info = pair.0
+                let packets = pair.1
+                if ffmpeg_blood.probe_native.query_requests_start_time(query)
+                    && ffmpeg_blood.probe_native.has_complex_elst_for_query(info, query) {
+                    fallback_reason = "complex_elst"
+                } else {
+                    let out = ffmpeg_blood.probe_native.format_probe_output_with_packets(info, query, packets)
+                    let ok = try {
+                        std.sys.Stdio.write_out(out.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if ok {
+                        if trace {
+                            let us = timer.elapsed_ns() / 1000u64
+                            std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=native-probe-packets elapsed_us=$us")
+                        }
+                        return 0i32
+                    }
+                    fallback_reason = "stdout_write_failed"
                 }
-                return 0i32
             }
-            fallback_reason = "stdout_write_failed"
+        } else {
+            let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(query.path)
+            fallback_reason = inspected.1
+            if inspected.0 is .Some(info) {
+                if ffmpeg_blood.probe_native.query_requests_start_time(query)
+                    && ffmpeg_blood.probe_native.has_complex_elst_for_query(info, query) {
+                    fallback_reason = "complex_elst"
+                } else {
+                    let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
+                    let ok = try {
+                        std.sys.Stdio.write_out(out.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if ok {
+                        if trace {
+                            let us = timer.elapsed_ns() / 1000u64
+                            std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=native-probe elapsed_us=$us")
+                        }
+                        return 0i32
+                    }
+                    fallback_reason = "stdout_write_failed"
+                }
+            }
         }
     }
 
@@ -356,10 +390,10 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             already_logged_fallback = true
         } else if plan.mp4_concat is .Some(cat) {
             let timer = std.time.Timer.start()
-            if ffmpeg_blood.mp4_edit.run_concat(cat.list_path, cat.output, cat.overwrite) {
+            if ffmpeg_blood.mp4_edit.run_concat(cat.list_path, cat.output, cat.drop_audio, cat.overwrite) {
                 if trace {
                     let us = timer.elapsed_ns() / 1000u64
-                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-mp4-concat elapsed_us=$us out=${cat.output}")
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-mp4-concat drop_audio=${cat.drop_audio} elapsed_us=$us out=${cat.output}")
                 }
                 return 0i32
             }
