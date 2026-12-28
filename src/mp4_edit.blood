@@ -1,0 +1,1914 @@
+namespace ffmpeg_blood.mp4_edit
+
+// Pure-Blood MP4/MOV lossless stream-copy trim & concat fast-paths.
+// Supports:
+//   - Trim:   ffmpeg [-y|-n] [-ss S] [-to E] -i in.(mp4|mov|m4v) [-t D|-to E]
+//                    (-c copy | -c:v copy [-an|-c:a copy]) [-movflags +faststart] out.(mp4|mov|m4v)
+//   - Concat: ffmpeg [-y|-n] -f concat [-safe 0] -i list.txt -c copy
+//                    [-movflags +faststart] out.(mp4|mov|m4v)
+//
+// Zero subprocess spawn on the fast-path; safely returns `false` to fall back
+// transparently to upstream `ffmpeg` on fragmented MP4 (`moof`/`mvex`), multiple
+// `moov`, `moov > 64 MiB`, incompatible tracks/timescales/codecs, unsupported
+// directives, or `-n` collisions.
+
+@derive(Copy, Eq, Show)
+pub struct TimestampUs {
+    pub us: u64,
+}
+
+/// Parse `SS[.frac]`, `MM:SS[.frac]`, or `HH:MM:SS[.frac]` into exact microseconds.
+/// Rejects negative values, empty strings, trailing garbage, or malformed separators.
+pub fn parse_timestamp_us(s: str) -> Option<u64> {
+    if s.is_empty() || s.starts_with("-") {
+        return .None
+    }
+    let parts = s.split(":")
+    let n = parts.len()
+    if n == 0u64 || n > 3u64 {
+        return .None
+    }
+
+    let whole_secs: u64 = 0u64
+    let frac_us: u64 = 0u64
+
+    let pi: u64 = 0u64
+    while pi < n {
+        let seg = parts[pi]
+        if seg.is_empty() {
+            return .None
+        }
+        let is_last = pi + 1u64 == n
+        if is_last {
+            // May contain a single '.' separating integer seconds and fractional digits.
+            let dot_pos: Option<u64> = .None
+            let di: u64 = 0u64
+            while di < seg.len() {
+                let b = seg.byte(di)
+                if b == 46u8 { // '.'
+                    if dot_pos.is_some() {
+                        return .None
+                    }
+                    dot_pos = .Some(di)
+                } else if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                di = di + 1u64
+            }
+            let int_str = if dot_pos is .Some(dp) { seg[0u64..dp] } else { seg }
+            if int_str.is_empty() && dot_pos.is_none() {
+                return .None
+            }
+            let sec_val: u64 = if int_str.is_empty() {
+                0u64
+            } else {
+                try {
+                    std.num.parse_u64(int_str)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => { return .None }
+                }
+            }
+            if n > 1u64 && sec_val >= 60u64 {
+                return .None
+            }
+            whole_secs = whole_secs * 60u64 + sec_val
+
+            if dot_pos is .Some(dp) {
+                let frac_start = dp + 1u64
+                let frac_len = seg.len() - frac_start
+                if frac_len == 0u64 {
+                    return .None
+                }
+                let scale: u64 = 100000u64
+                let fi: u64 = 0u64
+                while fi < frac_len && scale > 0u64 {
+                    let digit = (seg.byte(frac_start + fi) - 48u8).to_u64()
+                    frac_us = frac_us + digit * scale
+                    scale = scale / 10u64
+                    fi = fi + 1u64
+                }
+            }
+        } else {
+            let si: u64 = 0u64
+            while si < seg.len() {
+                let b = seg.byte(si)
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                si = si + 1u64
+            }
+            let v: u64 = try {
+                std.num.parse_u64(seg)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => { return .None }
+            }
+            if pi > 0u64 && v >= 60u64 {
+                return .None
+            }
+            whole_secs = whole_secs * 60u64 + v
+        }
+        pi = pi + 1u64
+    }
+
+    if whole_secs > 18000000000000u64 {
+        return .None
+    }
+    .Some(whole_secs * 1000000u64 + frac_us)
+}
+
+/// Convert microseconds to track ticks without u64 overflow.
+pub fn us_to_ticks(us: u64, timescale: u64) -> u64 {
+    let secs = us / 1000000u64
+    let rem = us % 1000000u64
+    secs * timescale + (rem * timescale) / 1000000u64
+}
+
+/// Convert track ticks to microseconds without u64 overflow.
+pub fn ticks_to_us(ticks: u64, timescale: u64) -> u64 {
+    if timescale == 0u64 {
+        return 0u64
+    }
+    let secs = ticks / timescale
+    let rem = ticks % timescale
+    secs * 1000000u64 + (rem * 1000000u64) / timescale
+}
+
+/// Rescale ticks from `src_ts` to `dst_ts` without overflow.
+priv fn rescale_ticks(ticks: u64, src_ts: u64, dst_ts: u64) -> u64 {
+    if src_ts == 0u64 || dst_ts == 0u64 {
+        return 0u64
+    }
+    if src_ts == dst_ts {
+        return ticks
+    }
+    let whole = ticks / src_ts
+    let rem = ticks % src_ts
+    whole * dst_ts + (rem * dst_ts) / src_ts
+}
+
+/// Return directory prefix of a path (or "." if none).
+pub fn dirname(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 { // '/'
+            last_slash = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_slash {
+        .None => ".",
+        .Some(0u64) => "/",
+        .Some(idx) => path[0u64..idx].clone(),
+    }
+}
+
+priv fn is_absolute_path(path: str) -> bool {
+    !path.is_empty() && path.byte(0u64) == 47u8
+}
+
+priv fn join_relative(base_dir: str, rel: str) -> str {
+    if is_absolute_path(rel) {
+        return rel.clone()
+    }
+    if base_dir == "." || base_dir.is_empty() {
+        rel.clone()
+    } else if base_dir == "/" {
+        "/$rel"
+    } else {
+        "$base_dir/$rel"
+    }
+}
+
+/// Parse an ffmpeg concat demuxer list file (`file 'path'`).
+/// Ignores blank and `#` comment lines; resolves relative paths against `dirname(list_path)`.
+/// Bails out (`.None`) on `duration`, `inpoint`, `outpoint`, or any unsupported directive.
+pub fn parse_concat_list_text(text: str, list_path: str) -> Option<Vec<str>> {
+    let base_dir = dirname(list_path)
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if !line.starts_with("file ") && !line.starts_with("file\t") {
+            return .None
+        }
+        let rest = line[4u64..line.len()].trim()
+        if rest.is_empty() {
+            return .None
+        }
+        let path_val = if rest.byte(0u64) == 39u8 { // single-quoted '...'
+            let buf = std.bytes.Bytes.with_capacity(rest.len())
+            let ri: u64 = 1u64
+            let closed = false
+            while ri < rest.len() {
+                let b = rest.byte(ri)
+                if b == 39u8 {
+                    closed = true
+                    ri = ri + 1u64
+                    break
+                }
+                if b == 92u8 && ri + 1u64 < rest.len() { // backslash escape
+                    buf.push_byte(rest.byte(ri + 1u64))
+                    ri = ri + 2u64
+                } else {
+                    buf.push_byte(b)
+                    ri = ri + 1u64
+                }
+            }
+            if !closed {
+                return .None
+            }
+            // Reject trailing tokens (comments allowed after space? No, keep strict).
+            if ri < rest.len() && !rest[ri..rest.len()].trim().is_empty() {
+                return .None
+            }
+            try { buf.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        } else if rest.byte(0u64) == 34u8 { // double-quoted "..."
+            let buf = std.bytes.Bytes.with_capacity(rest.len())
+            let ri: u64 = 1u64
+            let closed = false
+            while ri < rest.len() {
+                let b = rest.byte(ri)
+                if b == 34u8 {
+                    closed = true
+                    ri = ri + 1u64
+                    break
+                }
+                if b == 92u8 && ri + 1u64 < rest.len() {
+                    buf.push_byte(rest.byte(ri + 1u64))
+                    ri = ri + 2u64
+                } else {
+                    buf.push_byte(b)
+                    ri = ri + 1u64
+                }
+            }
+            if !closed {
+                return .None
+            }
+            if ri < rest.len() && !rest[ri..rest.len()].trim().is_empty() {
+                return .None
+            }
+            try { buf.to_str()? } catch { std.Malformed { .. } => { return .None } }
+        } else {
+            // Unquoted token (must not contain whitespace).
+            let ui: u64 = 0u64
+            while ui < rest.len() {
+                let b = rest.byte(ui)
+                if b == 32u8 || b == 9u8 {
+                    return .None
+                }
+                ui = ui + 1u64
+            }
+            rest.clone()
+        }
+        if path_val.is_empty() {
+            return .None
+        }
+        out.push(join_relative(base_dir, path_val))
+        if out.len() > 256u64 {
+            return .None
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+pub fn load_concat_list(list_path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(list_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+    let sz: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if sz == 0u64 || sz > 1048576u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(sz)
+    let got = try {
+        std.sys.Fs.read_at(fd, 0u64, sz, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+    if got != sz {
+        return .None
+    }
+    let text = try { buf.to_str()? } catch { std.Malformed { .. } => { return .None } }
+    parse_concat_list_text(text, list_path)
+}
+
+priv fn read_box_hdr(d: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos + 8u64 > end {
+        return .None
+    }
+    let sz32 = ffmpeg_blood.mp4_faststart.read_u32_be(d, pos).to_u64()
+    if sz32 == 0u64 {
+        .Some((end - pos, 8u64))
+    } else if sz32 == 1u64 {
+        if pos + 16u64 > end {
+            return .None
+        }
+        let sz64 = ffmpeg_blood.mp4_faststart.read_u64_be(d, pos + 8u64)
+        if sz64 < 16u64 || pos + sz64 > end {
+            .None
+        } else {
+            .Some((sz64, 16u64))
+        }
+    } else if sz32 < 8u64 || pos + sz32 > end {
+        .None
+    } else {
+        .Some((sz32, 8u64))
+    }
+}
+
+priv fn tag_is(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    ffmpeg_blood.mp4_faststart.slice_tag_eq(d, at, a, b, c, e)
+}
+
+priv struct StscEntry {
+    first_chunk: u64, // 1-based
+    samples_per_chunk: u64,
+}
+
+@derive(Copy)
+priv struct SampleSpan {
+    file_idx: u64,
+    offset: u64,
+    size: u64,
+    delta: u32,
+    cts_off: u32, // raw u32 bits (v0 unsigned or v1 two's-complement signed)
+    is_sync: bool,
+}
+
+priv struct ParsedTrack {
+    is_video: bool,
+    timescale: u64,
+    tkhd_box: std.bytes.Bytes,
+    mdhd_box: std.bytes.Bytes,
+    hdlr_box: std.bytes.Bytes,
+    minf_prefix_boxes: std.bytes.Bytes, // vmhd/smhd/nmhd/hmhd/dinf verbatim
+    stsd_box: std.bytes.Bytes,
+    has_ctts: bool,
+    ctts_v1: bool,
+    has_stss: bool,
+    const_sample_size: u64,
+    total_duration: u64,
+    samples: Vec<SampleSpan>,
+}
+
+priv struct ParsedMp4 {
+    ftyp_box: std.bytes.Bytes,
+    mvhd_box: std.bytes.Bytes,
+    mvhd_timescale: u64,
+    tracks: Vec<ParsedTrack>,
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn read_esds_len(d: [u8], pos_in: u64, end: u64) -> Option<(u64, u64)> {
+    let pos = pos_in
+    let val: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        if pos >= end {
+            return .None
+        }
+        let b = d[pos]
+        pos = pos + 1u64
+        val = (val << 7u64) | (b & 127u8).to_u64()
+        if (b & 128u8) == 0u8 {
+            return .Some((val, pos))
+        }
+        k = k + 1u64
+    }
+    .None
+}
+
+/// Compare two `esds` boxes strictly, ignoring only informational `bufferSizeDB`,
+/// `maxBitrate`, and `avgBitrate` inside DecoderConfigDescriptor (tag 0x04).
+priv fn esds_compat(a: [u8], b: [u8]) -> bool {
+    if bytes_eq(a, b) {
+        return true
+    }
+    // Box hdr(8) + ver/flags(4) = 12
+    if a.len() < 16u64 || b.len() < 16u64 {
+        return false
+    }
+    if !bytes_eq(a[0u64..12u64], b[0u64..12u64]) {
+        return false
+    }
+    // Parse ES_Descriptor (tag 0x03) header identically
+    let pa: u64 = 12u64
+    let pb: u64 = 12u64
+    if a[pa] != 3u8 || b[pb] != 3u8 {
+        return false
+    }
+    let .Some(la) = read_esds_len(a, pa + 1u64, a.len()) else { return false }
+    let .Some(lb) = read_esds_len(b, pb + 1u64, b.len()) else { return false }
+    if la.0 != lb.0 {
+        return false
+    }
+    pa = la.1
+    pb = lb.1
+    if pa + 3u64 > a.len() || pb + 3u64 > b.len() {
+        return false
+    }
+    let fa = a[pa + 2u64]
+    let fb = b[pb + 2u64]
+    if fa != fb || (fa & 224u8) != 0u8 { // only plain ES_Descriptor without optional dep/url/ocr flags
+        return false
+    }
+    pa = pa + 3u64
+    pb = pb + 3u64
+    // DecoderConfigDescriptor (tag 0x04)
+    if pa >= a.len() || pb >= b.len() || a[pa] != 4u8 || b[pb] != 4u8 {
+        return false
+    }
+    let .Some(dca) = read_esds_len(a, pa + 1u64, a.len()) else { return false }
+    let .Some(dcb) = read_esds_len(b, pb + 1u64, b.len()) else { return false }
+    if dca.0 != dcb.0 {
+        return false
+    }
+    pa = dca.1
+    pb = dcb.1
+    // Fixed 13 bytes: objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+    if pa + 13u64 > a.len() || pb + 13u64 > b.len() {
+        return false
+    }
+    // objectTypeIndication and streamType must match exactly.
+    if a[pa] != b[pb] || a[pa + 1u64] != b[pb + 1u64] {
+        return false
+    }
+    // Remainder (DecoderSpecificInfo / AudioSpecificConfig + SLConfigDescriptor) must match byte-for-byte.
+    bytes_eq(a[(pa + 13u64)..a.len()], b[(pb + 13u64)..b.len()])
+}
+
+/// Compare two `stsd` boxes strictly, ignoring only informational `btrt` bitrate boxes
+/// and `esds` bitrate hint fields so separately-encoded clips with identical codec config match.
+priv fn stsd_compat(a: [u8], b: [u8], is_video: bool) -> bool {
+    if bytes_eq(a, b) {
+        return true
+    }
+    // stsd: hdr(8) + ver/flags(4) + entry_count(4) = 16
+    if a.len() < 24u64 || b.len() < 24u64 {
+        return false
+    }
+    if !bytes_eq(a[8u64..16u64], b[8u64..16u64]) {
+        return false
+    }
+    if ffmpeg_blood.mp4_faststart.read_u32_be(a, 12u64) != 1u32 {
+        return false
+    }
+    let fixed_len: u64 = if is_video { 86u64 } else { 36u64 } // 8B entry hdr + 78B visual / 28B audio v0
+    let entry_a_start: u64 = 16u64
+    let entry_b_start: u64 = 16u64
+    if entry_a_start + fixed_len > a.len() || entry_b_start + fixed_len > b.len() {
+        return false
+    }
+    // Audio sample entry version (offset 8+8=16 within entry) must be 0.
+    if !is_video {
+        if a[entry_a_start + 16u64] != 0u8 || a[entry_a_start + 17u64] != 0u8 {
+            return false
+        }
+        if b[entry_b_start + 16u64] != 0u8 || b[entry_b_start + 17u64] != 0u8 {
+            return false
+        }
+    }
+    // Compare sample entry fourcc + fixed fields (bytes [4..fixed_len], skipping box size at [0..4]).
+    if !bytes_eq(
+        a[(entry_a_start + 4u64)..(entry_a_start + fixed_len)],
+        b[(entry_b_start + 4u64)..(entry_b_start + fixed_len)],
+    ) {
+        return false
+    }
+
+    // Compare child boxes in order, skipping `btrt` and comparing `esds` without bitrate hints.
+    let pa = entry_a_start + fixed_len
+    let pb = entry_b_start + fixed_len
+    let ea = a.len()
+    let eb = b.len()
+    while true {
+        while pa < ea {
+            let .Some(ha) = read_box_hdr(a, pa, ea) else { return false }
+            if tag_is(a, pa + 4u64, 98u8, 116u8, 114u8, 116u8) { // btrt
+                pa = pa + ha.0
+            } else {
+                break
+            }
+        }
+        while pb < eb {
+            let .Some(hb) = read_box_hdr(b, pb, eb) else { return false }
+            if tag_is(b, pb + 4u64, 98u8, 116u8, 114u8, 116u8) { // btrt
+                pb = pb + hb.0
+            } else {
+                break
+            }
+        }
+        if pa == ea && pb == eb {
+            return true
+        }
+        if pa == ea || pb == eb {
+            return false
+        }
+        let .Some(ha) = read_box_hdr(a, pa, ea) else { return false }
+        let .Some(hb) = read_box_hdr(b, pb, eb) else { return false }
+        let slice_a = a[pa..(pa + ha.0)]
+        let slice_b = b[pb..(pb + hb.0)]
+        if tag_is(a, pa + 4u64, 101u8, 115u8, 100u8, 115u8)
+            && tag_is(b, pb + 4u64, 101u8, 115u8, 100u8, 115u8) { // esds
+            if !esds_compat(slice_a, slice_b) {
+                return false
+            }
+        } else if !bytes_eq(slice_a, slice_b) {
+            return false
+        }
+        pa = pa + ha.0
+        pb = pb + hb.0
+    }
+    true
+}
+
+priv fn parse_mdhd_timescale(box_bytes: [u8], hdr_size: u64) -> Option<u64> {
+    if hdr_size + 16u64 > box_bytes.len() {
+        return .None
+    }
+    let ver = box_bytes[hdr_size]
+    if ver == 0u8 {
+        if hdr_size + 20u64 > box_bytes.len() {
+            return .None
+        }
+        let ts = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, hdr_size + 12u64).to_u64()
+        if ts == 0u64 { .None } else { .Some(ts) }
+    } else if ver == 1u8 {
+        if hdr_size + 28u64 > box_bytes.len() {
+            return .None
+        }
+        let ts = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, hdr_size + 20u64).to_u64()
+        if ts == 0u64 { .None } else { .Some(ts) }
+    } else {
+        .None
+    }
+}
+
+priv fn parse_mvhd_timescale(box_bytes: [u8], hdr_size: u64) -> Option<u64> {
+    parse_mdhd_timescale(box_bytes, hdr_size)
+}
+
+priv fn patch_mdhd_or_mvhd_duration(box_in: [u8], new_dur: u64) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(box_in.len())
+    out.push_bytes(box_in)
+    let .Some(hi) = read_box_hdr(out.view_of(), 0u64, out.len()) else { return .None }
+    let hdr = hi.1
+    if hdr + 20u64 > out.len() {
+        return .None
+    }
+    let ver = out.view_of()[hdr]
+    if ver == 0u8 {
+        if new_dur > 4294967295u64 {
+            return .None
+        }
+        ffmpeg_blood.mp4_faststart.put_u32_be(mut out.slice_mut(0u64, out.len()), hdr + 16u64, new_dur.to_u32())
+        .Some(out)
+    } else if ver == 1u8 {
+        if hdr + 32u64 > out.len() {
+            return .None
+        }
+        ffmpeg_blood.mp4_faststart.put_u64_be(mut out.slice_mut(0u64, out.len()), hdr + 24u64, new_dur)
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn patch_tkhd_duration(box_in: [u8], new_dur: u64) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(box_in.len())
+    out.push_bytes(box_in)
+    let .Some(hi) = read_box_hdr(out.view_of(), 0u64, out.len()) else { return .None }
+    let hdr = hi.1
+    if hdr + 24u64 > out.len() {
+        return .None
+    }
+    let ver = out.view_of()[hdr]
+    if ver == 0u8 {
+        if new_dur > 4294967295u64 {
+            return .None
+        }
+        ffmpeg_blood.mp4_faststart.put_u32_be(mut out.slice_mut(0u64, out.len()), hdr + 20u64, new_dur.to_u32())
+        .Some(out)
+    } else if ver == 1u64.to_u8() {
+        if hdr + 36u64 > out.len() {
+            return .None
+        }
+        ffmpeg_blood.mp4_faststart.put_u64_be(mut out.slice_mut(0u64, out.len()), hdr + 28u64, new_dur)
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_trak(
+    d: [u8],
+    trak_start: u64,
+    trak_end: u64,
+    file_idx: u64,
+    file_size: u64,
+) -> Option<ParsedTrack> {
+    let tkhd_box: Option<std.bytes.Bytes> = .None
+    let mdhd_box: Option<std.bytes.Bytes> = .None
+    let hdlr_box: Option<std.bytes.Bytes> = .None
+    let minf_prefix = std.bytes.Bytes.new()
+    let stsd_box: Option<std.bytes.Bytes> = .None
+
+    let is_video = false
+    let timescale: u64 = 0u64
+
+    let stts_counts: Vec<u64> = []
+    let stts_deltas: Vec<u32> = []
+    let has_stts = false
+
+    let ctts_counts: Vec<u64> = []
+    let ctts_offs: Vec<u32> = []
+    let has_ctts = false
+    let ctts_v1 = false
+
+    let stss_indices: Vec<u64> = []
+    let has_stss = false
+
+    let stsc_entries: Vec<StscEntry> = []
+    let has_stsc = false
+
+    let stsz_const: u64 = 0u64
+    let stsz_count: u64 = 0u64
+    let stsz_sizes: Vec<u64> = []
+    let has_stsz = false
+
+    let chunk_offsets: Vec<u64> = []
+    let has_chunks = false
+
+    let pos = trak_start
+    while pos < trak_end {
+        let .Some(hi) = read_box_hdr(d, pos, trak_end) else { return .None }
+        let bsize = hi.0
+        let bhdr = hi.1
+        let bend = pos + bsize
+
+        if tag_is(d, pos + 4u64, 116u8, 107u8, 104u8, 100u8) { // tkhd
+            let b = std.bytes.Bytes.with_capacity(bsize)
+            b.push_bytes(d[pos..bend])
+            tkhd_box = .Some(b)
+        } else if tag_is(d, pos + 4u64, 109u8, 100u8, 105u8, 97u8) { // mdia
+            let mp = pos + bhdr
+            while mp < bend {
+                let .Some(mhi) = read_box_hdr(d, mp, bend) else { return .None }
+                let msize = mhi.0
+                let mhdr = mhi.1
+                let mend = mp + msize
+
+                if tag_is(d, mp + 4u64, 109u8, 100u8, 104u8, 100u8) { // mdhd
+                    let b = std.bytes.Bytes.with_capacity(msize)
+                    b.push_bytes(d[mp..mend])
+                    let .Some(ts) = parse_mdhd_timescale(b.view_of(), mhdr) else { return .None }
+                    timescale = ts
+                    mdhd_box = .Some(b)
+                } else if tag_is(d, mp + 4u64, 104u8, 100u8, 108u8, 114u8) { // hdlr
+                    let hbody = mp + mhdr
+                    if hbody + 12u64 > mend {
+                        return .None
+                    }
+                    is_video = tag_is(d, hbody + 8u64, 118u8, 105u8, 100u8, 101u8) // vide
+                    let b = std.bytes.Bytes.with_capacity(msize)
+                    b.push_bytes(d[mp..mend])
+                    hdlr_box = .Some(b)
+                } else if tag_is(d, mp + 4u64, 109u8, 105u8, 110u8, 102u8) { // minf
+                    let np = mp + mhdr
+                    while np < mend {
+                        let .Some(nhi) = read_box_hdr(d, np, mend) else { return .None }
+                        let nsize = nhi.0
+                        let nhdr = nhi.1
+                        let nend = np + nsize
+
+                        if tag_is(d, np + 4u64, 115u8, 116u8, 98u8, 108u8) { // stbl
+                            let sp = np + nhdr
+                            while sp < nend {
+                                let .Some(shi) = read_box_hdr(d, sp, nend) else { return .None }
+                                let ssize = shi.0
+                                let shdr = shi.1
+                                let send = sp + ssize
+                                let sb = sp + shdr
+
+                                if tag_is(d, sp + 4u64, 115u8, 116u8, 115u8, 100u8) { // stsd
+                                    let b = std.bytes.Bytes.with_capacity(ssize)
+                                    b.push_bytes(d[sp..send])
+                                    stsd_box = .Some(b)
+                                } else if tag_is(d, sp + 4u64, 115u8, 116u8, 116u8, 115u8) { // stts
+                                    if sb + 8u64 > send { return .None }
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 8u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        let ep = sb + 8u64 + ei * 8u64
+                                        stts_counts.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, ep).to_u64())
+                                        stts_deltas.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, ep + 4u64))
+                                        ei = ei + 1u64
+                                    }
+                                    has_stts = true
+                                } else if tag_is(d, sp + 4u64, 99u8, 116u8, 116u8, 115u8) { // ctts
+                                    if sb + 8u64 > send { return .None }
+                                    let ver = d[sb]
+                                    if ver > 1u8 { return .None }
+                                    ctts_v1 = ver == 1u8
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 8u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        let ep = sb + 8u64 + ei * 8u64
+                                        ctts_counts.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, ep).to_u64())
+                                        ctts_offs.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, ep + 4u64))
+                                        ei = ei + 1u64
+                                    }
+                                    has_ctts = true
+                                } else if tag_is(d, sp + 4u64, 115u8, 116u8, 115u8, 115u8) { // stss
+                                    if sb + 8u64 > send { return .None }
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 4u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        let ep = sb + 8u64 + ei * 4u64
+                                        stss_indices.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, ep).to_u64())
+                                        ei = ei + 1u64
+                                    }
+                                    has_stss = true
+                                } else if tag_is(d, sp + 4u64, 115u8, 116u8, 115u8, 99u8) { // stsc
+                                    if sb + 8u64 > send { return .None }
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 12u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        let ep = sb + 8u64 + ei * 12u64
+                                        let fc = ffmpeg_blood.mp4_faststart.read_u32_be(d, ep).to_u64()
+                                        let spc = ffmpeg_blood.mp4_faststart.read_u32_be(d, ep + 4u64).to_u64()
+                                        let sdi = ffmpeg_blood.mp4_faststart.read_u32_be(d, ep + 8u64).to_u64()
+                                        // Only support single sample description index 1 cleanly.
+                                        if sdi != 1u64 || fc == 0u64 || spc == 0u64 {
+                                            return .None
+                                        }
+                                        stsc_entries.push(StscEntry { first_chunk: fc, samples_per_chunk: spc })
+                                        ei = ei + 1u64
+                                    }
+                                    has_stsc = true
+                                } else if tag_is(d, sp + 4u64, 115u8, 116u8, 115u8, 122u8) { // stsz
+                                    if sb + 12u64 > send { return .None }
+                                    let uniform = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 8u64).to_u64()
+                                    stsz_const = uniform
+                                    stsz_count = cnt
+                                    if uniform == 0u64 {
+                                        if sb + 12u64 + cnt * 4u64 > send { return .None }
+                                        let ei: u64 = 0u64
+                                        while ei < cnt {
+                                            stsz_sizes.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 12u64 + ei * 4u64).to_u64())
+                                            ei = ei + 1u64
+                                        }
+                                    }
+                                    has_stsz = true
+                                } else if tag_is(d, sp + 4u64, 115u8, 116u8, 99u8, 111u8) { // stco
+                                    if has_chunks { return .None }
+                                    if sb + 8u64 > send { return .None }
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 4u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        chunk_offsets.push(ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 8u64 + ei * 4u64).to_u64())
+                                        ei = ei + 1u64
+                                    }
+                                    has_chunks = true
+                                } else if tag_is(d, sp + 4u64, 99u8, 111u8, 54u8, 52u8) { // co64
+                                    if has_chunks { return .None }
+                                    if sb + 8u64 > send { return .None }
+                                    let cnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, sb + 4u64).to_u64()
+                                    if sb + 8u64 + cnt * 8u64 > send { return .None }
+                                    let ei: u64 = 0u64
+                                    while ei < cnt {
+                                        chunk_offsets.push(ffmpeg_blood.mp4_faststart.read_u64_be(d, sb + 8u64 + ei * 8u64))
+                                        ei = ei + 1u64
+                                    }
+                                    has_chunks = true
+                                }
+                                sp = send
+                            }
+                        } else {
+                            // vmhd, smhd, nmhd, hmhd, dinf, etc.
+                            minf_prefix.push_bytes(d[np..nend])
+                        }
+                        np = nend
+                    }
+                }
+                mp = mend
+            }
+        }
+        pos = bend
+    }
+
+    let .Some(tkhd) = tkhd_box else { return .None }
+    let .Some(mdhd) = mdhd_box else { return .None }
+    let .Some(hdlr) = hdlr_box else { return .None }
+    let .Some(stsd) = stsd_box else { return .None }
+    if !has_stts || !has_stsc || !has_stsz || !has_chunks {
+        return .None
+    }
+    if stsz_count == 0u64 || stsc_entries.is_empty() || chunk_offsets.is_empty() {
+        return .None
+    }
+    if stsz_count > 2000000u64 {
+        return .None
+    }
+
+    // Build flattened sample delta table and verify count matches stsz.
+    let deltas: Vec<u32> = Vec.with_capacity(stsz_count)
+    let total_dur: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < stts_counts.len() {
+        let rc = stts_counts[ti]
+        let rd = stts_deltas[ti]
+        let ri: u64 = 0u64
+        while ri < rc {
+            if deltas.len() >= stsz_count {
+                return .None
+            }
+            deltas.push(rd)
+            total_dur = total_dur + rd.to_u64()
+            ri = ri + 1u64
+        }
+        ti = ti + 1u64
+    }
+    if deltas.len() != stsz_count {
+        return .None
+    }
+
+    // Flatten optional ctts.
+    let cts_vec: Vec<u32> = []
+    if has_ctts {
+        let ci: u64 = 0u64
+        while ci < ctts_counts.len() {
+            let rc = ctts_counts[ci]
+            let ro = ctts_offs[ci]
+            let ri: u64 = 0u64
+            while ri < rc {
+                if cts_vec.len() >= stsz_count {
+                    return .None
+                }
+                cts_vec.push(ro)
+                ri = ri + 1u64
+            }
+            ci = ci + 1u64
+        }
+        if cts_vec.len() != stsz_count {
+            return .None
+        }
+    }
+
+    // Build sync sample flags (all sync when stss is absent).
+    let sync_flags: Vec<bool> = Vec.with_capacity(stsz_count)
+    let si: u64 = 0u64
+    while si < stsz_count {
+        sync_flags.push(!has_stss)
+        si = si + 1u64
+    }
+    if has_stss {
+        let ki: u64 = 0u64
+        while ki < stss_indices.len() {
+            let one_based = stss_indices[ki]
+            if one_based >= 1u64 && one_based <= stsz_count {
+                sync_flags[one_based - 1u64] = true
+            }
+            ki = ki + 1u64
+        }
+    }
+
+    // Walk chunks using stsc + chunk_offsets + stsz to assign exact byte offsets.
+    let samples: Vec<SampleSpan> = Vec.with_capacity(stsz_count)
+    let sample_idx: u64 = 0u64
+    let stsc_idx: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < chunk_offsets.len() && sample_idx < stsz_count {
+        let chunk_1based = ci + 1u64
+        while stsc_idx + 1u64 < stsc_entries.len() && stsc_entries[stsc_idx + 1u64].first_chunk <= chunk_1based {
+            stsc_idx = stsc_idx + 1u64
+        }
+        let spc = stsc_entries[stsc_idx].samples_per_chunk
+        let cur_off = chunk_offsets[ci]
+        let k: u64 = 0u64
+        while k < spc && sample_idx < stsz_count {
+            let sz = if stsz_const > 0u64 { stsz_const } else { stsz_sizes[sample_idx] }
+            if cur_off + sz > file_size {
+                return .None
+            }
+            let co: u32 = if has_ctts { cts_vec[sample_idx] } else { 0u32 }
+            samples.push(SampleSpan {
+                file_idx,
+                offset: cur_off,
+                size: sz,
+                delta: deltas[sample_idx],
+                cts_off: co,
+                is_sync: sync_flags[sample_idx],
+            })
+            cur_off = cur_off + sz
+            sample_idx = sample_idx + 1u64
+            k = k + 1u64
+        }
+        ci = ci + 1u64
+    }
+
+    if sample_idx != stsz_count {
+        return .None
+    }
+
+    .Some(ParsedTrack {
+        is_video,
+        timescale,
+        tkhd_box: tkhd,
+        mdhd_box: mdhd,
+        hdlr_box: hdlr,
+        minf_prefix_boxes: minf_prefix,
+        stsd_box: stsd,
+        has_ctts,
+        ctts_v1,
+        has_stss,
+        const_sample_size: stsz_const,
+        total_duration: total_dur,
+        samples,
+    })
+}
+
+priv fn parse_mp4_file(path: str, file_idx: u64, video_only: bool) -> Option<ParsedMp4> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+
+    let file_size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if file_size < 16u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let boxes_opt = ffmpeg_blood.mp4_faststart.scan_top_boxes(fd, file_size)
+    let .Some(boxes) = boxes_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let ftyp_box_meta: Option<ffmpeg_blood.mp4_faststart.TopBox> = .None
+    let moov_box_meta: Option<ffmpeg_blood.mp4_faststart.TopBox> = .None
+    let moov_count: u64 = 0u64
+
+    let bi: u64 = 0u64
+    while bi < boxes.len() {
+        let k = boxes[bi].kind
+        if ffmpeg_blood.mp4_faststart.tag_eq(k, 102u8, 116u8, 121u8, 112u8) { // ftyp
+            if ftyp_box_meta.is_none() {
+                ftyp_box_meta = .Some(boxes[bi])
+            }
+        } else if ffmpeg_blood.mp4_faststart.tag_eq(k, 109u8, 111u8, 111u8, 118u8) { // moov
+            moov_box_meta = .Some(boxes[bi])
+            moov_count = moov_count + 1u64
+        } else if ffmpeg_blood.mp4_faststart.tag_eq(k, 109u8, 111u8, 111u8, 102u8) { // moof
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        bi = bi + 1u64
+    }
+
+    if moov_count != 1u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+    let .Some(moov_meta) = moov_box_meta else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+    if moov_meta.size > 67108864u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let ftyp_bytes = std.bytes.Bytes.new()
+    if ftyp_box_meta is .Some(fm) {
+        if fm.size > 4096u64 {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let fb = std.bytes.Bytes.with_capacity(fm.size)
+        let gn = try {
+            std.sys.Fs.read_at(fd, fm.offset, fm.size, mut fb)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if gn != fm.size {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        ftyp_bytes.push_bytes(fb.view_of())
+    } else {
+        // Synthesize standard isom ftyp if input lacked one.
+        ftyp_bytes.push_u32_be(24u32)
+        ftyp_bytes.push_str("ftyp")
+        ftyp_bytes.push_str("isom")
+        ftyp_bytes.push_u32_be(512u32)
+        ftyp_bytes.push_str("isom")
+        ftyp_bytes.push_str("mp41")
+    }
+
+    let moov_buf = std.bytes.Bytes.with_capacity(moov_meta.size)
+    let got = try {
+        std.sys.Fs.read_at(fd, moov_meta.offset, moov_meta.size, mut moov_buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+    if got != moov_meta.size {
+        return .None
+    }
+
+    let d = moov_buf.view_of()
+    let mvhd_box: Option<std.bytes.Bytes> = .None
+    let mvhd_ts: u64 = 0u64
+    let tracks: Vec<ParsedTrack> = []
+
+    let pos = moov_meta.header_size
+    while pos < moov_meta.size {
+        let .Some(hi) = read_box_hdr(d, pos, moov_meta.size) else { return .None }
+        let bsize = hi.0
+        let bhdr = hi.1
+        let bend = pos + bsize
+
+        if tag_is(d, pos + 4u64, 109u8, 118u8, 101u8, 120u8) { // mvex (fragmented)
+            return .None
+        } else if tag_is(d, pos + 4u64, 109u8, 118u8, 104u8, 100u8) { // mvhd
+            let b = std.bytes.Bytes.with_capacity(bsize)
+            b.push_bytes(d[pos..bend])
+            let .Some(ts) = parse_mvhd_timescale(b.view_of(), bhdr) else { return .None }
+            mvhd_ts = ts
+            mvhd_box = .Some(b)
+        } else if tag_is(d, pos + 4u64, 116u8, 114u8, 97u8, 107u8) { // trak
+            let .Some(tr) = parse_trak(d, pos + bhdr, bend, file_idx, file_size) else { return .None }
+            if !video_only || tr.is_video {
+                tracks.push(tr)
+            }
+        }
+        pos = bend
+    }
+
+    let .Some(mvhd) = mvhd_box else { return .None }
+    if tracks.is_empty() {
+        return .None
+    }
+
+    .Some(ParsedMp4 {
+        ftyp_box: ftyp_bytes,
+        mvhd_box: mvhd,
+        mvhd_timescale: mvhd_ts,
+        tracks,
+    })
+}
+
+priv struct ChunkPlan {
+    track_idx: u64,
+    first_sample: u64,
+    sample_count: u64,
+    mdat_rel_offset: u64,
+    total_bytes: u64,
+}
+
+priv fn push_stts_box(mut out: std.bytes.Bytes, samples: Vec<SampleSpan>) {
+    let counts: Vec<u32> = []
+    let deltas: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let d = samples[i].delta
+        let n = counts.len()
+        if n > 0u64 && deltas[n - 1u64] == d {
+            counts[n - 1u64] = counts[n - 1u64] + 1u32
+        } else {
+            counts.push(1u32)
+            deltas.push(d)
+        }
+        i = i + 1u64
+    }
+    let entry_count = counts.len()
+    out.push_u32_be((16u64 + entry_count * 8u64).to_u32())
+    out.push_str("stts")
+    out.push_u32_be(0u32)
+    out.push_u32_be(entry_count.to_u32())
+    let j: u64 = 0u64
+    while j < entry_count {
+        out.push_u32_be(counts[j])
+        out.push_u32_be(deltas[j])
+        j = j + 1u64
+    }
+}
+
+priv fn push_ctts_box(mut out: std.bytes.Bytes, samples: Vec<SampleSpan>, v1: bool) {
+    let counts: Vec<u32> = []
+    let offs: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let o = samples[i].cts_off
+        let n = counts.len()
+        if n > 0u64 && offs[n - 1u64] == o {
+            counts[n - 1u64] = counts[n - 1u64] + 1u32
+        } else {
+            counts.push(1u32)
+            offs.push(o)
+        }
+        i = i + 1u64
+    }
+    let entry_count = counts.len()
+    out.push_u32_be((16u64 + entry_count * 8u64).to_u32())
+    out.push_str("ctts")
+    out.push_u32_be(if v1 { 16777216u32 } else { 0u32 }) // version 1 or 0
+    out.push_u32_be(entry_count.to_u32())
+    let j: u64 = 0u64
+    while j < entry_count {
+        out.push_u32_be(counts[j])
+        out.push_u32_be(offs[j])
+        j = j + 1u64
+    }
+}
+
+priv fn push_stss_box(mut out: std.bytes.Bytes, samples: Vec<SampleSpan>) {
+    let syncs: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < samples.len() {
+        if samples[i].is_sync {
+            syncs.push((i + 1u64).to_u32())
+        }
+        i = i + 1u64
+    }
+    let entry_count = syncs.len()
+    out.push_u32_be((16u64 + entry_count * 4u64).to_u32())
+    out.push_str("stss")
+    out.push_u32_be(0u32)
+    out.push_u32_be(entry_count.to_u32())
+    let j: u64 = 0u64
+    while j < entry_count {
+        out.push_u32_be(syncs[j])
+        j = j + 1u64
+    }
+}
+
+priv fn push_stsc_box(mut out: std.bytes.Bytes, chunk_counts: Vec<u64>) {
+    let first_chunks: Vec<u32> = []
+    let spcs: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < chunk_counts.len() {
+        let spc = chunk_counts[i].to_u32()
+        let n = spcs.len()
+        if n == 0u64 || spcs[n - 1u64] != spc {
+            first_chunks.push((i + 1u64).to_u32())
+            spcs.push(spc)
+        }
+        i = i + 1u64
+    }
+    let entry_count = first_chunks.len()
+    out.push_u32_be((16u64 + entry_count * 12u64).to_u32())
+    out.push_str("stsc")
+    out.push_u32_be(0u32)
+    out.push_u32_be(entry_count.to_u32())
+    let j: u64 = 0u64
+    while j < entry_count {
+        out.push_u32_be(first_chunks[j])
+        out.push_u32_be(spcs[j])
+        out.push_u32_be(1u32)
+        j = j + 1u64
+    }
+}
+
+priv fn push_stsz_box(mut out: std.bytes.Bytes, samples: Vec<SampleSpan>, const_sz: u64) {
+    let n = samples.len()
+    let uniform_ok = const_sz > 0u64
+    if uniform_ok {
+        let i: u64 = 0u64
+        while i < n {
+            if samples[i].size != const_sz {
+                uniform_ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if uniform_ok {
+        out.push_u32_be(20u32)
+        out.push_str("stsz")
+        out.push_u32_be(0u32)
+        out.push_u32_be(const_sz.to_u32())
+        out.push_u32_be(n.to_u32())
+    } else {
+        out.push_u32_be((20u64 + n * 4u64).to_u32())
+        out.push_str("stsz")
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+        out.push_u32_be(n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            out.push_u32_be(samples[i].size.to_u32())
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn push_chunk_offset_box(mut out: std.bytes.Bytes, abs_offsets: Vec<u64>, use_co64: bool) {
+    let n = abs_offsets.len()
+    if use_co64 {
+        out.push_u32_be((16u64 + n * 8u64).to_u32())
+        out.push_str("co64")
+        out.push_u32_be(0u32)
+        out.push_u32_be(n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            out.push_u64_be(abs_offsets[i])
+            i = i + 1u64
+        }
+    } else {
+        out.push_u32_be((16u64 + n * 4u64).to_u32())
+        out.push_str("stco")
+        out.push_u32_be(0u32)
+        out.push_u32_be(n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            out.push_u32_be(abs_offsets[i].to_u32())
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn wrap_box(tag: str, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let blen = body.len()
+    let total = 8u64 + blen
+    let out = std.bytes.Bytes.with_capacity(if total <= 4294967295u64 { total } else { 16u64 + blen })
+    if total <= 4294967295u64 {
+        out.push_u32_be(total.to_u32())
+        out.push_str(tag)
+    } else {
+        out.push_u32_be(1u32)
+        out.push_str(tag)
+        out.push_u64_be(16u64 + blen)
+    }
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn build_moov_with_offsets(
+    ftyp_len: u64,
+    mvhd_base: [u8],
+    mvhd_ts: u64,
+    tracks: Vec<ParsedTrack>,
+    chunks: Vec<ChunkPlan>,
+    total_mdat_payload: u64,
+    use_co64: bool,
+) -> Option<(std.bytes.Bytes, u64)> {
+    // Compute max track duration in mvhd timescale.
+    let max_mvhd_dur: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < tracks.len() {
+        let md = rescale_ticks(tracks[ti].total_duration, tracks[ti].timescale, mvhd_ts)
+        if md > max_mvhd_dur {
+            max_mvhd_dur = md
+        }
+        ti = ti + 1u64
+    }
+
+    let .Some(mvhd_patched) = patch_mdhd_or_mvhd_duration(mvhd_base, max_mvhd_dur) else { return .None }
+
+    // First pass: assemble each trak with placeholder chunk offsets (0) so we know exact moov_size.
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(mvhd_patched.view_of())
+
+    let t_idx: u64 = 0u64
+    while t_idx < tracks.len() {
+        let tr = tracks[t_idx]
+        let tkhd_dur = rescale_ticks(tr.total_duration, tr.timescale, mvhd_ts)
+        let .Some(tkhd_p) = patch_tkhd_duration(tr.tkhd_box.view_of(), tkhd_dur) else { return .None }
+        let .Some(mdhd_p) = patch_mdhd_or_mvhd_duration(tr.mdhd_box.view_of(), tr.total_duration) else { return .None }
+
+        let c_counts: Vec<u64> = []
+        let c_zeros: Vec<u64> = []
+        let ci: u64 = 0u64
+        while ci < chunks.len() {
+            if chunks[ci].track_idx == t_idx {
+                c_counts.push(chunks[ci].sample_count)
+                c_zeros.push(0u64)
+            }
+            ci = ci + 1u64
+        }
+
+        let stbl_body = std.bytes.Bytes.new()
+        stbl_body.push_bytes(tr.stsd_box.view_of())
+        push_stts_box(mut stbl_body, tr.samples)
+        if tr.has_ctts {
+            push_ctts_box(mut stbl_body, tr.samples, tr.ctts_v1)
+        }
+        if tr.has_stss {
+            push_stss_box(mut stbl_body, tr.samples)
+        }
+        push_stsc_box(mut stbl_body, c_counts)
+        push_stsz_box(mut stbl_body, tr.samples, tr.const_sample_size)
+        push_chunk_offset_box(mut stbl_body, c_zeros, use_co64)
+
+        let stbl_box = wrap_box("stbl", stbl_body)
+
+        let minf_body = std.bytes.Bytes.with_capacity(tr.minf_prefix_boxes.len() + stbl_box.len())
+        minf_body.push_bytes(tr.minf_prefix_boxes.view_of())
+        minf_body.push_bytes(stbl_box.view_of())
+        let minf_box = wrap_box("minf", minf_body)
+
+        let mdia_body = std.bytes.Bytes.with_capacity(mdhd_p.len() + tr.hdlr_box.len() + minf_box.len())
+        mdia_body.push_bytes(mdhd_p.view_of())
+        mdia_body.push_bytes(tr.hdlr_box.view_of())
+        mdia_body.push_bytes(minf_box.view_of())
+        let mdia_box = wrap_box("mdia", mdia_body)
+
+        let trak_body = std.bytes.Bytes.with_capacity(tkhd_p.len() + mdia_box.len())
+        trak_body.push_bytes(tkhd_p.view_of())
+        trak_body.push_bytes(mdia_box.view_of())
+        let trak_box = wrap_box("trak", trak_body)
+
+        moov_body.push_bytes(trak_box.view_of())
+        t_idx = t_idx + 1u64
+    }
+
+    let moov_prelim = wrap_box("moov", moov_body)
+    let moov_size = moov_prelim.len()
+    let mdat_hdr_size: u64 = if 8u64 + total_mdat_payload <= 4294967295u64 { 8u64 } else { 16u64 }
+    let mdat_data_start = ftyp_len + moov_size + mdat_hdr_size
+
+    if !use_co64 && mdat_data_start + total_mdat_payload > 4294967295u64 {
+        // Retry with 64-bit co64 chunk offsets.
+        return build_moov_with_offsets(ftyp_len, mvhd_base, mvhd_ts, tracks, chunks, total_mdat_payload, true)
+    }
+
+    // Second pass: patch every stco/co64 table in place with exact absolute offsets.
+    // Rebuilding with real offsets is tiny and guaranteed aligned with zero fragile byte math.
+    let moov_final_body = std.bytes.Bytes.with_capacity(moov_size)
+    moov_final_body.push_bytes(mvhd_patched.view_of())
+
+    let t2: u64 = 0u64
+    while t2 < tracks.len() {
+        let tr = tracks[t2]
+        let tkhd_dur = rescale_ticks(tr.total_duration, tr.timescale, mvhd_ts)
+        let .Some(tkhd_p) = patch_tkhd_duration(tr.tkhd_box.view_of(), tkhd_dur) else { return .None }
+        let .Some(mdhd_p) = patch_mdhd_or_mvhd_duration(tr.mdhd_box.view_of(), tr.total_duration) else { return .None }
+
+        let c_counts: Vec<u64> = []
+        let c_offs: Vec<u64> = []
+        let ci: u64 = 0u64
+        while ci < chunks.len() {
+            if chunks[ci].track_idx == t2 {
+                c_counts.push(chunks[ci].sample_count)
+                c_offs.push(mdat_data_start + chunks[ci].mdat_rel_offset)
+            }
+            ci = ci + 1u64
+        }
+
+        let stbl_body = std.bytes.Bytes.new()
+        stbl_body.push_bytes(tr.stsd_box.view_of())
+        push_stts_box(mut stbl_body, tr.samples)
+        if tr.has_ctts {
+            push_ctts_box(mut stbl_body, tr.samples, tr.ctts_v1)
+        }
+        if tr.has_stss {
+            push_stss_box(mut stbl_body, tr.samples)
+        }
+        push_stsc_box(mut stbl_body, c_counts)
+        push_stsz_box(mut stbl_body, tr.samples, tr.const_sample_size)
+        push_chunk_offset_box(mut stbl_body, c_offs, use_co64)
+
+        let stbl_box = wrap_box("stbl", stbl_body)
+
+        let minf_body = std.bytes.Bytes.with_capacity(tr.minf_prefix_boxes.len() + stbl_box.len())
+        minf_body.push_bytes(tr.minf_prefix_boxes.view_of())
+        minf_body.push_bytes(stbl_box.view_of())
+        let minf_box = wrap_box("minf", minf_body)
+
+        let mdia_body = std.bytes.Bytes.with_capacity(mdhd_p.len() + tr.hdlr_box.len() + minf_box.len())
+        mdia_body.push_bytes(mdhd_p.view_of())
+        mdia_body.push_bytes(tr.hdlr_box.view_of())
+        mdia_body.push_bytes(minf_box.view_of())
+        let mdia_box = wrap_box("mdia", mdia_body)
+
+        let trak_body = std.bytes.Bytes.with_capacity(tkhd_p.len() + mdia_box.len())
+        trak_body.push_bytes(tkhd_p.view_of())
+        trak_body.push_bytes(mdia_box.view_of())
+        let trak_box = wrap_box("trak", trak_body)
+
+        moov_final_body.push_bytes(trak_box.view_of())
+        t2 = t2 + 1u64
+    }
+
+    let moov_final = wrap_box("moov", moov_final_body)
+    if moov_final.len() != moov_size {
+        return .None
+    }
+    .Some((moov_final, mdat_hdr_size))
+}
+
+/// Build an interleaved chunk plan grouped into ~1-second runs per track (so playback
+/// starts fast and seeks stay clean while keeping contiguous byte ranges batched).
+priv fn plan_chunks(tracks: Vec<ParsedTrack>) -> (Vec<ChunkPlan>, u64) {
+    let chunks: Vec<ChunkPlan> = []
+    let cursors: Vec<u64> = []
+    let cur_us: Vec<u64> = []
+    let ti: u64 = 0u64
+    while ti < tracks.len() {
+        cursors.push(0u64)
+        cur_us.push(0u64)
+        ti = ti + 1u64
+    }
+
+    let rel_off: u64 = 0u64
+    while true {
+        // Pick track with smallest current timestamp among tracks with remaining samples.
+        let best_t: Option<u64> = .None
+        let best_us: u64 = 0u64
+        let idx: u64 = 0u64
+        while idx < tracks.len() {
+            if cursors[idx] < tracks[idx].samples.len() {
+                if best_t.is_none() || cur_us[idx] < best_us {
+                    best_t = .Some(idx)
+                    best_us = cur_us[idx]
+                }
+            }
+            idx = idx + 1u64
+        }
+        let .Some(t) = best_t else { break }
+
+        let tr = tracks[t]
+        let first = cursors[t]
+        let start_file = tr.samples[first].file_idx
+        let chunk_ticks: u64 = 0u64
+        let chunk_bytes: u64 = 0u64
+        let target_ticks: u64 = tr.timescale // ~1 second per chunk
+        let s = first
+        while s < tr.samples.len() && tr.samples[s].file_idx == start_file {
+            chunk_bytes = chunk_bytes + tr.samples[s].size
+            chunk_ticks = chunk_ticks + tr.samples[s].delta.to_u64()
+            s = s + 1u64
+            if chunk_ticks >= target_ticks {
+                break
+            }
+        }
+        let cnt = s - first
+        chunks.push(ChunkPlan {
+            track_idx: t,
+            first_sample: first,
+            sample_count: cnt,
+            mdat_rel_offset: rel_off,
+            total_bytes: chunk_bytes,
+        })
+        rel_off = rel_off + chunk_bytes
+        cursors[t] = s
+        cur_us[t] = cur_us[t] + ticks_to_us(chunk_ticks, tr.timescale)
+    }
+
+    (chunks, rel_off)
+}
+
+priv fn write_mp4_output(
+    output_path: str,
+    input_paths: Vec<str>,
+    ftyp_box: [u8],
+    mvhd_base: [u8],
+    mvhd_ts: u64,
+    tracks: Vec<ParsedTrack>,
+) -> bool needs { std.sys.Fs } {
+    let chunk_res = plan_chunks(tracks)
+    let chunks = chunk_res.0
+    let total_mdat_payload = chunk_res.1
+    if chunks.is_empty() || total_mdat_payload == 0u64 {
+        return false
+    }
+
+    let .Some(moov_res) = build_moov_with_offsets(
+        ftyp_box.len(),
+        mvhd_base,
+        mvhd_ts,
+        tracks,
+        chunks,
+        total_mdat_payload,
+        false,
+    ) else {
+        return false
+    }
+    let moov_bytes = moov_res.0
+    let mdat_hdr_size = moov_res.1
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else { return false }
+
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, ftyp_box)?
+        std.sys.Fs.write_all(dst_fd, moov_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if ok {
+        let mdat_hdr = std.bytes.Bytes.with_capacity(mdat_hdr_size)
+        if mdat_hdr_size == 8u64 {
+            mdat_hdr.push_u32_be((8u64 + total_mdat_payload).to_u32())
+            mdat_hdr.push_str("mdat")
+        } else {
+            mdat_hdr.push_u32_be(1u32)
+            mdat_hdr.push_str("mdat")
+            mdat_hdr.push_u64_be(16u64 + total_mdat_payload)
+        }
+        ok = try {
+            std.sys.Fs.write_all(dst_fd, mdat_hdr.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // Stream each chunk's sample spans, coalescing contiguous byte ranges for peak I/O speed.
+    // Open the chunk's source file once per chunk so we never exceed OS fd limits and keep
+    // linear `Fd` ownership strictly local to the chunk.
+    let ci: u64 = 0u64
+    while ci < chunks.len() && ok {
+        let ch = chunks[ci]
+        let tr = tracks[ch.track_idx]
+        let s = ch.first_sample
+        let s_end = ch.first_sample + ch.sample_count
+        if s >= s_end {
+            ci = ci + 1u64
+            continue
+        }
+        let fidx = tr.samples[s].file_idx
+        if fidx >= input_paths.len() {
+            ok = false
+            break
+        }
+        let opened: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(input_paths[fidx], std.sys.OpenHow.Read)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(sfd) = opened else {
+            ok = false
+            break
+        }
+
+        while s < s_end && ok {
+            let sp = tr.samples[s]
+            if sp.file_idx != fidx {
+                ok = false
+                break
+            }
+            let run_off = sp.offset
+            let run_len = sp.size
+            let next_s = s + 1u64
+            while next_s < s_end {
+                let nsp = tr.samples[next_s]
+                if nsp.file_idx == fidx && nsp.offset == run_off + run_len {
+                    run_len = run_len + nsp.size
+                    next_s = next_s + 1u64
+                } else {
+                    break
+                }
+            }
+            if !ffmpeg_blood.mp4_faststart.copy_range(sfd, dst_fd, run_off, run_len) {
+                ok = false
+            }
+            s = next_s
+        }
+
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move sfd)
+        ci = ci + 1u64
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}
+
+priv fn dst_blocked(output_path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if overwrite {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(output_path)?
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+}
+
+/// Pure-Blood MP4/MOV lossless stream-copy trim.
+/// Snaps video start backward to the nearest sync sample `<= start_us` (matching ffmpeg `-ss`
+/// input-seeking + `-c copy`), selects overlapping audio samples (if kept), rebuilds `stbl` +
+/// durations, and writes `ftyp + moov + mdat` (`+faststart`-ready).
+pub fn run_trim(
+    input_path: str,
+    output_path: str,
+    start_us: u64,
+    end_us_opt: Option<u64>,
+    drop_audio: bool,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(mp4) = parse_mp4_file(input_path, 0u64, drop_audio) else { return false }
+
+    // Find primary video track (or fall back to track 0 if audio-only).
+    let ref_idx: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < mp4.tracks.len() {
+        if mp4.tracks[ti].is_video {
+            ref_idx = ti
+            break
+        }
+        ti = ti + 1u64
+    }
+
+    let ref_tr = mp4.tracks[ref_idx]
+    let start_tick = us_to_ticks(start_us, ref_tr.timescale)
+    if start_tick >= ref_tr.total_duration {
+        return false
+    }
+
+    // Find first sample covering `start_tick`, then snap backward to nearest sync sample.
+    let ref_start: u64 = 0u64
+    let dts_acc: u64 = 0u64
+    let found_start = false
+    let si: u64 = 0u64
+    while si < ref_tr.samples.len() {
+        let d = ref_tr.samples[si].delta.to_u64()
+        if dts_acc + d > start_tick {
+            ref_start = si
+            found_start = true
+            break
+        }
+        dts_acc = dts_acc + d
+        si = si + 1u64
+    }
+    if !found_start {
+        return false
+    }
+    while ref_start > 0u64 && !ref_tr.samples[ref_start].is_sync {
+        ref_start = ref_start - 1u64
+    }
+
+    // Compute actual start timestamp after keyframe snap.
+    let snapped_ticks: u64 = 0u64
+    let k: u64 = 0u64
+    while k < ref_start {
+        snapped_ticks = snapped_ticks + ref_tr.samples[k].delta.to_u64()
+        k = k + 1u64
+    }
+    let actual_start_us = ticks_to_us(snapped_ticks, ref_tr.timescale)
+
+    let ref_end = ref_tr.samples.len()
+    let actual_end_us = ticks_to_us(ref_tr.total_duration, ref_tr.timescale)
+    if end_us_opt is .Some(end_us) {
+        if end_us <= actual_start_us {
+            return false
+        }
+        let end_tick = us_to_ticks(end_us, ref_tr.timescale)
+        let e_acc: u64 = snapped_ticks
+        let ei = ref_start
+        while ei < ref_tr.samples.len() {
+            if ei > ref_start && e_acc >= end_tick {
+                ref_end = ei
+                break
+            }
+            e_acc = e_acc + ref_tr.samples[ei].delta.to_u64()
+            ei = ei + 1u64
+        }
+        actual_end_us = ticks_to_us(e_acc, ref_tr.timescale)
+    }
+    if ref_end <= ref_start {
+        return false
+    }
+
+    // Slice every kept track to match [actual_start_us, actual_end_us).
+    let trimmed_tracks: Vec<ParsedTrack> = []
+    let t_idx: u64 = 0u64
+    while t_idx < mp4.tracks.len() {
+        let tr = mp4.tracks[t_idx]
+        let s_idx: u64 = 0u64
+        let e_idx: u64 = tr.samples.len()
+
+        if t_idx == ref_idx {
+            s_idx = ref_start
+            e_idx = ref_end
+        } else {
+            let t_start = us_to_ticks(actual_start_us, tr.timescale)
+            let t_end_opt: Option<u64> = if end_us_opt.is_some() {
+                .Some(us_to_ticks(actual_end_us, tr.timescale))
+            } else {
+                .None
+            }
+            let acc: u64 = 0u64
+            let f_s = false
+            let x: u64 = 0u64
+            while x < tr.samples.len() {
+                let d = tr.samples[x].delta.to_u64()
+                if acc + d > t_start {
+                    s_idx = x
+                    f_s = true
+                    break
+                }
+                acc = acc + d
+                x = x + 1u64
+            }
+            if !f_s {
+                // Track ends before trim window -> bail safely to ffmpeg.
+                return false
+            }
+            if tr.is_video {
+                while s_idx > 0u64 && !tr.samples[s_idx].is_sync {
+                    s_idx = s_idx - 1u64
+                }
+            }
+            if t_end_opt is .Some(t_end) {
+                let e_acc: u64 = 0u64
+                let y: u64 = 0u64
+                while y < s_idx {
+                    e_acc = e_acc + tr.samples[y].delta.to_u64()
+                    y = y + 1u64
+                }
+                while y < tr.samples.len() {
+                    if y > s_idx && e_acc >= t_end {
+                        e_idx = y
+                        break
+                    }
+                    e_acc = e_acc + tr.samples[y].delta.to_u64()
+                    y = y + 1u64
+                }
+            }
+            if e_idx <= s_idx {
+                return false
+            }
+        }
+
+        let sliced: Vec<SampleSpan> = Vec.with_capacity(e_idx - s_idx)
+        let new_dur: u64 = 0u64
+        let p = s_idx
+        while p < e_idx {
+            let sp = tr.samples[p]
+            new_dur = new_dur + sp.delta.to_u64()
+            sliced.push(sp)
+            p = p + 1u64
+        }
+
+        trimmed_tracks.push(ParsedTrack {
+            is_video: tr.is_video,
+            timescale: tr.timescale,
+            tkhd_box: tr.tkhd_box.clone(),
+            mdhd_box: tr.mdhd_box.clone(),
+            hdlr_box: tr.hdlr_box.clone(),
+            minf_prefix_boxes: tr.minf_prefix_boxes.clone(),
+            stsd_box: tr.stsd_box.clone(),
+            has_ctts: tr.has_ctts,
+            ctts_v1: tr.ctts_v1,
+            has_stss: tr.has_stss,
+            const_sample_size: tr.const_sample_size,
+            total_duration: new_dur,
+            samples: sliced,
+        })
+        t_idx = t_idx + 1u64
+    }
+
+    let paths: Vec<str> = [input_path.clone()]
+    write_mp4_output(
+        output_path,
+        paths,
+        mp4.ftyp_box.view_of(),
+        mp4.mvhd_box.view_of(),
+        mp4.mvhd_timescale,
+        trimmed_tracks,
+    )
+}
+
+/// Pure-Blood MP4/MOV lossless concat demuxer fast-path.
+/// Verifies identical track count, identical `stsd` sample entry bytes, and identical
+/// `mdhd.timescale` per track across all inputs; streams merged `mdat` with rebased
+/// `stco`/`co64` (promoting to `co64` when > u32::MAX) and emits `ftyp + moov + mdat`.
+pub fn run_concat(
+    list_path: str,
+    output_path: str,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(input_paths) = load_concat_list(list_path) else { return false }
+    if input_paths.is_empty() {
+        return false
+    }
+    // Guard against overwriting an input file in place.
+    for ip in input_paths {
+        if ip == output_path {
+            return false
+        }
+    }
+
+    let .Some(first) = parse_mp4_file(input_paths[0u64], 0u64, false) else { return false }
+    let n_tracks = first.tracks.len()
+    let merged = first.tracks
+
+    let fi: u64 = 1u64
+    while fi < input_paths.len() {
+        let .Some(cur) = parse_mp4_file(input_paths[fi], fi, false) else { return false }
+        if cur.tracks.len() != n_tracks {
+            return false
+        }
+        let ti: u64 = 0u64
+        while ti < n_tracks {
+            let mtr = merged[ti]
+            let ctr = cur.tracks[ti]
+            if mtr.is_video != ctr.is_video {
+                return false
+            }
+            if mtr.timescale != ctr.timescale {
+                return false
+            }
+            if !stsd_compat(mtr.stsd_box.view_of(), ctr.stsd_box.view_of(), mtr.is_video) {
+                return false
+            }
+            ti = ti + 1u64
+        }
+
+        // Merge samples per track.
+        let t2: u64 = 0u64
+        while t2 < n_tracks {
+            let ctr = cur.tracks[t2]
+            if ctr.has_ctts {
+                merged[t2].has_ctts = true
+            }
+            if ctr.ctts_v1 {
+                merged[t2].ctts_v1 = true
+            }
+            if ctr.has_stss {
+                merged[t2].has_stss = true
+            }
+            if merged[t2].const_sample_size != ctr.const_sample_size {
+                merged[t2].const_sample_size = 0u64
+            }
+            merged[t2].total_duration = merged[t2].total_duration + ctr.total_duration
+            let si: u64 = 0u64
+            while si < ctr.samples.len() {
+                merged[t2].samples.push(ctr.samples[si])
+                si = si + 1u64
+            }
+            t2 = t2 + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    write_mp4_output(
+        output_path,
+        input_paths,
+        first.ftyp_box.view_of(),
+        first.mvhd_box.view_of(),
+        first.mvhd_timescale,
+        merged,
+    )
+}

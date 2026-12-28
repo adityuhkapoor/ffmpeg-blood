@@ -120,6 +120,13 @@ pub fn is_mp4_like_path(path: str) -> bool {
     lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".m4v")
 }
 
+pub fn is_wav_like_path(path: str) -> bool {
+    if path == "-" || path.starts_with("pipe:") {
+        return false
+    }
+    to_ascii_lower(path).ends_with(".wav")
+}
+
 pub fn is_hw_decodable_format(fmt: Option<str>) -> bool {
     match fmt {
         .None => true,
@@ -308,6 +315,49 @@ pub struct AudioStripRemux {
     pub faststart: bool,
 }
 
+pub struct Mp4Trim {
+    pub input: str,
+    pub output: str,
+    pub start_us: u64,
+    pub end_us: Option<u64>,
+    pub drop_audio: bool,
+    pub overwrite: bool,
+}
+
+pub struct Mp4Concat {
+    pub list_path: str,
+    pub output: str,
+    pub overwrite: bool,
+}
+
+pub enum WavOp {
+    Trim {
+        input: str,
+        output: str,
+        start_us: u64,
+        end_us: Option<u64>,
+        overwrite: bool,
+    },
+    Concat {
+        list_path: str,
+        output: str,
+        overwrite: bool,
+    },
+    Volume {
+        input: str,
+        output: str,
+        gain: f64,
+        overwrite: bool,
+    },
+    Silence {
+        output: str,
+        sample_rate: u32,
+        channels: u16,
+        duration_us: u64,
+        overwrite: bool,
+    },
+}
+
 pub struct Plan {
     pub args: Vec<str>,
     pub rewritten: bool,
@@ -317,6 +367,9 @@ pub struct Plan {
     pub backend: ffmpeg_blood.sys_native.Backend,
     pub faststart_remux: Option<FaststartRemux>,
     pub audio_strip_remux: Option<AudioStripRemux>,
+    pub mp4_trim: Option<Mp4Trim>,
+    pub mp4_concat: Option<Mp4Concat>,
+    pub wav_op: Option<WavOp>,
     pub fallback_reason: str,
 }
 
@@ -487,6 +540,433 @@ pub fn detect_audio_strip_remux(orig: Vec<str>) -> Option<AudioStripRemux> {
     }
 }
 
+/// Detect pure-Blood MP4/MOV lossless stream-copy trim invocations:
+/// `ffmpeg [-y|-n] [-ss S] [-to E] -i in.(mp4|mov|m4v) [-t D|-to E] (-c copy | -c:v copy [-an|-c:a copy]) [-movflags +faststart] out.(mp4|mov|m4v)`
+pub fn detect_mp4_trim(orig: Vec<str>) -> Option<Mp4Trim> {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let overwrite = false
+    let has_copy_all = false
+    let has_copy_v = false
+    let has_copy_a = false
+    let has_an = false
+    let ss_us: Option<u64> = .None
+    let dur_us: Option<u64> = .None
+    let abs_end_us: Option<u64> = .None
+    let seen_input = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-an" {
+            has_an = true
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-ss" && i + 1u64 < orig.len() {
+            // Only support input-seeking `-ss` before `-i`.
+            if seen_input || ss_us.is_some() {
+                return .None
+            }
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            ss_us = .Some(us)
+            i = i + 2u64
+        } else if a == "-t" && i + 1u64 < orig.len() {
+            if dur_us.is_some() {
+                return .None
+            }
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            dur_us = .Some(us)
+            i = i + 2u64
+        } else if a == "-to" && i + 1u64 < orig.len() {
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            if seen_input && ss_us.is_some() {
+                // With input-seeking `-ss`, ffmpeg resets timestamps so post-input `-to` acts as duration.
+                if dur_us.is_some() {
+                    return .None
+                }
+                dur_us = .Some(us)
+            } else {
+                if abs_end_us.is_some() {
+                    return .None
+                }
+                abs_end_us = .Some(us)
+            }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if input.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_mp4_like_path(p) || p == "-" || p.starts_with("pipe:") {
+                return .None
+            }
+            input = .Some(p.clone())
+            seen_input = true
+            i = i + 2u64
+        } else if (a == "-c" || a == "-codec") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy_all = true
+            i = i + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy_v = true
+            i = i + 2u64
+        } else if (a == "-c:a" || a == "-acodec" || a == "-codec:a") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy_a = true
+            i = i + 2u64
+        } else if a == "-movflags" && i + 1u64 < orig.len() {
+            let mf = orig[i + 1u64]
+            if mf == "+faststart" || mf == "faststart" {
+                i = i + 2u64
+            } else {
+                return .None
+            }
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            if !is_mp4_like_path(a) || a == "-" || a.starts_with("pipe:") {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let copy_ok = has_copy_all || (has_copy_v && (has_an || has_copy_a))
+    if !copy_ok {
+        return .None
+    }
+    if ss_us.is_none() && dur_us.is_none() && abs_end_us.is_none() {
+        return .None
+    }
+
+    let start_us = ss_us ?? 0u64
+    let end_us: Option<u64> = match (dur_us, abs_end_us) {
+        (.Some(d), .Some(e)) => {
+            let cand = start_us + d
+            .Some(if cand < e { cand } else { e })
+        }
+        (.Some(d), .None) => .Some(start_us + d),
+        (.None, .Some(e)) => .Some(e),
+        (.None, .None) => .None,
+    }
+    if end_us is .Some(e) {
+        if e <= start_us {
+            return .None
+        }
+    }
+
+    match (input, output) {
+        (.Some(inp), .Some(outp)) => {
+            if inp == outp {
+                .None
+            } else {
+                .Some(Mp4Trim {
+                    input: inp,
+                    output: outp,
+                    start_us,
+                    end_us,
+                    drop_audio: has_an,
+                    overwrite,
+                })
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Detect pure-Blood MP4/MOV lossless concat demuxer invocations:
+/// `ffmpeg [-y|-n] -f concat [-safe 0] -i list.txt -c copy [-movflags +faststart] out.(mp4|mov|m4v)`
+pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
+    let list_path: Option<str> = .None
+    let output: Option<str> = .None
+    let overwrite = false
+    let has_concat_fmt = false
+    let has_copy = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-f" && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "concat" || list_path.is_some() {
+                return .None
+            }
+            has_concat_fmt = true
+            i = i + 2u64
+        } else if a == "-safe" && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "0" && orig[i + 1u64] != "1" {
+                return .None
+            }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if list_path.is_some() || !has_concat_fmt {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if p == "-" || p.starts_with("pipe:") {
+                return .None
+            }
+            list_path = .Some(p.clone())
+            i = i + 2u64
+        } else if (a == "-c" || a == "-codec") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy = true
+            i = i + 2u64
+        } else if a == "-movflags" && i + 1u64 < orig.len() {
+            let mf = orig[i + 1u64]
+            if mf == "+faststart" || mf == "faststart" {
+                i = i + 2u64
+            } else {
+                return .None
+            }
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            if !is_mp4_like_path(a) || a == "-" || a.starts_with("pipe:") {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    if !has_concat_fmt || !has_copy {
+        return .None
+    }
+    match (list_path, output) {
+        (.Some(lp), .Some(outp)) => {
+            if lp == outp {
+                .None
+            } else {
+                .Some(Mp4Concat {
+                    list_path: lp,
+                    output: outp,
+                    overwrite,
+                })
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Detect pure-Blood canonical WAV/PCM fast-paths:
+///   - Trim:    `-i in.wav [-ss S] [-t D|-to E] [-c copy] out.wav`
+///   - Concat:  `-f concat [-safe 0] -i list.txt [-c copy] out.wav`
+///   - Volume:  `-i in.wav -af volume=<linear|XdB> out.wav`
+///   - Silence: `-f lavfi -i anullsrc=r=SR:cl=mono|stereo -t D out.wav`
+pub fn detect_wav_op(orig: Vec<str>) -> Option<WavOp> {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let in_fmt: Option<str> = .None
+    let overwrite = false
+    let has_copy = false
+    let seen_input = false
+    let ss_us: Option<u64> = .None
+    let dur_us: Option<u64> = .None
+    let abs_end_us: Option<u64> = .None
+    let af_spec: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-f" && i + 1u64 < orig.len() {
+            if seen_input || in_fmt.is_some() {
+                return .None
+            }
+            in_fmt = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "-safe" && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "0" && orig[i + 1u64] != "1" {
+                return .None
+            }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if input.is_some() {
+                return .None
+            }
+            input = .Some(orig[i + 1u64].clone())
+            seen_input = true
+            i = i + 2u64
+        } else if (a == "-c" || a == "-codec" || a == "-c:a" || a == "-acodec" || a == "-codec:a") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy = true
+            i = i + 2u64
+        } else if a == "-ss" && i + 1u64 < orig.len() {
+            if ss_us.is_some() {
+                return .None
+            }
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            ss_us = .Some(us)
+            i = i + 2u64
+        } else if a == "-t" && i + 1u64 < orig.len() {
+            if dur_us.is_some() {
+                return .None
+            }
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            dur_us = .Some(us)
+            i = i + 2u64
+        } else if a == "-to" && i + 1u64 < orig.len() {
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            if seen_input && ss_us.is_some() {
+                if dur_us.is_some() {
+                    return .None
+                }
+                dur_us = .Some(us)
+            } else {
+                if abs_end_us.is_some() {
+                    return .None
+                }
+                abs_end_us = .Some(us)
+            }
+            i = i + 2u64
+        } else if (a == "-af" || a == "-filter:a") && i + 1u64 < orig.len() {
+            if af_spec.is_some() {
+                return .None
+            }
+            af_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            if !is_wav_like_path(a) {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let .Some(inp) = input else { return .None }
+    let .Some(outp) = output else { return .None }
+
+    if in_fmt is .Some(f) {
+        if f == "concat" {
+            if ss_us.is_some() || dur_us.is_some() || abs_end_us.is_some() || af_spec.is_some() {
+                return .None
+            }
+            if inp == "-" || inp.starts_with("pipe:") || inp == outp {
+                return .None
+            }
+            return .Some(WavOp.Concat {
+                list_path: inp,
+                output: outp,
+                overwrite,
+            })
+        }
+        if f == "lavfi" {
+            if has_copy || ss_us.is_some() || abs_end_us.is_some() || af_spec.is_some() {
+                return .None
+            }
+            let .Some(d) = dur_us else { return .None }
+            if d == 0u64 {
+                return .None
+            }
+            let .Some(spec) = ffmpeg_blood.wav_ops.parse_anullsrc(inp) else { return .None }
+            return .Some(WavOp.Silence {
+                output: outp,
+                sample_rate: spec.0,
+                channels: spec.1,
+                duration_us: d,
+                overwrite,
+            })
+        }
+        return .None
+    }
+
+    if !is_wav_like_path(inp) || inp == outp {
+        return .None
+    }
+
+    if af_spec is .Some(af) {
+        if has_copy || ss_us.is_some() || dur_us.is_some() || abs_end_us.is_some() {
+            return .None
+        }
+        let .Some(gain) = ffmpeg_blood.wav_ops.parse_volume_gain(af) else { return .None }
+        return .Some(WavOp.Volume {
+            input: inp,
+            output: outp,
+            gain,
+            overwrite,
+        })
+    }
+
+    // Trim (require at least one of -ss/-t/-to)
+    if ss_us.is_none() && dur_us.is_none() && abs_end_us.is_none() {
+        return .None
+    }
+    let start_us = ss_us ?? 0u64
+    let end_us: Option<u64> = match (dur_us, abs_end_us) {
+        (.Some(d), .Some(e)) => {
+            let cand = start_us + d
+            .Some(if cand < e { cand } else { e })
+        }
+        (.Some(d), .None) => .Some(start_us + d),
+        (.None, .Some(e)) => .Some(e),
+        (.None, .None) => .None,
+    }
+    if end_us is .Some(e) {
+        if e <= start_us {
+            return .None
+        }
+    }
+    .Some(WavOp.Trim {
+        input: inp,
+        output: outp,
+        start_us,
+        end_us,
+        overwrite,
+    })
+}
+
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
     let streaming = false
     for a in orig {
@@ -497,6 +977,9 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
 
     let faststart_remux = detect_faststart_remux(orig)
     let audio_strip_remux = detect_audio_strip_remux(orig)
+    let mp4_trim = detect_mp4_trim(orig)
+    let mp4_concat = detect_mp4_concat(orig)
+    let wav_op = detect_wav_op(orig)
 
     let input_entries: Vec<InputEntry> = []
     let has_input_threads = false
@@ -956,9 +1439,31 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         k = k + 1u64
     }
 
+    let is_rawvideo_stdin_input = input_entries.len() == 1u64
+        && (input_entries[0u64].path == "-" || input_entries[0u64].path.starts_with("pipe:"))
+        && (if input_entries[0u64].fmt is .Some(f) { to_ascii_lower(f) == "rawvideo" } else { false })
+    let is_mp4_or_mov_output = (if output_path is .Some(op) { is_mp4_like_path(op) } else { false })
+        || (if out_fmt is .Some(of) {
+            let lof = to_ascii_lower(of)
+            lof == "mp4" || lof == "mov"
+        } else {
+            false
+        })
+    let vt_rawvideo_pipe_upgrade = is_vt
+        && !out_is_stdout
+        && !has_filter_complex
+        && !has_vf
+        && !no_overwrite
+        && !out_forbid_hw_enc
+        && is_rawvideo_stdin_input
+        && is_mp4_or_mov_output
+        && (if out_vcodec is .Some(vc) { vc == "libx264" || vc == "libx265" } else { false })
+
     let can_fallback = rewritten && !out_is_stdout && !has_stdin_input && !streaming
 
-    let fallback_reason = if has_stdin_input || out_is_stdout {
+    let fallback_reason = if vt_rawvideo_pipe_upgrade {
+        ""
+    } else if has_stdin_input || out_is_stdout {
         "stdin_pipe"
     } else if streaming {
         "streaming"
@@ -999,6 +1504,9 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         backend,
         faststart_remux,
         audio_strip_remux,
+        mp4_trim,
+        mp4_concat,
+        wav_op,
         fallback_reason,
     }
 }

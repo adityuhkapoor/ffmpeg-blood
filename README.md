@@ -4,7 +4,8 @@ A high-performance, multi-call drop-in **`ffmpeg` & `ffprobe`** acceleration lay
 
 - **Pure-Blood zero-subprocess fast-paths** for the highest-frequency latency-dominated media commands:
   - **Sub-millisecond native `ffprobe`** (`0.07–0.20 ms` parse/format; **7–11× faster** end-to-end than stock `ffprobe`) for **MP4/MOV/M4V/M4A (ISO BMFF)**, **Matroska/WebM (EBML)**, **WAV (RIFF)**, **PNG (`IHDR`)**, **JPEG (`SOF0`/`SOF1`/`SOF2`)**, **WebP (`VP8`/`VP8L`/`VP8X`)**, **GIF (`GIF87a`/`GIF89a`)**, **FLAC (`STREAMINFO`)**, **MP3 (MPEG/Xing/VBRI)**, and **OGG (Opus/Vorbis)** using targeted `read_at` header/atom reads (never reads gigabyte `mdat` payloads!).
-  - **Native MP4/MOV copy & `+faststart` atom relocator** (**2.9× faster** than stock `ffmpeg`, **4.2× faster** than a wrapper) for `-c copy -movflags +faststart` and `-c copy -an [-movflags +faststart]`, dropping audio tracks and relocating `moov` ahead of `mdat` while patching `stco`/`co64` chunk offsets directly in Blood.
+  - **Native MP4/MOV copy, trim, concat & `+faststart` atom relocator** (**2.9× faster** than stock `ffmpeg`, **4.2× faster** than a wrapper) for `-c copy -movflags +faststart`, `-c copy -an [-movflags +faststart]`, keyframe-aligned `-ss`/`-to`/`-t` stream-copy trims, and `-f concat` remuxing with automatic `stco` → `co64` promotion, all written directly in Blood.
+  - **Native canonical WAV/PCM audio fast-paths** for sample-aligned trim, concat, linear/dB volume gain (`s16le` clamped & `f32le`), and `anullsrc` silence generation (`RIFF`/`WAVE`).
 - **Deterministic fallback ledger & gap reporter** (`--fallback-stats [--json] [--clear]`, alias `--gaps`) logging compact, privacy-sanitized JSONL entries (flag/codec/extension tokens only — never paths or URLs) whenever execution falls back to upstream `ffprobe` or software/unaccelerated `ffmpeg`, auto-rotated at ~1 MiB.
 - **Zero-copy Apple Silicon VideoToolbox / Metal / AudioToolbox acceleration** (`h264_videotoolbox`, `hevc_videotoolbox` + `hvc1`, `prores_videotoolbox`, `aac_at`, `scale_vt`, `transpose_vt`, `yadif_videotoolbox`) + **cross-machine NVENC** (`h264_nvenc`, `hevc_nvenc`, `-hwaccel cuda`) with bulletproof automatic software fallback.
 - **Apple Silicon QoS-aware dual-pool `flock` scheduler** with macOS `kern.sched_recommended_cores` thermal/battery-aware slot scaling and zero-overhead `execv` passthrough for info/bypass commands.
@@ -47,10 +48,14 @@ argv[0] / flags
    - Supports `-show_format`, `-show_streams`, `-show_entries`, `-select_streams`, and `-of json|default|compact|flat|csv` (including `noprint_wrappers=1`, `nokey=1`, `p=0`).
    - Uses targeted `Fs.read_at` atom/chunk walking so multi-gigabyte MP4/WAV files only read headers and the `moov` atom.
    - Transparently falls back via `execv` to stock `ffprobe` for packet/frame dumps, fragmented MP4 (`moof`), network URLs, or unsupported containers.
-2. **Pure-Blood Native `+faststart` Remuxer (`src/mp4_faststart.blood`)**
-   - Intercepts clean `-i in.mp4 -c copy -movflags +faststart out.mp4` calls, moves `moov` right after `ftyp`, shifts every 32-bit `stco` and 64-bit `co64` chunk offset recursively, and streams out `mdat` in 256 KB chunks.
-   - Bails safely to real `ffmpeg` on fragmented MP4s (`mvex`/`moof`), `stco` 32-bit overflow, or any extra flags (`-ss`, `-t`, `-map`, metadata).
-3. **Zero-Copy VideoToolbox / Metal Pipeline (`src/planner.blood`)**
+2. **Pure-Blood Native `+faststart`, Trim & Concat Remuxer (`src/mp4_faststart.blood`, `src/mp4_copy.blood`, `src/mp4_edit.blood`)**
+   - Intercepts clean `-i in.mp4 -c copy -movflags +faststart out.mp4` and `-c copy -an` calls, moves `moov` right after `ftyp`, shifts every 32-bit `stco` and 64-bit `co64` chunk offset recursively, and streams out `mdat` in 256 KB chunks.
+   - Handles keyframe-aligned stream-copy trims (`-ss`/`-to`/`-t`) and `-f concat` remuxing (verifying matching track counts, `stsd` bytes, and `mdhd.timescale`; promoting `stco` → `co64` when needed) while emitting `ftyp + moov + mdat`.
+   - Bails safely to real `ffmpeg` on fragmented MP4s (`mvex`/`moof`), `moov > 64 MiB`, incompatible tracks, `-n` collisions, or unsupported directives.
+3. **Pure-Blood Native WAV/PCM Audio Fast-Paths (`src/wav_ops.blood`)**
+   - Supports canonical PCM (`u8`/`s16le`/`s24le`/`s32le`) and IEEE float (`f32le`) for sample-aligned trim, matching-format concat, linear/dB `volume=` gain (`s16le` clamped and `f32le`), and `anullsrc` silence generation.
+4. **Zero-Copy VideoToolbox / Metal Pipeline (`src/planner.blood`)**
+   - Upgrades `libx264` / `libx265` on rawvideo `pipe:0`/`-` inputs to `h264_videotoolbox` / `hevc_videotoolbox` (`-prio_speed 1 -allow_sw 1`, `-tag:v hvc1` for HEVC, `-q:v` CRF mapping, no replay fallback on stdin).
    - Rewrites `libx264` → `h264_videotoolbox`, `libx265` → `hevc_videotoolbox` (auto-adding `-tag:v hvc1` for MP4/MOV), `prores`/`prores_ks`/`prores_aw` → `prores_videotoolbox`, and `aac` → `aac_at`.
    - Rewrites simple `-vf` chains (`fps=N`, even `scale=W:H`, `transpose=0..3`, `yadif`) into zero-copy `videotoolbox_vld` chains (`fps=N,yadif_videotoolbox,transpose_vt=...,scale_vt=...`), placing `fps=` first so the GPU scales fewer frames.
    - Drops redundant trailing `-pix_fmt yuv420p` and `-colorspace/-color_primaries/-color_trc bt709` once Metal `scale_vt` stamps BT.709 directly on the GPU — preventing FFmpeg 8/9's `auto_scale_0` `-78 (Function not implemented)` failure in zero-copy pipelines.

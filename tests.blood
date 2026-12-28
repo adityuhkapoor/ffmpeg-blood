@@ -862,3 +862,459 @@ test "mp4_copy detects -c copy -an, strips audio trak, patches stco, and guards 
         assert stco2 == old_stco2 - aud_len
     }
 }
+
+priv fn make_full_trak(
+    hdlr_fourcc: str,
+    timescale: u32,
+    sample_sizes: Vec<u32>,
+    sample_delta: u32,
+    sync_1based: Vec<u32>,
+    chunk_offset: u32,
+    stsd_tag: str,
+    track_id: u32,
+) -> std.bytes.Bytes {
+    let total_dur = sample_delta * sample_sizes.len().to_u32()
+
+    let tkhd = std.bytes.Bytes.new()
+    tkhd.push_u32_be(92u32); tkhd.push_str("tkhd")
+    tkhd.push_u32_be(3u32) // v0, flags=3
+    tkhd.push_u32_be(0u32); tkhd.push_u32_be(0u32) // ctime, mtime
+    tkhd.push_u32_be(track_id)
+    tkhd.push_u32_be(0u32) // reserved
+    tkhd.push_u32_be(total_dur)
+    let zi: u64 = 0u64
+    while zi < 15u64 { // fill remaining 60 bytes of tkhd
+        tkhd.push_u32_be(0u32)
+        zi = zi + 1u64
+    }
+
+    let mdhd = std.bytes.Bytes.new()
+    mdhd.push_u32_be(32u32); mdhd.push_str("mdhd")
+    mdhd.push_u32_be(0u32) // v0
+    mdhd.push_u32_be(0u32); mdhd.push_u32_be(0u32)
+    mdhd.push_u32_be(timescale)
+    mdhd.push_u32_be(total_dur)
+    mdhd.push_u32_be(0u32) // lang + quality
+
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(32u32); hdlr.push_str("hdlr")
+    hdlr.push_u32_be(0u32); hdlr.push_u32_be(0u32)
+    hdlr.push_str(hdlr_fourcc)
+    hdlr.push_u32_be(0u32); hdlr.push_u32_be(0u32); hdlr.push_u32_be(0u32)
+
+    let stsd = std.bytes.Bytes.new()
+    stsd.push_u32_be(32u32); stsd.push_str("stsd")
+    stsd.push_u32_be(0u32); stsd.push_u32_be(1u32)
+    stsd.push_u32_be(16u32); stsd.push_str(stsd_tag)
+    stsd.push_u32_be(0u32); stsd.push_u32_be(1u32)
+
+    let stts = std.bytes.Bytes.new()
+    stts.push_u32_be(24u32); stts.push_str("stts")
+    stts.push_u32_be(0u32); stts.push_u32_be(1u32)
+    stts.push_u32_be(sample_sizes.len().to_u32()); stts.push_u32_be(sample_delta)
+
+    let stsc = std.bytes.Bytes.new()
+    stsc.push_u32_be(28u32); stsc.push_str("stsc")
+    stsc.push_u32_be(0u32); stsc.push_u32_be(1u32)
+    stsc.push_u32_be(1u32); stsc.push_u32_be(sample_sizes.len().to_u32()); stsc.push_u32_be(1u32)
+
+    let stsz = std.bytes.Bytes.new()
+    stsz.push_u32_be((20u64 + sample_sizes.len() * 4u64).to_u32()); stsz.push_str("stsz")
+    stsz.push_u32_be(0u32); stsz.push_u32_be(0u32)
+    stsz.push_u32_be(sample_sizes.len().to_u32())
+    for sz in sample_sizes {
+        stsz.push_u32_be(sz)
+    }
+
+    let stco = std.bytes.Bytes.new()
+    stco.push_u32_be(20u32); stco.push_str("stco")
+    stco.push_u32_be(0u32); stco.push_u32_be(1u32)
+    stco.push_u32_be(chunk_offset)
+
+    let stbl_body = std.bytes.Bytes.new()
+    stbl_body.push_bytes(stsd.view_of())
+    stbl_body.push_bytes(stts.view_of())
+    if !sync_1based.is_empty() {
+        let stss = std.bytes.Bytes.new()
+        stss.push_u32_be((16u64 + sync_1based.len() * 4u64).to_u32()); stss.push_str("stss")
+        stss.push_u32_be(0u32); stss.push_u32_be(sync_1based.len().to_u32())
+        for idx in sync_1based {
+            stss.push_u32_be(idx)
+        }
+        stbl_body.push_bytes(stss.view_of())
+    }
+    stbl_body.push_bytes(stsc.view_of())
+    stbl_body.push_bytes(stsz.view_of())
+    stbl_body.push_bytes(stco.view_of())
+
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_u32_be((8u64 + stbl_body.len()).to_u32()); stbl.push_str("stbl")
+    stbl.push_bytes(stbl_body.view_of())
+
+    let minf = std.bytes.Bytes.new()
+    minf.push_u32_be((8u64 + stbl.len()).to_u32()); minf.push_str("minf")
+    minf.push_bytes(stbl.view_of())
+
+    let mdia = std.bytes.Bytes.new()
+    mdia.push_u32_be((8u64 + mdhd.len() + hdlr.len() + minf.len()).to_u32()); mdia.push_str("mdia")
+    mdia.push_bytes(mdhd.view_of())
+    mdia.push_bytes(hdlr.view_of())
+    mdia.push_bytes(minf.view_of())
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be((8u64 + tkhd.len() + mdia.len()).to_u32()); trak.push_str("trak")
+    trak.push_bytes(tkhd.view_of())
+    trak.push_bytes(mdia.view_of())
+    trak
+}
+
+priv fn make_synthetic_mp4(
+    vid_tag: str,
+    vid_ts: u32,
+    vid_delta: u32,
+    vid_syncs: Vec<u32>,
+    n_vid: u64,
+    n_aud: u64,
+    aud_tag: str,
+    aud_ts: u32,
+    aud_delta: u32,
+) -> std.bytes.Bytes {
+    // 16B ftyp + 8B mdat hdr + payload (n_vid * 4 + n_aud * 4) + moov
+    let mdat_payload = std.bytes.Bytes.new()
+    let vid_sizes: Vec<u32> = []
+    let vi: u64 = 0u64
+    while vi < n_vid {
+        vid_sizes.push(4u32)
+        mdat_payload.push_u32_be((1000u64 + vi).to_u32())
+        vi = vi + 1u64
+    }
+    let aud_sizes: Vec<u32> = []
+    let ai: u64 = 0u64
+    while ai < n_aud {
+        aud_sizes.push(4u32)
+        mdat_payload.push_u32_be((2000u64 + ai).to_u32())
+        ai = ai + 1u64
+    }
+
+    let vid_off: u32 = 24u32
+    let aud_off: u32 = 24u32 + (n_vid * 4u64).to_u32()
+
+    let mvhd = std.bytes.Bytes.new()
+    mvhd.push_u32_be(108u32); mvhd.push_str("mvhd")
+    mvhd.push_u32_be(0u32); mvhd.push_u32_be(0u32); mvhd.push_u32_be(0u32)
+    mvhd.push_u32_be(1000u32) // mvhd timescale
+    mvhd.push_u32_be(4000u32) // placeholder duration
+    let zi: u64 = 0u64
+    while zi < 20u64 {
+        mvhd.push_u32_be(0u32)
+        zi = zi + 1u64
+    }
+
+    let vtrak = make_full_trak("vide", vid_ts, vid_sizes, vid_delta, vid_syncs, vid_off, vid_tag, 1u32)
+    let atrak = make_full_trak("soun", aud_ts, aud_sizes, aud_delta, [], aud_off, aud_tag, 2u32)
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_u32_be((8u64 + mvhd.len() + vtrak.len() + atrak.len()).to_u32())
+    moov.push_str("moov")
+    moov.push_bytes(mvhd.view_of())
+    moov.push_bytes(vtrak.view_of())
+    moov.push_bytes(atrak.view_of())
+
+    let file = std.bytes.Bytes.new()
+    file.push_u32_be(16u32); file.push_str("ftyp"); file.push_str("isom"); file.push_u32_be(0u32)
+    file.push_u32_be((8u64 + mdat_payload.len()).to_u32()); file.push_str("mdat")
+    file.push_bytes(mdat_payload.view_of())
+    file.push_bytes(moov.view_of())
+    file
+}
+
+test "mp4_edit parses timestamps, concat lists, and planner detects trim/concat" {
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("12") == .Some(12000000u64)
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("1.5") == .Some(1500000u64)
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("01:02:03.25") == .Some(3723250000u64)
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("02:30.5") == .Some(150500000u64)
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("-1").is_none()
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("1:99").is_none()
+    assert ffmpeg_blood.mp4_edit.parse_timestamp_us("abc").is_none()
+
+    let list_ok = "# comment\n\nfile 'a.mp4'\nfile \"sub/b.mp4\"\n"
+    let .Some(parsed) = ffmpeg_blood.mp4_edit.parse_concat_list_text(list_ok, "/dir/list.txt") else { assert false }
+    assert parsed.len() == 2u64
+    assert parsed[0u64] == "/dir/a.mp4"
+    assert parsed[1u64] == "/dir/sub/b.mp4"
+
+    assert ffmpeg_blood.mp4_edit.parse_concat_list_text("file 'a.mp4'\nduration 2.0\n", "list.txt").is_none()
+    assert ffmpeg_blood.mp4_edit.parse_concat_list_text("file 'a.mp4'\ninpoint 1.0\n", "list.txt").is_none()
+    assert ffmpeg_blood.mp4_edit.parse_concat_list_text("file 'a.mp4'\noutpoint 3.0\n", "list.txt").is_none()
+
+    let t1 = ffmpeg_blood.planner.detect_mp4_trim(
+        ["-y", "-ss", "2.0", "-i", "in.mp4", "-t", "3.0", "-c", "copy", "-movflags", "+faststart", "out.mp4"],
+    )
+    assert t1.is_some()
+    let t2 = ffmpeg_blood.planner.detect_mp4_trim(
+        ["-y", "-i", "in.mp4", "-to", "00:00:05", "-c:v", "copy", "-an", "out.mp4"],
+    )
+    assert t2.is_some()
+    // Output-seeking -ss after -i must bail to ffmpeg
+    assert ffmpeg_blood.planner.detect_mp4_trim(
+        ["-y", "-i", "in.mp4", "-ss", "2", "-c", "copy", "out.mp4"],
+    ).is_none()
+    // Filter present must bail
+    assert ffmpeg_blood.planner.detect_mp4_trim(
+        ["-y", "-ss", "1", "-i", "in.mp4", "-vf", "scale=320:180", "-c", "copy", "out.mp4"],
+    ).is_none()
+
+    let c1 = ffmpeg_blood.planner.detect_mp4_concat(
+        ["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "out.mp4"],
+    )
+    assert c1.is_some()
+}
+
+test "mp4_edit trims with keyframe snap and concats matching tracks safely" {
+    // 4 video samples @ 1 fps (timescale=1000, delta=1000), sync at 1 and 3 (0-based: 0 and 2)
+    // 4 audio samples @ 1 sample/sec (timescale=1000, delta=1000)
+    let clip_a = make_synthetic_mp4("avc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 1000u32, 1000u32)
+    let clip_b = make_synthetic_mp4("avc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 1000u32, 1000u32)
+    let clip_bad_codec = make_synthetic_mp4("hvc1", 1000u32, 1000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 1000u32, 1000u32)
+    let clip_bad_ts = make_synthetic_mp4("avc1", 2000u32, 2000u32, [1u32, 3u32], 4u64, 4u64, "mp4a", 1000u32, 1000u32)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_mp4edit_")?
+        defer dir.close()?
+
+        let pa = std.path.join(dir.path(), "a.mp4")
+        let pb = std.path.join(dir.path(), "b.mp4")
+        let pbad1 = std.path.join(dir.path(), "bad_codec.mp4")
+        let pbad2 = std.path.join(dir.path(), "bad_ts.mp4")
+        let trimmed = std.path.join(dir.path(), "trim.mp4")
+        let trimmed_v = std.path.join(dir.path(), "trim_v.mp4")
+        let joined = std.path.join(dir.path(), "joined.mp4")
+        let list_ok = std.path.join(dir.path(), "ok.txt")
+        let list_bad1 = std.path.join(dir.path(), "bad1.txt")
+        let list_bad2 = std.path.join(dir.path(), "bad2.txt")
+
+        std.sys.Fs.write(pa, std.bytes.Bytes.into_vec(move clip_a))?
+        std.sys.Fs.write(pb, std.bytes.Bytes.into_vec(move clip_b))?
+        std.sys.Fs.write(pbad1, std.bytes.Bytes.into_vec(move clip_bad_codec))?
+        std.sys.Fs.write(pbad2, std.bytes.Bytes.into_vec(move clip_bad_ts))?
+
+        // Trim starting at 2.5s snaps backward to sample 2 (2.0s), ending at 4.0s -> 2 video + 2 audio samples
+        assert ffmpeg_blood.mp4_edit.run_trim(pa, trimmed, 2500000u64, .Some(4000000u64), false, true)
+        let .Some(ti) = ffmpeg_blood.probe_native.inspect_file(trimmed) else { assert false }
+        assert ti.streams.len() == 2u64
+        assert ti.duration_us == 2000000u64
+        assert ti.faststart == .Some(true)
+
+        // -n safety: refuse to overwrite existing output
+        assert !ffmpeg_blood.mp4_edit.run_trim(pa, trimmed, 0u64, .Some(2000000u64), false, false)
+
+        // Trim dropping audio
+        assert ffmpeg_blood.mp4_edit.run_trim(pa, trimmed_v, 0u64, .Some(2000000u64), true, true)
+        let .Some(tvi) = ffmpeg_blood.probe_native.inspect_file(trimmed_v) else { assert false }
+        assert tvi.streams.len() == 1u64
+        assert tvi.duration_us == 2000000u64
+
+        // Concat matching clips -> 8s total
+        let txt_ok = "file 'a.mp4'\nfile 'b.mp4'\n"
+        std.sys.Fs.write(list_ok, std.bytes.of_str(txt_ok))?
+        assert ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, true)
+        let .Some(ji) = ffmpeg_blood.probe_native.inspect_file(joined) else { assert false }
+        assert ji.streams.len() == 2u64
+        assert ji.duration_us == 8000000u64
+        assert ji.faststart == .Some(true)
+
+        // -n safety on concat
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_ok, joined, false)
+
+        // Mismatched stsd codec -> must bail cleanly
+        let txt_b1 = "file 'a.mp4'\nfile 'bad_codec.mp4'\n"
+        std.sys.Fs.write(list_bad1, std.bytes.of_str(txt_b1))?
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad1, std.path.join(dir.path(), "out_b1.mp4"), true)
+
+        // Mismatched timescale -> must bail cleanly
+        let txt_b2 = "file 'a.mp4'\nfile 'bad_ts.mp4'\n"
+        std.sys.Fs.write(list_bad2, std.bytes.of_str(txt_b2))?
+        assert !ffmpeg_blood.mp4_edit.run_concat(list_bad2, std.path.join(dir.path(), "out_b2.mp4"), true)
+    }
+}
+
+priv fn make_s16_wav(sample_rate: u32, channels: u16, samples: Vec<i64>) -> std.bytes.Bytes {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let align: u16 = channels * 2u16
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); b.push_u32_le(36u32 + data_bytes); b.push_str("WAVE")
+    b.push_str("fmt "); b.push_u32_le(16u32)
+    b.push_u16_le(1u16); b.push_u16_le(channels)
+    b.push_u32_le(sample_rate); b.push_u32_le(sample_rate * align.to_u32())
+    b.push_u16_le(align); b.push_u16_le(16u16)
+    b.push_str("data"); b.push_u32_le(data_bytes)
+    for s in samples {
+        let u: u16 = if s < 0i64 { (s + 65536i64).to_u16() } else { s.to_u16() }
+        b.push_u16_le(u)
+    }
+    b
+}
+
+test "wav_ops trim, concat, volume (s16le clamp & f32le), silence, and -n guards" {
+    assert ffmpeg_blood.wav_ops.parse_volume_gain("volume=0.5").is_some()
+    let .Some(gdb) = ffmpeg_blood.wav_ops.parse_volume_gain("volume=-6dB") else { assert false }
+    assert gdb > 0.49 && gdb < 0.51
+    assert ffmpeg_blood.wav_ops.parse_volume_gain("volume=0.5,aresample=48000").is_none()
+
+    let .Some(an) = ffmpeg_blood.wav_ops.parse_anullsrc("anullsrc=r=48000:cl=stereo") else { assert false }
+    assert an.0 == 48000u32 && an.1 == 2u16
+
+    assert ffmpeg_blood.planner.detect_wav_op(["-y", "-i", "in.wav", "-ss", "1", "-t", "2", "-c", "copy", "out.wav"]).is_some()
+    assert ffmpeg_blood.planner.detect_wav_op(["-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "out.wav"]).is_some()
+    assert ffmpeg_blood.planner.detect_wav_op(["-y", "-i", "in.wav", "-af", "volume=-6dB", "out.wav"]).is_some()
+    assert ffmpeg_blood.planner.detect_wav_op(["-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.5", "s.wav"]).is_some()
+
+    // 4 stereo frames (8 samples) @ 4 Hz -> 1.0s
+    let w1 = make_s16_wav(4u32, 2u16, [10000i64, -10000i64, 20000i64, -20000i64, 5000i64, -5000i64, 1000i64, -1000i64])
+    let w2 = make_s16_wav(4u32, 2u16, [100i64, -100i64, 200i64, -200i64])
+    let w_diff_sr = make_s16_wav(8u32, 2u16, [100i64, -100i64])
+
+    // f32le WAV with samples [1.0, -0.5]
+    let wf32 = std.bytes.Bytes.new()
+    wf32.push_str("RIFF"); wf32.push_u32_le(44u32); wf32.push_str("WAVE")
+    wf32.push_str("fmt "); wf32.push_u32_le(16u32)
+    wf32.push_u16_le(3u16); wf32.push_u16_le(1u16)
+    wf32.push_u32_le(48000u32); wf32.push_u32_le(192000u32)
+    wf32.push_u16_le(4u16); wf32.push_u16_le(32u16)
+    wf32.push_str("data"); wf32.push_u32_le(8u32)
+    wf32.push_u32_le(1065353216u32) // 1.0f32
+    wf32.push_u32_le(3204448256u32) // -0.5f32
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_wav_")?
+        defer dir.close()?
+
+        let p1 = std.path.join(dir.path(), "w1.wav")
+        let p2 = std.path.join(dir.path(), "w2.wav")
+        let pdiff = std.path.join(dir.path(), "wdiff.wav")
+        let pf32 = std.path.join(dir.path(), "f32.wav")
+        let ptrim = std.path.join(dir.path(), "trim.wav")
+        let pcat = std.path.join(dir.path(), "cat.wav")
+        let pvol = std.path.join(dir.path(), "vol.wav")
+        let pvol32 = std.path.join(dir.path(), "vol32.wav")
+        let psil = std.path.join(dir.path(), "sil.wav")
+        let list_p = std.path.join(dir.path(), "w.txt")
+        let list_bad = std.path.join(dir.path(), "wbad.txt")
+
+        std.sys.Fs.write(p1, std.bytes.Bytes.into_vec(move w1))?
+        std.sys.Fs.write(p2, std.bytes.Bytes.into_vec(move w2))?
+        std.sys.Fs.write(pdiff, std.bytes.Bytes.into_vec(move w_diff_sr))?
+        std.sys.Fs.write(pf32, std.bytes.Bytes.into_vec(move wf32))?
+
+        // Trim [0.25s, 0.75s) -> frames 1..3 (8 bytes payload)
+        assert ffmpeg_blood.wav_ops.run_trim(p1, ptrim, 250000u64, .Some(750000u64), true)
+        let trim_b = std.sys.Fs.read(ptrim)?
+        assert trim_b.len() == 44u64 + 8u64
+        // -n guard
+        assert !ffmpeg_blood.wav_ops.run_trim(p1, ptrim, 0u64, .Some(500000u64), false)
+
+        // Concat matching WAVs -> 16 + 8 = 24 bytes payload
+        let ltxt = "file 'w1.wav'\nfile 'w2.wav'\n"
+        std.sys.Fs.write(list_p, std.bytes.of_str(ltxt))?
+        assert ffmpeg_blood.wav_ops.run_concat(list_p, pcat, true)
+        let cat_b = std.sys.Fs.read(pcat)?
+        assert cat_b.len() == 44u64 + 24u64
+
+        // Mismatched sample rate -> must bail
+        let lbtxt = "file 'w1.wav'\nfile 'wdiff.wav'\n"
+        std.sys.Fs.write(list_bad, std.bytes.of_str(lbtxt))?
+        assert !ffmpeg_blood.wav_ops.run_concat(list_bad, std.path.join(dir.path(), "catbad.wav"), true)
+
+        // s16le volume * 2.0 clamps 20000 -> 32767 and -20000 -> -32768
+        assert ffmpeg_blood.wav_ops.run_volume(p1, pvol, 2.0, true)
+        let vb = std.sys.Fs.read(pvol)?
+        let vv = vb.view_of()
+        // sample 2 (at 44 + 4): 20000 * 2 clamped to 32767 (0xFF 0x7F)
+        assert vv[48u64] == 255u8 && vv[49u64] == 127u8
+        // sample 3 (at 44 + 6): -20000 * 2 clamped to -32768 (0x00 0x80)
+        assert vv[50u64] == 0u8 && vv[51u64] == 128u8
+
+        // f32le volume * 0.5: 1.0 -> 0.5 (0x3F000000), -0.5 -> -0.25 (0xBE800000)
+        assert ffmpeg_blood.wav_ops.run_volume(pf32, pvol32, 0.5, true)
+        let v32 = std.sys.Fs.read(pvol32)?
+        let vv32 = v32.view_of()
+        assert vv32[44u64] == 0u8 && vv32[45u64] == 0u8 && vv32[46u64] == 0u8 && vv32[47u64] == 63u8
+        assert vv32[48u64] == 0u8 && vv32[49u64] == 0u8 && vv32[50u64] == 128u8 && vv32[51u64] == 190u8
+
+        // Silence: 48000 Hz stereo 0.5s -> 24000 * 4 = 96000 bytes payload
+        assert ffmpeg_blood.wav_ops.run_silence(psil, 48000u32, 2u16, 500000u64, true)
+        let sb = std.sys.Fs.read(psil)?
+        assert sb.len() == 44u64 + 96000u64
+        // -n guard
+        assert !ffmpeg_blood.wav_ops.run_silence(psil, 48000u32, 2u16, 500000u64, false)
+    }
+}
+
+test "planner upgrades rawvideo stdin pipe to videotoolbox safely" {
+    let p_h264 = ffmpeg_blood.planner.build_plan(
+        [
+            "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1280x720", "-r", "60",
+            "-i", "pipe:0", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "out.mp4",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_h264.rewritten
+    assert p_h264.hw_pool
+    assert !p_h264.can_fallback
+    assert p_h264.fallback_reason == ""
+    assert arg_after(p_h264.args, "-c:v") == .Some("h264_videotoolbox")
+    assert arg_after(p_h264.args, "-prio_speed") == .Some("1")
+    assert arg_after(p_h264.args, "-allow_sw") == .Some("1")
+    assert arg_after(p_h264.args, "-q:v") == .Some("68")
+    assert !has_arg(p_h264.args, "-hwaccel")
+
+    // HEVC with VBV bitrate flags preserved
+    let p_hevc = ffmpeg_blood.planner.build_plan(
+        [
+            "-y", "-f", "rawvideo", "-s", "1920x1080", "-i", "-",
+            "-c:v", "libx265", "-crf", "20", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
+            "out.mov",
+        ],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_hevc.rewritten
+    assert p_hevc.hw_pool
+    assert !p_hevc.can_fallback
+    assert p_hevc.fallback_reason == ""
+    assert arg_after(p_hevc.args, "-c:v") == .Some("hevc_videotoolbox")
+    assert arg_after(p_hevc.args, "-tag:v") == .Some("hvc1")
+    assert arg_after(p_hevc.args, "-b:v") == .Some("8M")
+    assert arg_after(p_hevc.args, "-maxrate") == .Some("12M")
+    assert arg_after(p_hevc.args, "-bufsize") == .Some("16M")
+    assert !has_arg(p_hevc.args, "-q:v")
+
+    // Guards: -n, -x264-params, 10-bit, -vf must NOT get VT rawvideo pipe upgrade
+    let p_n = ffmpeg_blood.planner.build_plan(
+        ["-n", "-f", "rawvideo", "-i", "pipe:0", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert arg_after(p_n.args, "-c:v") == .Some("libx264")
+    assert !p_n.rewritten
+
+    let p_x264 = ffmpeg_blood.planner.build_plan(
+        ["-y", "-f", "rawvideo", "-i", "pipe:0", "-c:v", "libx264", "-x264-params", "keyint=60", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert arg_after(p_x264.args, "-c:v") == .Some("libx264")
+    assert !p_x264.hw_pool
+
+    let p_10bit = ffmpeg_blood.planner.build_plan(
+        ["-y", "-f", "rawvideo", "-i", "pipe:0", "-c:v", "libx264", "-pix_fmt", "yuv420p10le", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert arg_after(p_10bit.args, "-c:v") == .Some("libx264")
+    assert !p_10bit.hw_pool
+
+    let p_vf = ffmpeg_blood.planner.build_plan(
+        ["-y", "-f", "rawvideo", "-i", "pipe:0", "-vf", "vflip", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert !p_vf.hw_pool
+    assert p_vf.fallback_reason == "stdin_pipe"
+}
