@@ -1,0 +1,784 @@
+namespace ffmpeg_blood.wav_ops
+
+// Pure-Blood canonical RIFF/WAVE PCM audio fast-paths (zero subprocess spawn):
+//   - Trim:    ffmpeg [-y|-n] [-ss S] [-to E] -i in.wav [-t D|-to E] [-c copy] out.wav
+//   - Concat:  ffmpeg [-y|-n] -f concat [-safe 0] -i list.txt [-c copy] out.wav
+//   - Volume:  ffmpeg [-y|-n] -i in.wav -af volume=<linear|XdB> out.wav  (s16le / f32le)
+//   - Silence: ffmpeg [-y|-n] -f lavfi -i anullsrc=r=SR:cl=mono|stereo -t D out.wav
+//
+// Supports canonical PCM (`audio_fmt == 1`: u8/s16le/s24le/s32le) and IEEE float32
+// (`audio_fmt == 3`: f32le). Respects `-n` no-overwrite and falls back transparently
+// to upstream `ffmpeg` on any non-PCM/extensible format or unsupported option.
+
+@derive(Copy)
+pub struct WavMeta {
+    pub audio_fmt: u16,      // 1 = PCM, 3 = IEEE float
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub byte_rate: u32,
+    pub block_align: u16,
+    pub bits_per_sample: u16,
+    pub data_offset: u64,
+    pub data_size: u64,
+}
+
+priv fn u16_le(d: [u8], at: u64) -> u16 {
+    (d[at].to_u16()) | ((d[at + 1u64].to_u16()) << 8u16)
+}
+
+priv fn u32_le(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32())
+        | ((d[at + 1u64].to_u32()) << 8u32)
+        | ((d[at + 2u64].to_u32()) << 16u32)
+        | ((d[at + 3u64].to_u32()) << 24u32)
+}
+
+priv fn tag_is(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    d[at] == a && d[at + 1u64] == b && d[at + 2u64] == c && d[at + 3u64] == e
+}
+
+priv fn dst_blocked(output_path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if overwrite {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(output_path)?
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+}
+
+/// Inspect a canonical RIFF/WAVE PCM file using targeted `read_at` calls (never reads payload).
+pub fn inspect_wav(path: str) -> Option<WavMeta> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+
+    let file_size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if file_size < 44u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    let gn = try {
+        std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if gn != 12u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+    let hv = hdr.view_of()
+    if !tag_is(hv, 0u64, 82u8, 73u8, 70u8, 70u8) || !tag_is(hv, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let have_fmt = false
+    let have_data = false
+    let audio_fmt: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let byte_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let bits_per_sample: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    let fbuf = std.bytes.Bytes.with_capacity(64u64)
+    let pos: u64 = 12u64
+    let chunks_seen: u64 = 0u64
+
+    while pos + 8u64 <= file_size && chunks_seen < 64u64 {
+        chdr.clear()
+        let cn = try {
+            std.sys.Fs.read_at(fd, pos, 8u64, mut chdr)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if cn != 8u64 {
+            break
+        }
+        let cv = chdr.view_of()
+        let csize = u32_le(cv, 4u64).to_u64()
+        let body = pos + 8u64
+        if body + csize > file_size {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+
+        if tag_is(cv, 0u64, 102u8, 109u8, 116u8, 32u8) { // "fmt "
+            if csize < 16u64 {
+                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                return .None
+            }
+            fbuf.clear()
+            let fn_got = try {
+                std.sys.Fs.read_at(fd, body, 16u64, mut fbuf)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if fn_got != 16u64 {
+                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                return .None
+            }
+            let fv = fbuf.view_of()
+            audio_fmt = u16_le(fv, 0u64)
+            channels = u16_le(fv, 2u64)
+            sample_rate = u32_le(fv, 4u64)
+            byte_rate = u32_le(fv, 8u64)
+            block_align = u16_le(fv, 12u64)
+            bits_per_sample = u16_le(fv, 14u64)
+            have_fmt = true
+        } else if tag_is(cv, 0u64, 100u8, 97u8, 116u8, 97u8) { // "data"
+            data_offset = body
+            data_size = csize
+            have_data = true
+            break
+        }
+
+        let padded = csize + (csize & 1u64)
+        pos = body + padded
+        chunks_seen = chunks_seen + 1u64
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+
+    if !have_fmt || !have_data {
+        return .None
+    }
+    if channels == 0u16 || sample_rate == 0u32 {
+        return .None
+    }
+    // Accept PCM (1): 8/16/24/32-bit, or IEEE float (3): 32-bit.
+    let fmt_ok = if audio_fmt == 1u16 {
+        bits_per_sample == 8u16 || bits_per_sample == 16u16 || bits_per_sample == 24u16 || bits_per_sample == 32u16
+    } else if audio_fmt == 3u16 {
+        bits_per_sample == 32u16
+    } else {
+        false
+    }
+    if !fmt_ok {
+        return .None
+    }
+    let expected_align: u16 = channels * (bits_per_sample / 8u16)
+    if block_align == 0u16 || block_align != expected_align {
+        return .None
+    }
+    if (data_size % block_align.to_u64()) != 0u64 {
+        return .None
+    }
+    .Some(WavMeta {
+        audio_fmt,
+        channels,
+        sample_rate,
+        byte_rate: sample_rate * block_align.to_u32(),
+        block_align,
+        bits_per_sample,
+        data_offset,
+        data_size,
+    })
+}
+
+priv fn build_wav_header(
+    audio_fmt: u16,
+    channels: u16,
+    sample_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    data_size: u64,
+) -> Option<std.bytes.Bytes> {
+    if data_size + 36u64 > 4294967295u64 {
+        return .None
+    }
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let h = std.bytes.Bytes.with_capacity(44u64)
+    h.push_str("RIFF")
+    h.push_u32_le((data_size + 36u64).to_u32())
+    h.push_str("WAVE")
+    h.push_str("fmt ")
+    h.push_u32_le(16u32)
+    h.push_u16_le(audio_fmt)
+    h.push_u16_le(channels)
+    h.push_u32_le(sample_rate)
+    h.push_u32_le(byte_rate)
+    h.push_u16_le(block_align)
+    h.push_u16_le(bits_per_sample)
+    h.push_str("data")
+    h.push_u32_le(data_size.to_u32())
+    .Some(h)
+}
+
+/// Pure-Blood WAV/PCM sample-frame-aligned trim.
+pub fn run_trim(
+    input_path: str,
+    output_path: str,
+    start_us: u64,
+    end_us_opt: Option<u64>,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(meta) = inspect_wav(input_path) else { return false }
+    let align = meta.block_align.to_u64()
+    let total_frames = meta.data_size / align
+    let sr = meta.sample_rate.to_u64()
+
+    let start_frame = ffmpeg_blood.mp4_edit.us_to_ticks(start_us, sr)
+    if start_frame >= total_frames {
+        return false
+    }
+    let end_frame = match end_us_opt {
+        .None => total_frames,
+        .Some(eus) => {
+            let ef = ffmpeg_blood.mp4_edit.us_to_ticks(eus, sr)
+            if ef > total_frames { total_frames } else { ef }
+        }
+    }
+    if end_frame <= start_frame {
+        return false
+    }
+
+    let slice_off = meta.data_offset + start_frame * align
+    let slice_len = (end_frame - start_frame) * align
+    let .Some(hdr) = build_wav_header(
+        meta.audio_fmt,
+        meta.channels,
+        meta.sample_rate,
+        meta.block_align,
+        meta.bits_per_sample,
+        slice_len,
+    ) else {
+        return false
+    }
+
+    let src_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(input_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(src_fd) = src_opt else { return false }
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        ok = ffmpeg_blood.mp4_faststart.copy_range(src_fd, dst_fd, slice_off, slice_len)
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}
+
+/// Pure-Blood WAV/PCM concat demuxer fast-path.
+/// Verifies all inputs share identical `audio_fmt`, `channels`, `sample_rate`, and `bits_per_sample`.
+pub fn run_concat(
+    list_path: str,
+    output_path: str,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(paths) = ffmpeg_blood.mp4_edit.load_concat_list(list_path) else { return false }
+    if paths.is_empty() {
+        return false
+    }
+    for p in paths {
+        if p == output_path {
+            return false
+        }
+    }
+
+    let .Some(first) = inspect_wav(paths[0u64]) else { return false }
+    let metas: Vec<WavMeta> = [first]
+    let total_data: u64 = first.data_size
+
+    let i: u64 = 1u64
+    while i < paths.len() {
+        let .Some(m) = inspect_wav(paths[i]) else { return false }
+        if m.audio_fmt != first.audio_fmt
+            || m.channels != first.channels
+            || m.sample_rate != first.sample_rate
+            || m.bits_per_sample != first.bits_per_sample {
+            return false
+        }
+        total_data = total_data + m.data_size
+        if total_data + 36u64 > 4294967295u64 {
+            return false
+        }
+        metas.push(m)
+        i = i + 1u64
+    }
+
+    let .Some(hdr) = build_wav_header(
+        first.audio_fmt,
+        first.channels,
+        first.sample_rate,
+        first.block_align,
+        first.bits_per_sample,
+        total_data,
+    ) else {
+        return false
+    }
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else { return false }
+
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let idx: u64 = 0u64
+    while idx < paths.len() && ok {
+        let src_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(paths[idx], std.sys.OpenHow.Read)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(src_fd) = src_opt else {
+            ok = false
+            break
+        }
+        ok = ffmpeg_blood.mp4_faststart.copy_range(src_fd, dst_fd, metas[idx].data_offset, metas[idx].data_size)
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        idx = idx + 1u64
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}
+
+/// Pure-Blood `exp(x)` using range reduction (`x = k * ln(2) + r`) + degree-12 Taylor polynomial.
+priv fn exp_f64(x: f64) -> f64 {
+    let ln2 = 0.6931471805599453
+    let kf_raw = x / ln2
+    let k: i64 = if kf_raw >= 0.0 {
+        (kf_raw + 0.5).to_i64()
+    } else {
+        (kf_raw - 0.5).to_i64()
+    }
+    let r = x - (k.to_f64()) * ln2
+    // Taylor series for exp(r), |r| <= 0.347
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let n: u64 = 1u64
+    while n <= 12u64 {
+        term = term * r / (n.to_f64())
+        sum = sum + term
+        n = n + 1u64
+    }
+    if k >= 0i64 {
+        let i: i64 = 0i64
+        while i < k {
+            sum = sum * 2.0
+            i = i + 1i64
+        }
+    } else {
+        let i: i64 = 0i64
+        let lim = 0i64 - k
+        while i < lim {
+            sum = sum * 0.5
+            i = i + 1i64
+        }
+    }
+    sum
+}
+
+/// Parse `-af volume=<linear|XdB>` into a linear gain multiplier `f64`.
+/// Returns `.None` for expressions, negative gains, NaN/Inf, or extreme dB values.
+pub fn parse_volume_gain(af: str) -> Option<f64> {
+    let s = af.trim()
+    if !s.starts_with("volume=") {
+        return .None
+    }
+    let val = s[7u64..s.len()].trim()
+    if val.is_empty() || val.contains(",") || val.contains(":") {
+        return .None
+    }
+    let lower = ffmpeg_blood.planner.to_ascii_lower(val)
+    if lower.ends_with("db") {
+        let num_str = val[0u64..(val.len() - 2u64)].trim()
+        let db: f64 = try {
+            std.num.parse_f64(num_str)?
+        } catch {
+            std.Malformed { .. } => { return .None }
+        }
+        if db < -120.0 || db > 120.0 {
+            return .None
+        }
+        let ln10 = 2.302585092994046
+        .Some(exp_f64((db / 20.0) * ln10))
+    } else {
+        let g: f64 = try {
+            std.num.parse_f64(val)?
+        } catch {
+            std.Malformed { .. } => { return .None }
+        }
+        if g < 0.0 || g > 1000.0 {
+            return .None
+        }
+        .Some(g)
+    }
+}
+
+/// Pure-Blood IEEE-754 binary32 -> `f64`.
+priv fn decode_f32_bits(bits: u32) -> f64 {
+    let sign_neg = (bits & 2147483648u32) != 0u32
+    let exp = ((bits >> 23u32) & 255u32).to_i64()
+    let frac = (bits & 8388607u32).to_u64()
+    if exp == 0i64 && frac == 0u64 {
+        return 0.0
+    }
+    if exp == 255i64 {
+        return 0.0
+    }
+    let val: f64 = 0.0
+    if exp == 0i64 {
+        // Subnormal: frac * 2^-149
+        let mant = (frac.to_f64()) / 8388608.0
+        let scale: f64 = 1.0
+        let i: i64 = 0i64
+        while i < 126i64 {
+            scale = scale * 0.5
+            i = i + 1i64
+        }
+        val = mant * scale
+    } else {
+        let mant = 1.0 + (frac.to_f64()) / 8388608.0
+        let e = exp - 127i64
+        let scale: f64 = 1.0
+        if e >= 0i64 {
+            let i: i64 = 0i64
+            while i < e {
+                scale = scale * 2.0
+                i = i + 1i64
+            }
+        } else {
+            let i: i64 = 0i64
+            let lim = 0i64 - e
+            while i < lim {
+                scale = scale * 0.5
+                i = i + 1i64
+            }
+        }
+        val = mant * scale
+    }
+    if sign_neg { 0.0 - val } else { val }
+}
+
+/// Pure-Blood `f64` -> IEEE-754 binary32 bits (with round-to-nearest).
+priv fn encode_f32_bits(v_in: f64) -> u32 {
+    if v_in == 0.0 {
+        return 0u32
+    }
+    let sign_bit: u32 = if v_in < 0.0 { 2147483648u32 } else { 0u32 }
+    let v = if v_in < 0.0 { 0.0 - v_in } else { v_in }
+    if v >= 3.4028234663852886e38 {
+        return sign_bit | 2139095039u32 // max finite f32
+    }
+    if v < 1.1754943508222875e-38 {
+        // Underflow / subnormal -> flush small subnormal or round cleanly.
+        let sub_f = v * 1.401298464324817e45 + 0.5
+        if sub_f < 1.0 {
+            return sign_bit
+        }
+        let sub_u = sub_f.to_u32()
+        if sub_u > 8388607u32 {
+            return sign_bit | 8388608u32
+        }
+        return sign_bit | sub_u
+    }
+    let e: i64 = 0i64
+    let norm = v
+    while norm >= 2.0 {
+        norm = norm * 0.5
+        e = e + 1i64
+    }
+    while norm < 1.0 {
+        norm = norm * 2.0
+        e = e - 1i64
+    }
+    let frac_f = (norm - 1.0) * 8388608.0 + 0.5
+    let frac_u = frac_f.to_u32()
+    let exp_biased = e + 127i64
+    if frac_u >= 8388608u32 {
+        frac_u = 0u32
+        exp_biased = exp_biased + 1i64
+    }
+    if exp_biased >= 255i64 {
+        return sign_bit | 2139095039u32
+    }
+    sign_bit | ((exp_biased.to_u32()) << 23u32) | frac_u
+}
+
+/// Pure-Blood WAV volume/gain processor (`s16le` clamped to `[-32768, 32767]` and `f32le`).
+pub fn run_volume(
+    input_path: str,
+    output_path: str,
+    gain: f64,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(meta) = inspect_wav(input_path) else { return false }
+    let is_s16 = meta.audio_fmt == 1u16 && meta.bits_per_sample == 16u16
+    let is_f32 = meta.audio_fmt == 3u16 && meta.bits_per_sample == 32u16
+    if !is_s16 && !is_f32 {
+        return false
+    }
+
+    let .Some(hdr) = build_wav_header(
+        meta.audio_fmt,
+        meta.channels,
+        meta.sample_rate,
+        meta.block_align,
+        meta.bits_per_sample,
+        meta.data_size,
+    ) else {
+        return false
+    }
+
+    let src_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(input_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(src_fd) = src_opt else { return false }
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+        return false
+    }
+
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let chunk_cap: u64 = 262144u64
+    let in_buf = std.bytes.Bytes.with_capacity(chunk_cap)
+    let out_buf = std.bytes.Bytes.with_capacity(chunk_cap)
+    let rem = meta.data_size
+    let cur = meta.data_offset
+
+    while rem > 0u64 && ok {
+        let step: u64 = if rem > chunk_cap { chunk_cap } else { rem }
+        in_buf.clear()
+        let got = try {
+            std.sys.Fs.read_at(src_fd, cur, step, mut in_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 {
+            ok = false
+            break
+        }
+        let v = in_buf.view_of()
+        out_buf.clear()
+        if is_s16 {
+            let p: u64 = 0u64
+            while p + 2u64 <= got {
+                let raw_u = u16_le(v, p)
+                let raw_i: i64 = if raw_u >= 32768u16 {
+                    raw_u.to_i64() - 65536i64
+                } else {
+                    raw_u.to_i64()
+                }
+                let scaled_f = (raw_i.to_f64()) * gain
+                let rounded: i64 = if scaled_f >= 0.0 {
+                    (scaled_f + 0.5).to_i64()
+                } else {
+                    (scaled_f - 0.5).to_i64()
+                }
+                let clamped: i64 = if rounded > 32767i64 {
+                    32767i64
+                } else if rounded < -32768i64 {
+                    -32768i64
+                } else {
+                    rounded
+                }
+                let out_u: u16 = if clamped < 0i64 {
+                    (clamped + 65536i64).to_u16()
+                } else {
+                    clamped.to_u16()
+                }
+                out_buf.push_u16_le(out_u)
+                p = p + 2u64
+            }
+        } else {
+            let p: u64 = 0u64
+            while p + 4u64 <= got {
+                let bits = u32_le(v, p)
+                let scaled = decode_f32_bits(bits) * gain
+                out_buf.push_u32_le(encode_f32_bits(scaled))
+                p = p + 4u64
+            }
+        }
+        ok = try {
+            std.sys.Fs.write_all(dst_fd, out_buf.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        cur = cur + got
+        rem = rem - got
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move src_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}
+
+/// Parse `anullsrc=r=SR:cl=mono|stereo` (accepts either order and `channel_layout=`).
+/// Returns `.Some((sample_rate, channels))`.
+pub fn parse_anullsrc(spec: str) -> Option<(u32, u16)> {
+    let s = spec.trim()
+    if !s.starts_with("anullsrc=") {
+        return .None
+    }
+    let body = s[9u64..s.len()].clone()
+    let sr_opt: Option<u32> = .None
+    let ch_opt: Option<u16> = .None
+    let parts = body.split(":")
+    for part in parts {
+        let p = part.trim()
+        if p.starts_with("r=") || p.starts_with("sample_rate=") {
+            let eq = if p.starts_with("r=") { 2u64 } else { 12u64 }
+            let val = p[eq..p.len()]
+            let parsed = try {
+                std.num.parse_u64(val)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => { return .None }
+            }
+            if parsed < 1000u64 || parsed > 384000u64 {
+                return .None
+            }
+            sr_opt = .Some(parsed.to_u32())
+        } else if p.starts_with("cl=") || p.starts_with("channel_layout=") {
+            let eq = if p.starts_with("cl=") { 3u64 } else { 15u64 }
+            let val = ffmpeg_blood.planner.to_ascii_lower(p[eq..p.len()].clone())
+            if val == "mono" {
+                ch_opt = .Some(1u16)
+            } else if val == "stereo" {
+                ch_opt = .Some(2u16)
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    match (sr_opt, ch_opt) {
+        (.Some(sr), .Some(ch)) => .Some((sr, ch)),
+        _ => .None,
+    }
+}
+
+/// Pure-Blood silence WAV generator (canonical 16-bit PCM zeroed `data` chunk).
+pub fn run_silence(
+    output_path: str,
+    sample_rate: u32,
+    channels: u16,
+    duration_us: u64,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    if sample_rate == 0u32 || (channels != 1u16 && channels != 2u16) || duration_us == 0u64 {
+        return false
+    }
+    let frames = ffmpeg_blood.mp4_edit.us_to_ticks(duration_us, sample_rate.to_u64())
+    if frames == 0u64 {
+        return false
+    }
+    let block_align: u16 = channels * 2u16
+    let data_size = frames * block_align.to_u64()
+    let .Some(hdr) = build_wav_header(1u16, channels, sample_rate, block_align, 16u16, data_size) else {
+        return false
+    }
+
+    let dst_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(output_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dst_fd) = dst_opt else { return false }
+
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, hdr.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let zero_cap: u64 = 65536u64
+    let zeros = std.bytes.Bytes.zeroed(zero_cap)
+    let rem = data_size
+    while rem > 0u64 && ok {
+        let step: u64 = if rem > zero_cap { zero_cap } else { rem }
+        ok = try {
+            std.sys.Fs.write_all(dst_fd, zeros.view_of()[0u64..step])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        rem = rem - step
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move dst_fd)
+    if !ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(output_path)
+    }
+    ok
+}

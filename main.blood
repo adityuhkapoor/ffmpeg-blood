@@ -79,7 +79,7 @@ priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blo
     msg.push("real_ffmpeg: $real_ffmpeg\n")
     msg.push("real_ffprobe: $real_ffprobe\n")
     msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
-    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an)\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence)\n")
     msg.push("observability: --fallback-stats [--json] [--clear] (alias: --gaps)\n")
     msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1 | FFMPEG_BLOOD_FALLBACK_LOG=<path|0> | FFMPEG_BLOOD_FALLBACK_WARN=1\n")
     std.sys.Stdio.write_out(msg)?
@@ -334,6 +334,73 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             ffmpeg_blood.fallback_ledger.record(
                 "faststart-fallback",
                 "faststart_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
+        } else if plan.mp4_trim is .Some(trim) {
+            let timer = std.time.Timer.start()
+            if ffmpeg_blood.mp4_edit.run_trim(trim.input, trim.output, trim.start_us, trim.end_us, trim.drop_audio, trim.overwrite) {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-mp4-trim drop_audio=${trim.drop_audio} elapsed_us=$us in=${trim.input} out=${trim.output}")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "mp4-edit-fallback",
+                "mp4_trim_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
+        } else if plan.mp4_concat is .Some(cat) {
+            let timer = std.time.Timer.start()
+            if ffmpeg_blood.mp4_edit.run_concat(cat.list_path, cat.output, cat.overwrite) {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-mp4-concat elapsed_us=$us out=${cat.output}")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "mp4-edit-fallback",
+                "mp4_concat_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
+        } else if plan.wav_op is .Some(wop) {
+            let timer = std.time.Timer.start()
+            let wav_label = ""
+            let wav_ok = match wop {
+                ffmpeg_blood.planner.WavOp.Trim { input, output, start_us, end_us, overwrite } => {
+                    wav_label = "native-wav-trim"
+                    ffmpeg_blood.wav_ops.run_trim(input, output, start_us, end_us, overwrite)
+                }
+                ffmpeg_blood.planner.WavOp.Concat { list_path, output, overwrite } => {
+                    wav_label = "native-wav-concat"
+                    ffmpeg_blood.wav_ops.run_concat(list_path, output, overwrite)
+                }
+                ffmpeg_blood.planner.WavOp.Volume { input, output, gain, overwrite } => {
+                    wav_label = "native-wav-volume"
+                    ffmpeg_blood.wav_ops.run_volume(input, output, gain, overwrite)
+                }
+                ffmpeg_blood.planner.WavOp.Silence { output, sample_rate, channels, duration_us, overwrite } => {
+                    wav_label = "native-wav-silence"
+                    ffmpeg_blood.wav_ops.run_silence(output, sample_rate, channels, duration_us, overwrite)
+                }
+            }
+            if wav_ok {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=$wav_label elapsed_us=$us")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "wav-fallback",
+                "${wav_label}_failed",
                 ffmpeg_blood.fallback_ledger.sanitize_summary(args),
                 timer.elapsed_ms(),
             )
