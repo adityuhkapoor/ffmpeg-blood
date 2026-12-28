@@ -144,6 +144,24 @@ pub fn is_hw_decodable_format(fmt: Option<str>) -> bool {
     }
 }
 
+pub fn is_hw_encoder_name(vc: str) -> bool {
+    vc == "h264_videotoolbox"
+        || vc == "hevc_videotoolbox"
+        || vc == "prores_videotoolbox"
+        || vc == "h264_nvenc"
+        || vc == "hevc_nvenc"
+        || vc == "av1_nvenc"
+        || vc == "h264_vaapi"
+        || vc == "hevc_vaapi"
+        || vc == "av1_vaapi"
+        || vc == "h264_qsv"
+        || vc == "hevc_qsv"
+        || vc == "av1_qsv"
+        || vc == "h264_amf"
+        || vc == "hevc_amf"
+        || vc == "av1_amf"
+}
+
 pub fn map_crf_to_vt_q(crf_str: str) -> u64 {
     let crf: f64 = try { std.num.parse_f64(crf_str)? } catch { std.Malformed { .. } => 20.0 }
     if crf <= 15.0 {
@@ -334,6 +352,7 @@ pub struct Mp4Trim {
 pub struct Mp4Concat {
     pub list_path: str,
     pub output: str,
+    pub drop_audio: bool,
     pub overwrite: bool,
 }
 
@@ -719,13 +738,16 @@ pub fn detect_mp4_trim(orig: Vec<str>) -> Option<Mp4Trim> {
 }
 
 /// Detect pure-Blood MP4/MOV lossless concat demuxer invocations:
-/// `ffmpeg [-y|-n] -f concat [-safe 0] -i list.txt -c copy [-movflags +faststart] out.(mp4|mov|m4v)`
+/// `ffmpeg [-y|-n] -f concat [-safe 0] -i list.txt [-map 0:v[:0]] [-an] (-c copy | -c:v copy) [-movflags +faststart] out.(mp4|mov|m4v)`
 pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
     let list_path: Option<str> = .None
     let output: Option<str> = .None
     let overwrite = false
     let has_concat_fmt = false
-    let has_copy = false
+    let has_copy_all = false
+    let has_copy_v = false
+    let drop_audio = false
+    let has_map = false
 
     let i: u64 = 0u64
     while i < orig.len() {
@@ -735,6 +757,9 @@ pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
             i = i + 1u64
         } else if a == "-n" {
             overwrite = false
+            i = i + 1u64
+        } else if a == "-an" {
+            drop_audio = true
             i = i + 1u64
         } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
             i = i + 1u64
@@ -751,6 +776,18 @@ pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
                 return .None
             }
             i = i + 2u64
+        } else if a == "-map" && i + 1u64 < orig.len() {
+            if has_map {
+                return .None
+            }
+            let ms = orig[i + 1u64]
+            if ms == "0:v" || ms == "0:v:0" {
+                drop_audio = true
+                has_map = true
+                i = i + 2u64
+            } else {
+                return .None
+            }
         } else if a == "-i" && i + 1u64 < orig.len() {
             if list_path.is_some() || !has_concat_fmt {
                 return .None
@@ -765,7 +802,13 @@ pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
             if orig[i + 1u64] != "copy" {
                 return .None
             }
-            has_copy = true
+            has_copy_all = true
+            i = i + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy_v = true
             i = i + 2u64
         } else if a == "-movflags" && i + 1u64 < orig.len() {
             let mf = orig[i + 1u64]
@@ -788,7 +831,8 @@ pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
         }
     }
 
-    if !has_concat_fmt || !has_copy {
+    let copy_ok = has_copy_all || (has_copy_v && drop_audio)
+    if !has_concat_fmt || !copy_ok {
         return .None
     }
     match (list_path, output) {
@@ -799,6 +843,7 @@ pub fn detect_mp4_concat(orig: Vec<str>) -> Option<Mp4Concat> {
                 .Some(Mp4Concat {
                     list_path: lp,
                     output: outp,
+                    drop_audio,
                     overwrite,
                 })
             }
@@ -1325,6 +1370,34 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     }
 
     let is_stream_copy = has_stream_copy_all || has_stream_copy_v
+
+    // Recognize commands where the caller ALREADY selected a native hardware encoder
+    // (e.g. `-hwaccel videotoolbox ... -vf scale_vt ... -c:v h264_videotoolbox`).
+    // Route directly to the `ffmpeg-hw` pool (nice=0) with zero fallback-ledger noise
+    // and preserve the caller's exact argv untouched.
+    let explicit_hw_enc = (if out_vcodec is .Some(vc) { is_hw_encoder_name(vc) } else { false })
+        && !out_forbid_hw_enc
+        && !out_is_stdout
+        && !has_stdin_input
+        && !streaming
+        && !has_filter_complex
+    if explicit_hw_enc {
+        return Plan {
+            args: orig.clone(),
+            rewritten: false,
+            hw_pool: true,
+            can_fallback: false,
+            streaming,
+            backend,
+            faststart_remux,
+            audio_strip_remux,
+            mp4_trim,
+            mp4_concat,
+            wav_op,
+            image_op,
+            fallback_reason: "",
+        }
+    }
 
     // A failed acceleration attempt can create the output before it fails.
     // With -n that blocks the retry, and the file might belong to a different

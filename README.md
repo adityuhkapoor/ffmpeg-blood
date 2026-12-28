@@ -46,12 +46,13 @@ argv[0] / flags
 ### Key Optimizations
 
 1. **Pure-Blood Native `ffprobe` (`src/probe_native.blood`)**
-   - Supports `-show_format`, `-show_streams`, `-show_entries`, `-select_streams`, and `-of json|default|compact|flat|csv` (including `noprint_wrappers=1`, `nokey=1`, `p=0`).
+   - Supports `-show_format`, `-show_streams`, `-show_packets`, `-show_entries`, `-select_streams`, and `-of json|default|compact|flat|csv` (including `noprint_wrappers=1`, `nokey=1`, `p=0`).
+   - Computes MP4/MOV `avg_frame_rate`, `codec_tag`, `time_base`, `start_pts`, `start_time`, `duration_ts`, `duration`, `nb_frames`, and non-fragmented MP4/MOV packet tables (`stream_index`, `pts`, `pts_time`, `dts`, `dts_time`, `duration`, `duration_time`, `size`, `pos`, `flags`, honoring `elst`/`ctts` v0 & v1/`stss` and byte-offset ordering across streams) with zero subprocess spawn.
    - Uses targeted `Fs.read_at` atom/chunk walking so multi-gigabyte MP4/WAV files only read headers and the `moov` atom.
-   - Transparently falls back via `execv` to stock `ffprobe` for packet/frame dumps, fragmented MP4 (`moof`), network URLs, or unsupported containers.
+   - Transparently falls back via `execv` to stock `ffprobe` for frame dumps, fragmented MP4 (`moof`/`mvex`), complex multi-entry `elst` edit lists when `start_time`/`start_pts` or packets are requested, network URLs, or unsupported containers.
 2. **Pure-Blood Native `+faststart`, Trim & Concat Remuxer (`src/mp4_faststart.blood`, `src/mp4_copy.blood`, `src/mp4_edit.blood`)**
    - Intercepts clean `-i in.mp4 -c copy -movflags +faststart out.mp4` and `-c copy -an` calls, moves `moov` right after `ftyp`, shifts every 32-bit `stco` and 64-bit `co64` chunk offset recursively, and streams out `mdat` in 256 KB chunks.
-   - Handles keyframe-aligned stream-copy trims (`-ss`/`-to`/`-t`) and `-f concat` remuxing (verifying matching track counts, `stsd` bytes, and `mdhd.timescale`; promoting `stco` → `co64` when needed) while emitting `ftyp + moov + mdat`.
+   - Handles keyframe-aligned stream-copy trims (`-ss`/`-to`/`-t`) and `-f concat` remuxing — including `-an` and `-map 0:v[:0]` video-only concat that safely ignores differing audio tracks across inputs — (verifying matching track counts, `stsd` bytes, and `mdhd.timescale`; promoting `stco` → `co64` when needed) while emitting `ftyp + moov + mdat`.
    - Bails safely to real `ffmpeg` on fragmented MP4s (`mvex`/`moof`), `moov > 64 MiB`, incompatible tracks, `-n` collisions, or unsupported directives.
 3. **Pure-Blood Native WAV/PCM Audio Fast-Paths (`src/wav_ops.blood`)**
    - Supports canonical PCM (`u8`/`s16le`/`s24le`/`s32le`) and IEEE float (`f32le`) for sample-aligned trim, matching-format concat, linear/dB `volume=` gain (`s16le` clamped and `f32le`), and `anullsrc` silence generation.
@@ -66,6 +67,7 @@ argv[0] / flags
    - Drops redundant trailing `-pix_fmt yuv420p` and `-colorspace/-color_primaries/-color_trc bt709` once Metal `scale_vt` stamps BT.709 directly on the GPU — preventing FFmpeg 8/9's `auto_scale_0` `-78 (Function not implemented)` failure in zero-copy pipelines.
    - With `-n`, runs the requested codecs and filters once. This preserves explicit hardware options and prevents a failed automatic hardware attempt from leaving a partial file that blocks the software retry.
    - Skips `-hwaccel` readback for CPU image sequence outputs (`.png`, `.jpg`, `.webp`, `image2`), keeping frame extraction fast.
+   - Routes commands that already select a native hardware encoder (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`, `*_nvenc`, `*_vaapi`, `*_qsv`, `*_amf`) directly to the `ffmpeg-hw` pool (`nice=0`) with untouched args and zero fallback-ledger noise.
    - Respects x264/x265-specific guards (`-x264-params`, `-x265-params`, `-pass`, `-tune`, `-qp`, `-crf 0`, `-bf`, 10-bit/4:4:4 pixel formats, `-f null`, pipes).
 6. **Cross-Machine NVENC Support**
    - Automatically detects CUDA/NVENC on Linux/Windows (or via `FFMPEG_BLOOD_BACKEND=nvenc`) and upgrades `libx264`/`libx265` to `h264_nvenc`/`hevc_nvenc` with mapped `-preset p1..p7` and `-rc vbr -cq`.
