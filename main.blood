@@ -27,11 +27,89 @@ priv fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     fallback
 }
 
-priv fn discover_real_binary(env_name: str, tool_name: str) -> str needs { std.sys.Env, ffmpeg_blood.sys_native.NativeSys } {
+priv fn normalize_win_path(p: str) -> str {
+    let n = p.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_sep = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = p.byte(i)
+        let ch = if b == 47u8 { 92u8 } else if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if ch == 92u8 {
+            if !prev_sep {
+                out.push_byte(ch)
+            }
+            prev_sep = true
+        } else {
+            out.push_byte(ch)
+            prev_sep = false
+        }
+        i = i + 1u64
+    }
+    let len = out.len()
+    let view = out.view_of()
+    while len > 3u64 && view[len - 1u64] == 92u8 {
+        len = len - 1u64
+    }
+    std.text.from_utf8_lossy(view[0u64..len])
+}
+
+priv fn win_dir_of(p: str) -> str {
+    let norm = normalize_win_path(p)
+    let n = norm.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if norm.byte(i) == 92u8 {
+            last_sep = .Some(i)
+        }
+        i = i + 1u64
+    }
+    if last_sep is .Some(pos) {
+        if pos > 0u64 {
+            let bytes = std.bytes.of_str(norm)
+            return std.text.from_utf8_lossy(bytes.view_of()[0u64..pos])
+        }
+    }
+    ""
+}
+
+priv fn discover_real_binary(env_name: str, tool_name: str) -> str needs { std.sys.Env, std.sys.Process, ffmpeg_blood.sys_native.NativeSys } {
     if std.sys.Env.var(env_name) is .Some(p) {
         if !p.is_empty() {
             return p
         }
+    }
+    if ffmpeg_blood.sys_native.platform() == ffmpeg_blood.sys_native.Platform.Windows {
+        let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+        let self_dir = win_dir_of(self_bin)
+        let self_norm = normalize_win_path(self_bin)
+        let path_opt: Option<str> = if std.sys.Env.var("PATH") is .Some(v) {
+            .Some(v)
+        } else {
+            std.sys.Env.var("Path")
+        }
+        if path_opt is .Some(path_env) {
+            for dir in path_env.split(";") {
+                let d = dir.trim()
+                if d.is_empty() {
+                    continue
+                }
+                let d_norm = normalize_win_path(d)
+                if !self_dir.is_empty() && d_norm == self_dir {
+                    continue
+                }
+                let cand = "$d\\$tool_name.exe"
+                let cand_norm = normalize_win_path(cand)
+                if !self_norm.is_empty() && cand_norm == self_norm {
+                    continue
+                }
+                if ffmpeg_blood.sys_native.is_executable(cand) {
+                    return cand
+                }
+            }
+        }
+        return "$tool_name.exe"
     }
     let candidates: Vec<str> = [
         "/opt/homebrew/bin/$tool_name",
@@ -164,7 +242,7 @@ priv fn is_fallback_stats_cmd(args: Vec<str>) -> bool {
 }
 
 priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ffmpeg_blood.sys_native.NativeSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys }
 {
     let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
 

@@ -173,8 +173,26 @@ pub fn SlotGuard.release(move g: SlotGuard) needs { std.sys.Fs } {
     let _ = close_fd_quiet(move fd)
 }
 
-pub fn acquire_slot(pool: str, slots: u64) -> Option<SlotGuard> needs { std.sys.Fs, std.sys.Clock } {
-    let dir = "/tmp/ffmpeg-blood-slots"
+priv fn slot_lock_dir() -> str needs { std.sys.Env, NativeSys } {
+    if platform() == Platform.Windows {
+        if std.sys.Env.var("TEMP") is .Some(t) {
+            if !t.is_empty() {
+                return "$t\\ffmpeg-blood-slots"
+            }
+        }
+        if std.sys.Env.var("TMP") is .Some(t) {
+            if !t.is_empty() {
+                return "$t\\ffmpeg-blood-slots"
+            }
+        }
+        return "ffmpeg-blood-slots"
+    }
+    "/tmp/ffmpeg-blood-slots"
+}
+
+pub fn acquire_slot(pool: str, slots: u64) -> Option<SlotGuard> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, NativeSys } {
+    let dir = slot_lock_dir()
+    let sep = if platform() == Platform.Windows { "\\" } else { "/" }
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
@@ -188,7 +206,7 @@ pub fn acquire_slot(pool: str, slots: u64) -> Option<SlotGuard> needs { std.sys.
     while true {
         let i: u64 = 0u64
         while i < count {
-            let lock_path = "$dir/$pool.$i.lock"
+            let lock_path = "$dir$sep$pool.$i.lock"
             let opened: Option<std.os.Fd> = try {
                 Option.Some(std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreate)?)
             } catch {
