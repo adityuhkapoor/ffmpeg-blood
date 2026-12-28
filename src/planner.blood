@@ -301,6 +301,13 @@ pub struct FaststartRemux {
     pub overwrite: bool,
 }
 
+pub struct AudioStripRemux {
+    pub input: str,
+    pub output: str,
+    pub overwrite: bool,
+    pub faststart: bool,
+}
+
 pub struct Plan {
     pub args: Vec<str>,
     pub rewritten: bool,
@@ -309,6 +316,8 @@ pub struct Plan {
     pub streaming: bool,
     pub backend: ffmpeg_blood.sys_native.Backend,
     pub faststart_remux: Option<FaststartRemux>,
+    pub audio_strip_remux: Option<AudioStripRemux>,
+    pub fallback_reason: str,
 }
 
 priv fn contains_u64(xs: Vec<u64>, target: u64) -> bool {
@@ -393,6 +402,91 @@ pub fn detect_faststart_remux(orig: Vec<str>) -> Option<FaststartRemux> {
     }
 }
 
+/// Detect single-input, no-filter, no-trim invocations of
+/// `ffmpeg [-y|-n] -i <in.mp4|mov> (-c copy|-c:v copy) -an [-movflags +faststart] <out.mp4|mov>`
+/// that can be handled natively in pure Blood without spawning an ffmpeg subprocess.
+pub fn detect_audio_strip_remux(orig: Vec<str>) -> Option<AudioStripRemux> {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let overwrite = false
+    let has_copy = false
+    let has_an = false
+    let has_faststart = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-an" {
+            has_an = true
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if input.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_mp4_like_path(p) || p == "-" || p.starts_with("pipe:") {
+                return .None
+            }
+            input = .Some(p.clone())
+            i = i + 2u64
+        } else if (a == "-c" || a == "-codec" || a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "copy" {
+                return .None
+            }
+            has_copy = true
+            i = i + 2u64
+        } else if a == "-movflags" && i + 1u64 < orig.len() {
+            let mf = orig[i + 1u64]
+            if mf == "+faststart" || mf == "faststart" {
+                has_faststart = true
+                i = i + 2u64
+            } else {
+                return .None
+            }
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            if !is_mp4_like_path(a) || a == "-" || a.starts_with("pipe:") {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    if !has_copy || !has_an {
+        return .None
+    }
+    match (input, output) {
+        (.Some(inp), .Some(outp)) => {
+            if inp == outp {
+                .None
+            } else {
+                .Some(AudioStripRemux {
+                    input: inp,
+                    output: outp,
+                    overwrite,
+                    faststart: has_faststart,
+                })
+            }
+        }
+        _ => .None,
+    }
+}
+
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
     let streaming = false
     for a in orig {
@@ -402,6 +496,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     }
 
     let faststart_remux = detect_faststart_remux(orig)
+    let audio_strip_remux = detect_audio_strip_remux(orig)
 
     let input_entries: Vec<InputEntry> = []
     let has_input_threads = false
@@ -484,6 +579,9 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let has_bt709 = false
     let has_color_flag = false
     let out_forbid_hw_enc = false
+    let has_x264_params = false
+    let has_lossless = false
+    let has_non_420_pix_fmt = false
     let out_forbid_aac_at = false
     let out_is_stdout = false
     let output_path: Option<str> = .None
@@ -524,6 +622,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             let pf = orig[j + 1u64].clone()
             if pf != "yuv420p" && pf != "nv12" {
                 out_forbid_hw_enc = true
+                has_non_420_pix_fmt = true
             }
             out_pix_fmt = .Some(pf)
             j = j + 2u64
@@ -562,15 +661,18 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             let crf_v = parse_f64_or(orig[j + 1u64], 20.0)
             if crf_v <= 0.0 {
                 out_forbid_hw_enc = true
+                has_lossless = true
             }
             j = j + 2u64
         } else if a == "-x264-params" || a == "-x264opts" || a == "-x265-params"
             || a == "-x265opts" || a == "-pass" || a == "-passlogfile" || a == "-tune"
             || a == "-qp" || a == "-bf" || a == "-keyint_min" || a == "-sc_threshold" {
             out_forbid_hw_enc = true
+            has_x264_params = true
             j = j + if j + 1u64 < orig.len() { 2u64 } else { 1u64 }
         } else if a == "-intra" {
             out_forbid_hw_enc = true
+            has_x264_params = true
             j = j + 1u64
         } else if a == "-aac_coder" || a == "-aac_pns" || a == "-aac_is" || a == "-aac_ms"
             || a == "-aac_tns" || a == "-aac_ltp" || a == "-aac_pred" || a == "-profile:a" {
@@ -856,6 +958,38 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
 
     let can_fallback = rewritten && !out_is_stdout && !has_stdin_input && !streaming
 
+    let fallback_reason = if has_stdin_input || out_is_stdout {
+        "stdin_pipe"
+    } else if streaming {
+        "streaming"
+    } else if has_filter_complex {
+        "filter_complex"
+    } else if no_overwrite {
+        "no_overwrite"
+    } else if backend == ffmpeg_blood.sys_native.Backend.Software {
+        "software_backend"
+    } else if is_stream_copy {
+        "copy_only"
+    } else if has_x264_params {
+        "x264_params"
+    } else if has_lossless {
+        "lossless"
+    } else if has_non_420_pix_fmt {
+        "10bit"
+    } else if is_image_output {
+        "image_output"
+    } else if out_forbid_hw_enc {
+        "non_hw_muxer"
+    } else if rewritten && hw_pool {
+        ""
+    } else if has_vf && !use_zero_copy {
+        "sw_filter"
+    } else if rewritten {
+        ""
+    } else {
+        "sw_codec"
+    }
+
     Plan {
         args: new_args,
         rewritten,
@@ -864,5 +998,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         streaming,
         backend,
         faststart_remux,
+        audio_strip_remux,
+        fallback_reason,
     }
 }

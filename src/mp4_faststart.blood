@@ -8,7 +8,7 @@ pub struct TopBox {
     pub kind: [u8; 4],
 }
 
-priv fn read_u32_be(d: [u8], at: u64) -> u32 {
+pub fn read_u32_be(d: [u8], at: u64) -> u32 {
     let b0: u32 = d[at].to_u32()
     let b1: u32 = d[at + 1u64].to_u32()
     let b2: u32 = d[at + 2u64].to_u32()
@@ -16,29 +16,29 @@ priv fn read_u32_be(d: [u8], at: u64) -> u32 {
     (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
 }
 
-priv fn read_u64_be(d: [u8], at: u64) -> u64 {
+pub fn read_u64_be(d: [u8], at: u64) -> u64 {
     let hi: u64 = read_u32_be(d, at).to_u64()
     let lo: u64 = read_u32_be(d, at + 4u64).to_u64()
     (hi << 32u64) | lo
 }
 
-priv fn put_u32_be(mut d: [u8], at: u64, v: u32) {
+pub fn put_u32_be(mut d: [u8], at: u64, v: u32) {
     d[at] = ((v >> 24u32) & 255u32).to_u8()
     d[at + 1u64] = ((v >> 16u32) & 255u32).to_u8()
     d[at + 2u64] = ((v >> 8u32) & 255u32).to_u8()
     d[at + 3u64] = (v & 255u32).to_u8()
 }
 
-priv fn put_u64_be(mut d: [u8], at: u64, v: u64) {
+pub fn put_u64_be(mut d: [u8], at: u64, v: u64) {
     put_u32_be(mut d, at, (v >> 32u64).to_u32())
     put_u32_be(mut d, at + 4u64, (v & 4294967295u64).to_u32())
 }
 
-priv fn tag_eq(tag: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+pub fn tag_eq(tag: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
     tag[0u64] == a && tag[1u64] == b && tag[2u64] == c && tag[3u64] == d
 }
 
-priv fn slice_tag_eq(buf: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+pub fn slice_tag_eq(buf: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
     buf[at] == a && buf[at + 1u64] == b && buf[at + 2u64] == c && buf[at + 3u64] == d
 }
 
@@ -194,7 +194,7 @@ pub fn scan_top_boxes(fd: std.os.Fd, file_size: u64) -> Option<Vec<TopBox>> need
     .Some(boxes)
 }
 
-priv fn copy_range(src_fd: std.os.Fd, dst_fd: std.os.Fd, offset: u64, length: u64) -> bool needs { std.sys.Fs } {
+pub fn copy_range(src_fd: std.os.Fd, dst_fd: std.os.Fd, offset: u64, length: u64) -> bool needs { std.sys.Fs } {
     let chunk_cap: u64 = 262144u64
     let buf = std.bytes.Bytes.with_capacity(chunk_cap)
     let rem: u64 = length
@@ -225,7 +225,7 @@ priv fn copy_range(src_fd: std.os.Fd, dst_fd: std.os.Fd, offset: u64, length: u6
     true
 }
 
-priv fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+pub fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.close(move fd)?
         true
@@ -234,7 +234,7 @@ priv fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
         true

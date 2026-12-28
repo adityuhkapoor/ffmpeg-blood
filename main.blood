@@ -79,9 +79,88 @@ priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blo
     msg.push("real_ffmpeg: $real_ffmpeg\n")
     msg.push("real_ffprobe: $real_ffprobe\n")
     msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
-    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG) | native-mp4-faststart (-c copy -movflags +faststart)\n")
-    msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an)\n")
+    msg.push("observability: --fallback-stats [--json] [--clear] (alias: --gaps)\n")
+    msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1 | FFMPEG_BLOOD_FALLBACK_LOG=<path|0> | FFMPEG_BLOOD_FALLBACK_WARN=1\n")
     std.sys.Stdio.write_out(msg)?
+}
+
+priv fn run_fallback_stats_cmd(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let as_json = false
+    let do_clear = false
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else if a == "--clear" {
+            do_clear = true
+        }
+    }
+
+    let ledger_opt = ffmpeg_blood.fallback_ledger.resolve_ledger_path()
+    let ledger_path = ledger_opt ?? ""
+
+    if do_clear {
+        let ok = if !ledger_path.is_empty() {
+            ffmpeg_blood.fallback_ledger.clear_ledger(ledger_path)
+        } else {
+            true
+        }
+        let msg = if as_json {
+            "{\"ledger\":\"$ledger_path\",\"cleared\":$ok}\n"
+        } else if ledger_path.is_empty() {
+            "ffmpeg-blood fallback ledger is disabled\n"
+        } else if ok {
+            "cleared fallback ledger: $ledger_path\n"
+        } else {
+            "failed to clear fallback ledger: $ledger_path\n"
+        }
+        let _ = try {
+            std.sys.Stdio.write_out(msg)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return if ok { 0i32 } else { 1i32 }
+    }
+
+    let report = if !ledger_path.is_empty() {
+        ffmpeg_blood.fallback_ledger.read_stats(ledger_path)
+    } else {
+        ffmpeg_blood.fallback_ledger.StatsReport { total: 0u64, buckets: [] }
+    }
+
+    let display_path = if ledger_path.is_empty() { "(disabled)" } else { ledger_path }
+    let out = if as_json {
+        ffmpeg_blood.fallback_ledger.format_stats_json(report, display_path)
+    } else {
+        ffmpeg_blood.fallback_ledger.format_stats_text(report, display_path)
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+priv fn is_fallback_stats_cmd(args: Vec<str>) -> bool {
+    if args.is_empty() || args.len() > 3u64 {
+        return false
+    }
+    let has_cmd = false
+    for a in args {
+        if a == "--fallback-stats" || a == "--gaps" {
+            has_cmd = true
+        } else if a == "--json" || a == "--clear" {
+            // valid modifier flag
+        } else {
+            return false
+        }
+    }
+    has_cmd
 }
 
 priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
@@ -89,13 +168,38 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
 {
     let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
 
-    if passthrough || no_fastpath || args.is_empty() {
+    if args.is_empty() {
+        return ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
+    }
+
+    if passthrough {
+        ffmpeg_blood.fallback_ledger.record(
+            "passthrough",
+            "env_passthrough",
+            ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+            0u64,
+        )
+        return ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
+    }
+
+    if no_fastpath {
+        ffmpeg_blood.fallback_ledger.record(
+            "ffprobe",
+            "no_fastpath",
+            ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+            0u64,
+        )
         return ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
     }
 
     let timer = std.time.Timer.start()
-    if ffmpeg_blood.probe_native.parse_ffprobe_args(args) is .Some(query) {
-        if ffmpeg_blood.probe_native.inspect_file(query.path) is .Some(info) {
+    let parsed = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(args)
+    let fallback_reason = parsed.fallback_reason
+
+    if parsed.query is .Some(query) {
+        let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(query.path)
+        fallback_reason = inspected.1
+        if inspected.0 is .Some(info) {
             let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
             let ok = try {
                 std.sys.Stdio.write_out(out.view_of())?
@@ -110,11 +214,23 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                 }
                 return 0i32
             }
+            fallback_reason = "stdout_write_failed"
         }
     }
 
+    let elapsed_ms = timer.elapsed_ms()
+    if fallback_reason.is_empty() {
+        fallback_reason = "unknown"
+    }
+    ffmpeg_blood.fallback_ledger.record(
+        "ffprobe",
+        fallback_reason,
+        ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+        elapsed_ms,
+    )
+
     if trace {
-        std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=fallback-exec real=$real_ffprobe")
+        std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=fallback-exec reason=$fallback_reason real=$real_ffprobe")
     }
     ffmpeg_blood.sys_native.exec_in_place(real_ffprobe, args)
 }
@@ -140,6 +256,10 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
     let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
     let force_sw = env_flag("FFMPEG_BLOOD_SW", "FFMPEG_SW")
     let backend = resolve_backend(force_sw)
+
+    if is_fallback_stats_cmd(args) {
+        return run_fallback_stats_cmd(args)
+    }
 
     if args.len() == 1u64 && (args[0u64] == "--ffmpeg-blood-info" || args[0u64] == "--apple-silicon-info") {
         let ok = try {
@@ -168,15 +288,41 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             has_info = true
         }
     }
-    if passthrough || args.is_empty() || has_info {
+    if args.is_empty() || has_info {
+        return ffmpeg_blood.sys_native.exec_in_place(real_ffmpeg, args)
+    }
+    if passthrough {
+        ffmpeg_blood.fallback_ledger.record(
+            "passthrough",
+            "env_passthrough",
+            ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+            0u64,
+        )
         return ffmpeg_blood.sys_native.exec_in_place(real_ffmpeg, args)
     }
 
     let plan = ffmpeg_blood.planner.build_plan(args, backend)
 
-    // Native pure-Blood `+faststart` MP4 remux fast-path (zero subprocess spawn!).
+    // Native pure-Blood MP4/MOV remux fast-paths (zero subprocess spawn!).
+    let already_logged_fallback = false
     if !no_fastpath {
-        if plan.faststart_remux is .Some(remux) {
+        if plan.audio_strip_remux is .Some(strip) {
+            let timer = std.time.Timer.start()
+            if ffmpeg_blood.mp4_copy.run_audio_strip_remux(strip.input, strip.output, strip.overwrite, strip.faststart) {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-audio-strip faststart=${strip.faststart} elapsed_us=$us in=${strip.input} out=${strip.output}")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "faststart-fallback",
+                "audio_strip_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
+        } else if plan.faststart_remux is .Some(remux) {
             let timer = std.time.Timer.start()
             if ffmpeg_blood.mp4_faststart.run_faststart_remux(remux.input, remux.output, remux.overwrite) {
                 if trace {
@@ -185,7 +331,23 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                 }
                 return 0i32
             }
+            ffmpeg_blood.fallback_ledger.record(
+                "faststart-fallback",
+                "faststart_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
         }
+    }
+
+    if !already_logged_fallback && !plan.fallback_reason.is_empty() {
+        ffmpeg_blood.fallback_ledger.record(
+            "sw-plan",
+            plan.fallback_reason,
+            ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+            0u64,
+        )
     }
 
     ffmpeg_blood.sys_native.NativeSys.install_signal_forwarders()
@@ -197,7 +359,7 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
         let pool_label = if plan.hw_pool { "ffmpeg-hw" } else { "ffmpeg-cpu" }
         let bname = ffmpeg_blood.sys_native.backend_name(plan.backend)
         let joined = std.text.join(plan.args, " ")
-        std.sys.Stdio.eprintln("[ffmpeg-blood] backend=$bname pool=$pool_label rewritten=${plan.rewritten} fallback=${plan.can_fallback} args=[$joined]")
+        std.sys.Stdio.eprintln("[ffmpeg-blood] backend=$bname pool=$pool_label rewritten=${plan.rewritten} fallback=${plan.can_fallback} reason=${plan.fallback_reason} args=[$joined]")
     }
 
     if plan.streaming {
@@ -228,6 +390,7 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
         ffmpeg_blood.sys_native.acquire_slot(pool_name, eff_slots)
     }
 
+    let hw_timer = std.time.Timer.start()
     let res = ffmpeg_blood.sys_native.spawn_and_wait(
         real_ffmpeg,
         plan.args,
@@ -236,6 +399,7 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             capture_stderr: plan.can_fallback,
         },
     )
+    let hw_elapsed_ms = hw_timer.elapsed_ms()
 
     match guard {
         .Some(g) => g.release(),
@@ -250,6 +414,12 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
     }
 
     if plan.can_fallback {
+        ffmpeg_blood.fallback_ledger.record(
+            "hw-to-sw",
+            "hw_exit_${res.code}",
+            ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+            hw_elapsed_ms,
+        )
         if trace {
             std.sys.Stdio.eprintln("[ffmpeg-blood] HW exited ${res.code}; retrying transparently with original SW args")
         }
