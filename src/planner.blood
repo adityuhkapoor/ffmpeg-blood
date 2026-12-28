@@ -127,6 +127,13 @@ pub fn is_wav_like_path(path: str) -> bool {
     to_ascii_lower(path).ends_with(".wav")
 }
 
+pub fn is_png_like_path(path: str) -> bool {
+    if path == "-" || path.starts_with("pipe:") || path.contains("%") {
+        return false
+    }
+    to_ascii_lower(path).ends_with(".png")
+}
+
 pub fn is_hw_decodable_format(fmt: Option<str>) -> bool {
     match fmt {
         .None => true,
@@ -358,6 +365,22 @@ pub enum WavOp {
     },
 }
 
+pub enum ImageOp {
+    FilterChain {
+        input: str,
+        output: str,
+        ops: Vec<ffmpeg_blood.image_sheet.ImgFilter>,
+        overwrite: bool,
+    },
+    Stack {
+        inputs: Vec<str>,
+        input_scales: Vec<Option<ffmpeg_blood.image_sheet.ScaleSpec>>,
+        output: str,
+        layout: ffmpeg_blood.image_sheet.StackLayout,
+        overwrite: bool,
+    },
+}
+
 pub struct Plan {
     pub args: Vec<str>,
     pub rewritten: bool,
@@ -370,6 +393,7 @@ pub struct Plan {
     pub mp4_trim: Option<Mp4Trim>,
     pub mp4_concat: Option<Mp4Concat>,
     pub wav_op: Option<WavOp>,
+    pub image_op: Option<ImageOp>,
     pub fallback_reason: str,
 }
 
@@ -967,6 +991,131 @@ pub fn detect_wav_op(orig: Vec<str>) -> Option<WavOp> {
     })
 }
 
+/// Detect pure-Blood PNG fast-paths:
+///   - Single-input: `[-y|-n] -i in.png -vf <scale|crop,...> out.png`
+///   - Multi-input:  `[-y|-n] -i a.png -i b.png [...] -filter_complex <hstack|vstack|xstack|concat+tile> [-map [out]] out.png`
+pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
+    let inputs: Vec<str> = []
+    let output: Option<str> = .None
+    let overwrite = false
+    let vf_spec: Option<str> = .None
+    let fc_spec: Option<str> = .None
+    let map_spec: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if (a == "-frames:v" || a == "-vframes") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "1" {
+                return .None
+            }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if output.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_png_like_path(p) {
+                return .None
+            }
+            inputs.push(p.clone())
+            i = i + 2u64
+        } else if (a == "-vf" || a == "-filter:v") && i + 1u64 < orig.len() {
+            if vf_spec.is_some() || fc_spec.is_some() {
+                return .None
+            }
+            vf_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "-filter_complex" && i + 1u64 < orig.len() {
+            if fc_spec.is_some() || vf_spec.is_some() {
+                return .None
+            }
+            fc_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "-map" && i + 1u64 < orig.len() {
+            if map_spec.is_some() {
+                return .None
+            }
+            map_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() || !is_png_like_path(a) {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let .Some(outp) = output else { return .None }
+    if inputs.is_empty() {
+        return .None
+    }
+    for inp in inputs {
+        if inp == outp {
+            return .None
+        }
+    }
+
+    if vf_spec is .Some(vf) {
+        if inputs.len() != 1u64 || map_spec.is_some() {
+            return .None
+        }
+        let .Some(ops) = ffmpeg_blood.image_sheet.parse_vf_chain(vf) else { return .None }
+        return .Some(ImageOp.FilterChain {
+            input: inputs[0u64].clone(),
+            output: outp,
+            ops,
+            overwrite,
+        })
+    }
+
+    if fc_spec is .Some(fc) {
+        let .Some(parsed) = ffmpeg_blood.image_sheet.parse_stack_filter_complex(fc, inputs.len()) else {
+            return .None
+        }
+        if map_spec is .Some(ms) {
+            let .Some(out_lbl) = parsed.out_label else { return .None }
+            let trimmed = ms.trim()
+            if trimmed.len() < 3u64 || !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+                return .None
+            }
+            let inner = trimmed[1u64..(trimmed.len() - 1u64)]
+            if inner != out_lbl {
+                return .None
+            }
+        }
+        let ordered_inputs: Vec<str> = Vec.with_capacity(parsed.input_order.len())
+        for idx in parsed.input_order {
+            if idx >= inputs.len() {
+                return .None
+            }
+            ordered_inputs.push(inputs[idx].clone())
+        }
+        return .Some(ImageOp.Stack {
+            inputs: ordered_inputs,
+            input_scales: parsed.input_scales,
+            output: outp,
+            layout: parsed.layout,
+            overwrite,
+        })
+    }
+
+    .None
+}
+
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
     let streaming = false
     for a in orig {
@@ -980,6 +1129,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let mp4_trim = detect_mp4_trim(orig)
     let mp4_concat = detect_mp4_concat(orig)
     let wav_op = detect_wav_op(orig)
+    let image_op = detect_image_op(orig)
 
     let input_entries: Vec<InputEntry> = []
     let has_input_threads = false
@@ -1507,6 +1657,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         mp4_trim,
         mp4_concat,
         wav_op,
+        image_op,
         fallback_reason,
     }
 }

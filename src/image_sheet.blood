@@ -1,0 +1,1872 @@
+namespace ffmpeg_blood.image_sheet
+
+// Clean-room pure-Blood PNG codec & image fast-paths (zero subprocess spawn):
+//   - Decoder: non-interlaced 8-bit PNG (Grayscale 0, RGB 2, Indexed 3,
+//              Grayscale+Alpha 4, RGBA 6), all 5 scanline filters (0..4),
+//              PLTE + optional tRNS, CRC32 validation.
+//   - Encoder: 8-bit RGB (color type 2) or RGBA (color type 6) via
+//              `std.compress.deflate.deflate_zlib_level(..., 3u8)` and IEEE CRC32.
+//   - Single-input `-vf`: `scale=W:H[:flags=...]`, `crop=W:H[:X:Y]`, and chains.
+//   - Multi-input `-filter_complex`: `hstack`, `vstack`, `xstack`, and `concat+tile`
+//     (with optional per-input `scale` stages) -> `.png`.
+//
+// Respects `-n` no-overwrite protection and returns `false` / `.None` on any
+// unsupported PNG feature or filter expression for safe fallback to upstream `ffmpeg`.
+
+pub const MAX_IMAGE_DIM: u32 = 16384u32
+pub const MAX_IMAGE_PIXELS: u64 = 67108864u64
+pub const MAX_PNG_FILE_BYTES: u64 = 134217728u64
+
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub pixels: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct ScaleSpec {
+    pub width: i32,   // >0 exact, -1 preserve aspect, -2 preserve aspect (even)
+    pub height: i32,  // >0 exact, -1 preserve aspect, -2 preserve aspect (even)
+    pub nearest: bool,
+}
+
+@derive(Copy)
+pub struct CropSpec {
+    pub width: u32,
+    pub height: u32,
+    pub x: i64,       // >=0 exact, -1 centered
+    pub y: i64,       // >=0 exact, -1 centered
+}
+
+@derive(Copy)
+pub enum ImgFilter {
+    Scale(ScaleSpec),
+    Crop(CropSpec),
+}
+
+@derive(Copy)
+pub enum LayoutTerm {
+    Const(u32),
+    Width(u64),
+    Height(u64),
+}
+
+pub struct XStackPos {
+    pub x: Vec<LayoutTerm>,
+    pub y: Vec<LayoutTerm>,
+}
+
+pub enum StackLayout {
+    HStack,
+    VStack,
+    XStack {
+        positions: Vec<XStackPos>,
+    },
+    Tile {
+        cols: u32,
+        rows: u32,
+        padding: u32,
+        margin: u32,
+        bg_r: u8,
+        bg_g: u8,
+        bg_b: u8,
+        bg_a: u8,
+    },
+}
+
+priv fn u16_be(d: [u8], at: u64) -> u16 {
+    ((d[at].to_u16()) << 8u16) | (d[at + 1u64].to_u16())
+}
+
+priv fn u32_be(d: [u8], at: u64) -> u32 {
+    ((d[at].to_u32()) << 24u32)
+        | ((d[at + 1u64].to_u32()) << 16u32)
+        | ((d[at + 2u64].to_u32()) << 8u32)
+        | (d[at + 3u64].to_u32())
+}
+
+priv fn tag_is(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> bool {
+    d[at] == a && d[at + 1u64] == b && d[at + 2u64] == c && d[at + 3u64] == e
+}
+
+priv fn png_sig_ok(d: [u8]) -> bool {
+    if d.len() < 8u64 {
+        return false
+    }
+    d[0u64] == 137u8
+        && d[1u64] == 80u8
+        && d[2u64] == 78u8
+        && d[3u64] == 71u8
+        && d[4u64] == 13u8
+        && d[5u64] == 10u8
+        && d[6u64] == 26u8
+        && d[7u64] == 10u8
+}
+
+priv fn paeth_predictor(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+pub fn image_channels(img: Image) -> u64 {
+    if img.has_alpha { 4u64 } else { 3u64 }
+}
+
+priv fn clone_image(img: Image) -> Image {
+    let px: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    let i: u64 = 0u64
+    let n = img.pixels.len()
+    while i < n {
+        px.push(img.pixels[i])
+        i = i + 1u64
+    }
+    Image {
+        width: img.width,
+        height: img.height,
+        has_alpha: img.has_alpha,
+        pixels: px,
+    }
+}
+
+priv fn dst_blocked(output_path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if overwrite {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(output_path)?
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+}
+
+/// Compute IEEE 802.3 CRC32 (matches PNG chunk CRC specification).
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    std.hash.crc32(bytes)
+}
+
+/// Decode a non-interlaced 8-bit PNG buffer into packed RGB or RGBA pixels.
+/// Returns `.None` for interlaced, non-8-bit, corrupted, or oversized PNGs.
+pub fn decode_png(data: [u8]) -> Option<Image> {
+    if !png_sig_ok(data) {
+        return .None
+    }
+
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let color_type: u8 = 255u8
+    let saw_ihdr = false
+    let saw_iend = false
+    let saw_plte = false
+    let saw_idat = false
+    let saw_trns = false
+
+    let plte: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    let pos: u64 = 8u64
+    let total_len = data.len()
+
+    while pos + 12u64 <= total_len {
+        let clen = u32_be(data, pos).to_u64()
+        let body_start = pos + 8u64
+        let body_end = body_start + clen
+        let next_pos = body_end + 4u64
+        if body_end < body_start || next_pos > total_len {
+            return .None
+        }
+
+        let tag_at = pos + 4u64
+        let is_ihdr = tag_is(data, tag_at, 73u8, 72u8, 68u8, 82u8)
+        let is_plte = tag_is(data, tag_at, 80u8, 76u8, 84u8, 69u8)
+        let is_trns = tag_is(data, tag_at, 116u8, 82u8, 78u8, 83u8)
+        let is_idat = tag_is(data, tag_at, 73u8, 68u8, 65u8, 84u8)
+        let is_iend = tag_is(data, tag_at, 73u8, 69u8, 78u8, 68u8)
+
+        if is_ihdr || is_plte || is_trns || is_idat || is_iend {
+            let expected_crc = u32_be(data, body_end)
+            let actual_crc = crc32_ieee(data[tag_at..body_end])
+            if actual_crc != expected_crc {
+                return .None
+            }
+        }
+
+        if !saw_ihdr {
+            if !is_ihdr || clen != 13u64 {
+                return .None
+            }
+            width = u32_be(data, body_start)
+            height = u32_be(data, body_start + 4u64)
+            let bit_depth = data[body_start + 8u64]
+            color_type = data[body_start + 9u64]
+            let compression = data[body_start + 10u64]
+            let filter_method = data[body_start + 11u64]
+            let interlace = data[body_start + 12u64]
+
+            if width == 0u32 || height == 0u32 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+                return .None
+            }
+            if (width.to_u64() * height.to_u64()) > MAX_IMAGE_PIXELS {
+                return .None
+            }
+            if bit_depth != 8u8 || compression != 0u8 || filter_method != 0u8 || interlace != 0u8 {
+                return .None
+            }
+            if color_type != 0u8 && color_type != 2u8 && color_type != 3u8 && color_type != 4u8 && color_type != 6u8 {
+                return .None
+            }
+            saw_ihdr = true
+        } else if is_ihdr {
+            return .None
+        } else if is_plte {
+            if saw_plte || saw_idat || clen == 0u64 || (clen % 3u64) != 0u64 || clen > 768u64 {
+                return .None
+            }
+            let k: u64 = 0u64
+            while k < clen {
+                plte.push(data[body_start + k])
+                k = k + 1u64
+            }
+            saw_plte = true
+        } else if is_trns {
+            if saw_trns || saw_idat || clen > 256u64 {
+                return .None
+            }
+            let k: u64 = 0u64
+            while k < clen {
+                trns.push(data[body_start + k])
+                k = k + 1u64
+            }
+            saw_trns = true
+        } else if is_idat {
+            let k: u64 = 0u64
+            while k < clen {
+                idat.push(data[body_start + k])
+                k = k + 1u64
+            }
+            saw_idat = true
+        } else if is_iend {
+            if clen != 0u64 {
+                return .None
+            }
+            saw_iend = true
+            break
+        }
+
+        pos = next_pos
+    }
+
+    if !saw_ihdr || !saw_idat || !saw_iend {
+        return .None
+    }
+
+    let bpp: u64 = match color_type {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        3u8 => 1u64,
+        4u8 => 2u64,
+        6u8 => 4u64,
+        _ => return .None,
+    }
+
+    let plte_entries: u64 = plte.len() / 3u64
+    if color_type == 3u8 && plte_entries == 0u64 {
+        return .None
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * bpp
+    let raw_expected = h * (1u64 + row_bytes)
+    if raw_expected > 268435456u64 {
+        return .None
+    }
+
+    let opts = std.compress.deflate.Options {
+        max_out: raw_expected,
+        max_blocks: 1000000u64,
+        size_hint: raw_expected,
+    }
+    let raw_res: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_zlib(idat.view_of(), opts)?)
+    } catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => Option.None
+    }
+    let .Some(raw) = raw_res else { return .None }
+    if raw.len() != raw_expected {
+        return .None
+    }
+
+    // Reconstruct unfiltered scanlines.
+    let stride = row_bytes
+    let recon: Vec<u8> = Vec.with_capacity(h * stride)
+    let y: u64 = 0u64
+    while y < h {
+        let src_row = y * (1u64 + stride)
+        let ftype = raw[src_row]
+        if ftype > 4u8 {
+            return .None
+        }
+        let dst_row = y * stride
+        let x: u64 = 0u64
+        while x < stride {
+            let filt = raw[src_row + 1u64 + x].to_i32()
+            let v: i32 = if ftype == 0u8 {
+                filt
+            } else if ftype == 1u8 {
+                let a = if x >= bpp { recon[dst_row + x - bpp].to_i32() } else { 0i32 }
+                (filt + a) & 255i32
+            } else if ftype == 2u8 {
+                let b = if y > 0u64 { recon[dst_row - stride + x].to_i32() } else { 0i32 }
+                (filt + b) & 255i32
+            } else if ftype == 3u8 {
+                let a = if x >= bpp { recon[dst_row + x - bpp].to_i32() } else { 0i32 }
+                let b = if y > 0u64 { recon[dst_row - stride + x].to_i32() } else { 0i32 }
+                (filt + ((a + b) >> 1i32)) & 255i32
+            } else {
+                let a = if x >= bpp { recon[dst_row + x - bpp].to_i32() } else { 0i32 }
+                let b = if y > 0u64 { recon[dst_row - stride + x].to_i32() } else { 0i32 }
+                let c = if y > 0u64 && x >= bpp { recon[dst_row - stride + x - bpp].to_i32() } else { 0i32 }
+                (filt + paeth_predictor(a, b, c)) & 255i32
+            }
+            recon.push(v.to_u8())
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    // Determine whether output carries alpha.
+    let has_trns_alpha = false
+    if color_type == 0u8 && trns.len() == 2u64 {
+        has_trns_alpha = true
+    } else if color_type == 2u8 && trns.len() == 6u64 {
+        has_trns_alpha = true
+    } else if color_type == 3u8 && !trns.is_empty() {
+        let ti: u64 = 0u64
+        while ti < trns.len() && ti < plte_entries {
+            if trns[ti] < 255u8 {
+                has_trns_alpha = true
+                break
+            }
+            ti = ti + 1u64
+        }
+    }
+    let out_alpha = color_type == 4u8 || color_type == 6u8 || has_trns_alpha
+    let out_ch: u64 = if out_alpha { 4u64 } else { 3u64 }
+    let npix = w * h
+    let pixels: Vec<u8> = Vec.with_capacity(npix * out_ch)
+
+    if color_type == 6u8 {
+        return .Some(Image { width, height, has_alpha: true, pixels: recon })
+    }
+    if color_type == 2u8 && !has_trns_alpha {
+        return .Some(Image { width, height, has_alpha: false, pixels: recon })
+    }
+
+    let trns_g: u16 = if color_type == 0u8 && trns.len() == 2u64 { u16_be(trns.view_of(), 0u64) } else { 65535u16 }
+    let trns_r: u16 = if color_type == 2u8 && trns.len() == 6u64 { u16_be(trns.view_of(), 0u64) } else { 65535u16 }
+    let trns_gr: u16 = if color_type == 2u8 && trns.len() == 6u64 { u16_be(trns.view_of(), 2u64) } else { 65535u16 }
+    let trns_b: u16 = if color_type == 2u8 && trns.len() == 6u64 { u16_be(trns.view_of(), 4u64) } else { 65535u16 }
+
+    let i: u64 = 0u64
+    while i < npix {
+        if color_type == 0u8 {
+            let g = recon[i]
+            pixels.push(g)
+            pixels.push(g)
+            pixels.push(g)
+            if out_alpha {
+                let a = if g.to_u16() == trns_g { 0u8 } else { 255u8 }
+                pixels.push(a)
+            }
+        } else if color_type == 2u8 {
+            let off = i * 3u64
+            let r = recon[off]
+            let g = recon[off + 1u64]
+            let b = recon[off + 2u64]
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            let is_t = r.to_u16() == trns_r && g.to_u16() == trns_gr && b.to_u16() == trns_b
+            pixels.push(if is_t { 0u8 } else { 255u8 })
+        } else if color_type == 3u8 {
+            let idx = recon[i].to_u64()
+            if idx >= plte_entries {
+                return .None
+            }
+            let poff = idx * 3u64
+            pixels.push(plte[poff])
+            pixels.push(plte[poff + 1u64])
+            pixels.push(plte[poff + 2u64])
+            if out_alpha {
+                let a = if idx < trns.len() { trns[idx] } else { 255u8 }
+                pixels.push(a)
+            }
+        } else if color_type == 4u8 {
+            let off = i * 2u64
+            let g = recon[off]
+            let a = recon[off + 1u64]
+            pixels.push(g)
+            pixels.push(g)
+            pixels.push(g)
+            pixels.push(a)
+        }
+        i = i + 1u64
+    }
+
+    .Some(Image {
+        width,
+        height,
+        has_alpha: out_alpha,
+        pixels,
+    })
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let tag_start = out.len()
+    out.push_str(tag)
+    out.push_bytes(data)
+    let crc = crc32_ieee(out.view_range(tag_start, out.len()))
+    out.push_u32_be(crc)
+}
+
+/// Encode an Image as an 8-bit RGB (color type 2) or RGBA (color type 6) PNG
+/// using the specified PNG scanline filter (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth).
+pub fn encode_png_with_filter(img: Image, filter_type: u8) -> Option<Vec<u8>> {
+    if img.width == 0u32 || img.height == 0u32 || img.width > MAX_IMAGE_DIM || img.height > MAX_IMAGE_DIM {
+        return .None
+    }
+    if filter_type > 4u8 {
+        return .None
+    }
+    let ch = image_channels(img)
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let stride = w * ch
+    if img.pixels.len() != h * stride {
+        return .None
+    }
+
+    let raw_len = h * (1u64 + stride)
+    let raw: Vec<u8> = Vec.with_capacity(raw_len)
+    let y: u64 = 0u64
+    while y < h {
+        raw.push(filter_type)
+        let row_off = y * stride
+        let x: u64 = 0u64
+        while x < stride {
+            let cur = img.pixels[row_off + x].to_i32()
+            let fval: i32 = if filter_type == 0u8 {
+                cur
+            } else if filter_type == 1u8 {
+                let a = if x >= ch { img.pixels[row_off + x - ch].to_i32() } else { 0i32 }
+                (cur - a) & 255i32
+            } else if filter_type == 2u8 {
+                let b = if y > 0u64 { img.pixels[row_off - stride + x].to_i32() } else { 0i32 }
+                (cur - b) & 255i32
+            } else if filter_type == 3u8 {
+                let a = if x >= ch { img.pixels[row_off + x - ch].to_i32() } else { 0i32 }
+                let b = if y > 0u64 { img.pixels[row_off - stride + x].to_i32() } else { 0i32 }
+                (cur - ((a + b) >> 1i32)) & 255i32
+            } else {
+                let a = if x >= ch { img.pixels[row_off + x - ch].to_i32() } else { 0i32 }
+                let b = if y > 0u64 { img.pixels[row_off - stride + x].to_i32() } else { 0i32 }
+                let c = if y > 0u64 && x >= ch { img.pixels[row_off - stride + x - ch].to_i32() } else { 0i32 }
+                (cur - paeth_predictor(a, b, c)) & 255i32
+            }
+            raw.push(fval.to_u8())
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    let zdata = std.compress.deflate.deflate_zlib_level(raw.view_of(), 3u8)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(if img.has_alpha { 6u8 } else { 2u8 })
+    ihdr.push_byte(0u8) // compression
+    ihdr.push_byte(0u8) // filter
+    ihdr.push_byte(0u8) // interlace
+
+    let out = std.bytes.Bytes.with_capacity(8u64 + 25u64 + zdata.len() + 12u64 + 12u64)
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+
+    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    push_png_chunk(mut out, "IDAT", zdata.view_of())
+    let empty: Vec<u8> = []
+    push_png_chunk(mut out, "IEND", empty.view_of())
+
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Encode an Image as an 8-bit RGB/RGBA PNG using default scanline filter (Sub).
+pub fn encode_png(img: Image) -> Option<Vec<u8>> {
+    encode_png_with_filter(img, 1u8)
+}
+
+priv fn read_png_file(path: str) -> Option<Image> needs { std.sys.Fs } {
+    let bytes_res: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(path, MAX_PNG_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(b) = bytes_res else { return .None }
+    decode_png(b.view_of())
+}
+
+priv fn write_png_file(path: str, img: Image, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if dst_blocked(path, overwrite) {
+        return false
+    }
+    let .Some(encoded) = encode_png(img) else { return false }
+    try {
+        std.sys.Fs.write_atomic(path, encoded.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn round_pos_u32(v: f64) -> u32 {
+    if v <= 1.0 {
+        return 1u32
+    }
+    (v + 0.5).to_u32()
+}
+
+priv fn round_even_u32(v: f64) -> u32 {
+    if v <= 2.0 {
+        return 2u32
+    }
+    let half = ((v * 0.5) + 0.5).to_u32()
+    let r = half * 2u32
+    if r < 2u32 { 2u32 } else { r }
+}
+
+priv fn resolve_scale_dims(src_w: u32, src_h: u32, spec: ScaleSpec) -> Option<(u32, u32)> {
+    if src_w == 0u32 || src_h == 0u32 {
+        return .None
+    }
+    let sw = src_w.to_f64()
+    let sh = src_h.to_f64()
+    let dw: u32 = 0u32
+    let dh: u32 = 0u32
+
+    if spec.width > 0i32 && spec.height > 0i32 {
+        dw = spec.width.to_u32()
+        dh = spec.height.to_u32()
+    } else if spec.width > 0i32 && spec.height == -1i32 {
+        dw = spec.width.to_u32()
+        dh = round_pos_u32(sh * (dw.to_f64() / sw))
+    } else if spec.width == -1i32 && spec.height > 0i32 {
+        dh = spec.height.to_u32()
+        dw = round_pos_u32(sw * (dh.to_f64() / sh))
+    } else if spec.width > 0i32 && spec.height == -2i32 {
+        dw = spec.width.to_u32()
+        dh = round_even_u32(sh * (dw.to_f64() / sw))
+    } else if spec.width == -2i32 && spec.height > 0i32 {
+        dh = spec.height.to_u32()
+        dw = round_even_u32(sw * (dh.to_f64() / sh))
+    } else {
+        return .None
+    }
+
+    if dw == 0u32 || dh == 0u32 || dw > MAX_IMAGE_DIM || dh > MAX_IMAGE_DIM {
+        return .None
+    }
+    if (dw.to_u64() * dh.to_u64()) > MAX_IMAGE_PIXELS {
+        return .None
+    }
+    .Some((dw, dh))
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        (v + 0.5).to_u8()
+    }
+}
+
+priv fn clamp_u16_unit(v: f64) -> u16 {
+    if v <= 0.0 {
+        0u16
+    } else if v >= 1.0 {
+        65535u16
+    } else {
+        (v * 65535.0 + 0.5).to_u16()
+    }
+}
+
+priv fn floor_i64(v: f64) -> i64 {
+    let t = v.to_i64()
+    if (t.to_f64()) > v { t - 1i64 } else { t }
+}
+
+/// Resample an image using nearest-neighbor (when `spec.nearest`) or
+/// separable 2-pass area averaging (downscale) / bilinear interpolation (upscale),
+/// with premultiplied alpha for RGBA images.
+pub fn scale_image(src: Image, spec: ScaleSpec) -> Option<Image> {
+    let .Some((dw_u32, dh_u32)) = resolve_scale_dims(src.width, src.height, spec) else {
+        return .None
+    }
+    if dw_u32 == src.width && dh_u32 == src.height {
+        return .Some(clone_image(src))
+    }
+
+    let sw = src.width.to_u64()
+    let sh = src.height.to_u64()
+    let dw = dw_u32.to_u64()
+    let dh = dh_u32.to_u64()
+    let ch = image_channels(src)
+    let has_alpha = src.has_alpha
+
+    if spec.nearest {
+        let out_px: Vec<u8> = Vec.with_capacity(dw * dh * ch)
+        let y: u64 = 0u64
+        while y < dh {
+            let sy = ((y * sh) / dh)
+            let x: u64 = 0u64
+            while x < dw {
+                let sx = ((x * sw) / dw)
+                let soff = (sy * sw + sx) * ch
+                let c: u64 = 0u64
+                while c < ch {
+                    out_px.push(src.pixels[soff + c])
+                    c = c + 1u64
+                }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        return .Some(Image { width: dw_u32, height: dh_u32, has_alpha, pixels: out_px })
+    }
+
+    // Pass 1: Horizontal resample -> 16-bit fixed-point (premultiplied if RGBA).
+    let tmp: Vec<u16> = Vec.with_capacity(dw * sh * ch)
+    let scale_x = (sw.to_f64()) / (dw.to_f64())
+    let down_x = dw < sw
+    let inv255 = 1.0 / 255.0
+
+    let y: u64 = 0u64
+    while y < sh {
+        let row_base = y * sw * ch
+        let x: u64 = 0u64
+        while x < dw {
+            if down_x {
+                let x0 = (x.to_f64()) * scale_x
+                let x1 = ((x + 1u64).to_f64()) * scale_x
+                let i0_i = floor_i64(x0)
+                let i1_i = floor_i64(x1)
+                let i0: u64 = if i0_i < 0i64 { 0u64 } else { i0_i.to_u64() }
+                let i1: u64 = if i1_i.to_u64() >= sw { sw - 1u64 } else { i1_i.to_u64() }
+                let acc0 = 0.0
+                let acc1 = 0.0
+                let acc2 = 0.0
+                let acc3 = 0.0
+                let wsum = 0.0
+                let ix = i0
+                while ix <= i1 {
+                    let p0 = ix.to_f64()
+                    let p1 = p0 + 1.0
+                    let left = if p0 > x0 { p0 } else { x0 }
+                    let right = if p1 < x1 { p1 } else { x1 }
+                    let w = right - left
+                    if w > 0.0 {
+                        let off = row_base + ix * ch
+                        if has_alpha {
+                            let a = (src.pixels[off + 3u64].to_f64()) * inv255
+                            let aw = a * w
+                            acc0 = acc0 + (src.pixels[off].to_f64()) * inv255 * aw
+                            acc1 = acc1 + (src.pixels[off + 1u64].to_f64()) * inv255 * aw
+                            acc2 = acc2 + (src.pixels[off + 2u64].to_f64()) * inv255 * aw
+                            acc3 = acc3 + aw
+                        } else {
+                            acc0 = acc0 + (src.pixels[off].to_f64()) * inv255 * w
+                            acc1 = acc1 + (src.pixels[off + 1u64].to_f64()) * inv255 * w
+                            acc2 = acc2 + (src.pixels[off + 2u64].to_f64()) * inv255 * w
+                        }
+                        wsum = wsum + w
+                    }
+                    ix = ix + 1u64
+                }
+                let inv_w = if wsum > 0.0 { 1.0 / wsum } else { 0.0 }
+                tmp.push(clamp_u16_unit(acc0 * inv_w))
+                tmp.push(clamp_u16_unit(acc1 * inv_w))
+                tmp.push(clamp_u16_unit(acc2 * inv_w))
+                if has_alpha {
+                    tmp.push(clamp_u16_unit(acc3 * inv_w))
+                }
+            } else {
+                // Bilinear horizontal upscale / 1:1
+                let sx = ((x.to_f64()) + 0.5) * scale_x - 0.5
+                let i0_i = floor_i64(sx)
+                let f = sx - (i0_i.to_f64())
+                let i0: u64 = if i0_i < 0i64 {
+                    f = 0.0
+                    0u64
+                } else if i0_i.to_u64() >= sw - 1u64 {
+                    f = 0.0
+                    sw - 1u64
+                } else {
+                    i0_i.to_u64()
+                }
+                let i1 = if i0 + 1u64 < sw { i0 + 1u64 } else { i0 }
+                let w0 = 1.0 - f
+                let w1 = f
+                let o0 = row_base + i0 * ch
+                let o1 = row_base + i1 * ch
+                if has_alpha {
+                    let a0 = (src.pixels[o0 + 3u64].to_f64()) * inv255
+                    let a1 = (src.pixels[o1 + 3u64].to_f64()) * inv255
+                    let aw0 = a0 * w0
+                    let aw1 = a1 * w1
+                    tmp.push(clamp_u16_unit((src.pixels[o0].to_f64()) * inv255 * aw0 + (src.pixels[o1].to_f64()) * inv255 * aw1))
+                    tmp.push(clamp_u16_unit((src.pixels[o0 + 1u64].to_f64()) * inv255 * aw0 + (src.pixels[o1 + 1u64].to_f64()) * inv255 * aw1))
+                    tmp.push(clamp_u16_unit((src.pixels[o0 + 2u64].to_f64()) * inv255 * aw0 + (src.pixels[o1 + 2u64].to_f64()) * inv255 * aw1))
+                    tmp.push(clamp_u16_unit(aw0 + aw1))
+                } else {
+                    tmp.push(clamp_u16_unit(((src.pixels[o0].to_f64()) * w0 + (src.pixels[o1].to_f64()) * w1) * inv255))
+                    tmp.push(clamp_u16_unit(((src.pixels[o0 + 1u64].to_f64()) * w0 + (src.pixels[o1 + 1u64].to_f64()) * w1) * inv255))
+                    tmp.push(clamp_u16_unit(((src.pixels[o0 + 2u64].to_f64()) * w0 + (src.pixels[o1 + 2u64].to_f64()) * w1) * inv255))
+                }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    // Pass 2: Vertical resample -> packed u8 (un-premultiplied if RGBA).
+    let out_px: Vec<u8> = Vec.with_capacity(dw * dh * ch)
+    let scale_y = (sh.to_f64()) / (dh.to_f64())
+    let down_y = dh < sh
+    let inv65535 = 1.0 / 65535.0
+    let tmp_stride = dw * ch
+
+    let dy: u64 = 0u64
+    while dy < dh {
+        if down_y {
+            let y0 = (dy.to_f64()) * scale_y
+            let y1 = ((dy + 1u64).to_f64()) * scale_y
+            let j0_i = floor_i64(y0)
+            let j1_i = floor_i64(y1)
+            let j0: u64 = if j0_i < 0i64 { 0u64 } else { j0_i.to_u64() }
+            let j1: u64 = if j1_i.to_u64() >= sh { sh - 1u64 } else { j1_i.to_u64() }
+            let dx: u64 = 0u64
+            while dx < dw {
+                let acc0 = 0.0
+                let acc1 = 0.0
+                let acc2 = 0.0
+                let acc3 = 0.0
+                let wsum = 0.0
+                let jy = j0
+                while jy <= j1 {
+                    let p0 = jy.to_f64()
+                    let p1 = p0 + 1.0
+                    let top = if p0 > y0 { p0 } else { y0 }
+                    let bot = if p1 < y1 { p1 } else { y1 }
+                    let w = bot - top
+                    if w > 0.0 {
+                        let off = jy * tmp_stride + dx * ch
+                        acc0 = acc0 + (tmp[off].to_f64()) * inv65535 * w
+                        acc1 = acc1 + (tmp[off + 1u64].to_f64()) * inv65535 * w
+                        acc2 = acc2 + (tmp[off + 2u64].to_f64()) * inv65535 * w
+                        if has_alpha {
+                            acc3 = acc3 + (tmp[off + 3u64].to_f64()) * inv65535 * w
+                        }
+                        wsum = wsum + w
+                    }
+                    jy = jy + 1u64
+                }
+                let inv_w = if wsum > 0.0 { 1.0 / wsum } else { 0.0 }
+                let nr = acc0 * inv_w
+                let ng = acc1 * inv_w
+                let nb = acc2 * inv_w
+                if has_alpha {
+                    let na = acc3 * inv_w
+                    if na <= 0.000001 {
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                    } else {
+                        let inv_a = 255.0 / na
+                        out_px.push(clamp_u8(nr * inv_a))
+                        out_px.push(clamp_u8(ng * inv_a))
+                        out_px.push(clamp_u8(nb * inv_a))
+                        out_px.push(clamp_u8(na * 255.0))
+                    }
+                } else {
+                    out_px.push(clamp_u8(nr * 255.0))
+                    out_px.push(clamp_u8(ng * 255.0))
+                    out_px.push(clamp_u8(nb * 255.0))
+                }
+                dx = dx + 1u64
+            }
+        } else {
+            let sy = ((dy.to_f64()) + 0.5) * scale_y - 0.5
+            let j0_i = floor_i64(sy)
+            let f = sy - (j0_i.to_f64())
+            let j0: u64 = if j0_i < 0i64 {
+                f = 0.0
+                0u64
+            } else if j0_i.to_u64() >= sh - 1u64 {
+                f = 0.0
+                sh - 1u64
+            } else {
+                j0_i.to_u64()
+            }
+            let j1 = if j0 + 1u64 < sh { j0 + 1u64 } else { j0 }
+            let w0 = (1.0 - f) * inv65535
+            let w1 = f * inv65535
+            let row0 = j0 * tmp_stride
+            let row1 = j1 * tmp_stride
+            let dx: u64 = 0u64
+            while dx < dw {
+                let o0 = row0 + dx * ch
+                let o1 = row1 + dx * ch
+                let nr = (tmp[o0].to_f64()) * w0 + (tmp[o1].to_f64()) * w1
+                let ng = (tmp[o0 + 1u64].to_f64()) * w0 + (tmp[o1 + 1u64].to_f64()) * w1
+                let nb = (tmp[o0 + 2u64].to_f64()) * w0 + (tmp[o1 + 2u64].to_f64()) * w1
+                if has_alpha {
+                    let na = (tmp[o0 + 3u64].to_f64()) * w0 + (tmp[o1 + 3u64].to_f64()) * w1
+                    if na <= 0.000001 {
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                        out_px.push(0u8)
+                    } else {
+                        let inv_a = 255.0 / na
+                        out_px.push(clamp_u8(nr * inv_a))
+                        out_px.push(clamp_u8(ng * inv_a))
+                        out_px.push(clamp_u8(nb * inv_a))
+                        out_px.push(clamp_u8(na * 255.0))
+                    }
+                } else {
+                    out_px.push(clamp_u8(nr * 255.0))
+                    out_px.push(clamp_u8(ng * 255.0))
+                    out_px.push(clamp_u8(nb * 255.0))
+                }
+                dx = dx + 1u64
+            }
+        }
+        dy = dy + 1u64
+    }
+
+    .Some(Image {
+        width: dw_u32,
+        height: dh_u32,
+        has_alpha,
+        pixels: out_px,
+    })
+}
+
+/// Crop an image to `spec.width x spec.height` at `(spec.x, spec.y)` (or centered when negative).
+pub fn crop_image(src: Image, spec: CropSpec) -> Option<Image> {
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return .None
+    }
+    if spec.width > src.width || spec.height > src.height {
+        return .None
+    }
+    let cx: u64 = if spec.x < 0i64 {
+        ((src.width - spec.width) / 2u32).to_u64()
+    } else {
+        spec.x.to_u64()
+    }
+    let cy: u64 = if spec.y < 0i64 {
+        ((src.height - spec.height) / 2u32).to_u64()
+    } else {
+        spec.y.to_u64()
+    }
+    let cw = spec.width.to_u64()
+    let ch_h = spec.height.to_u64()
+    if cx + cw > src.width.to_u64() || cy + ch_h > src.height.to_u64() {
+        return .None
+    }
+
+    let bpp = image_channels(src)
+    let src_stride = src.width.to_u64() * bpp
+    let row_len = cw * bpp
+    let out_px: Vec<u8> = Vec.with_capacity(ch_h * row_len)
+    let y: u64 = 0u64
+    while y < ch_h {
+        let base = (cy + y) * src_stride + cx * bpp
+        let x: u64 = 0u64
+        while x < row_len {
+            out_px.push(src.pixels[base + x])
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Some(Image {
+        width: spec.width,
+        height: spec.height,
+        has_alpha: src.has_alpha,
+        pixels: out_px,
+    })
+}
+
+priv fn blit_image(
+    mut dst: Vec<u8>,
+    dst_w: u64,
+    dst_ch: u64,
+    src: Image,
+    ox: u64,
+    oy: u64,
+) {
+    let sw = src.width.to_u64()
+    let sh = src.height.to_u64()
+    let src_ch = image_channels(src)
+    let y: u64 = 0u64
+    while y < sh {
+        let dst_row = (oy + y) * dst_w * dst_ch
+        let src_row = y * sw * src_ch
+        let x: u64 = 0u64
+        while x < sw {
+            let doff = dst_row + (ox + x) * dst_ch
+            let soff = src_row + x * src_ch
+            dst[doff] = src.pixels[soff]
+            dst[doff + 1u64] = src.pixels[soff + 1u64]
+            dst[doff + 2u64] = src.pixels[soff + 2u64]
+            if dst_ch == 4u64 {
+                dst[doff + 3u64] = if src_ch == 4u64 { src.pixels[soff + 3u64] } else { 255u8 }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+priv fn make_canvas(width: u32, height: u32, has_alpha: bool, r: u8, g: u8, b: u8, a: u8) -> Option<Vec<u8>> {
+    if width == 0u32 || height == 0u32 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return .None
+    }
+    let npix = width.to_u64() * height.to_u64()
+    if npix > MAX_IMAGE_PIXELS {
+        return .None
+    }
+    let ch: u64 = if has_alpha { 4u64 } else { 3u64 }
+    let buf: Vec<u8> = Vec.with_capacity(npix * ch)
+    let i: u64 = 0u64
+    while i < npix {
+        buf.push(r)
+        buf.push(g)
+        buf.push(b)
+        if has_alpha {
+            buf.push(a)
+        }
+        i = i + 1u64
+    }
+    .Some(buf)
+}
+
+priv fn eval_layout_expr(terms: Vec<LayoutTerm>, imgs: Vec<Image>) -> Option<u64> {
+    let sum: u64 = 0u64
+    for t in terms {
+        let add: u64 = match t {
+            LayoutTerm.Const(v) => v.to_u64(),
+            LayoutTerm.Width(idx) => {
+                if idx >= imgs.len() { return .None }
+                imgs[idx].width.to_u64()
+            }
+            LayoutTerm.Height(idx) => {
+                if idx >= imgs.len() { return .None }
+                imgs[idx].height.to_u64()
+            }
+        }
+        sum = sum + add
+    }
+    .Some(sum)
+}
+
+/// Compose multiple images according to `layout`.
+/// Returns `.None` on mismatched dimensions for `hstack`/`vstack`/`tile` or invalid layout.
+pub fn stack_images(imgs: Vec<Image>, layout: StackLayout) -> Option<Image> {
+    if imgs.is_empty() {
+        return .None
+    }
+    let any_alpha = false
+    for im in imgs {
+        if im.has_alpha {
+            any_alpha = true
+        }
+    }
+
+    match layout {
+        StackLayout.HStack => {
+            if imgs.len() < 2u64 {
+                return .None
+            }
+            let h0 = imgs[0u64].height
+            let total_w: u64 = 0u64
+            for im in imgs {
+                if im.height != h0 {
+                    return .None
+                }
+                total_w = total_w + im.width.to_u64()
+            }
+            if total_w > MAX_IMAGE_DIM.to_u64() {
+                return .None
+            }
+            let .Some(canvas) = make_canvas(total_w.to_u32(), h0, any_alpha, 0u8, 0u8, 0u8, 255u8) else {
+                return .None
+            }
+            let ch: u64 = if any_alpha { 4u64 } else { 3u64 }
+            let ox: u64 = 0u64
+            for im in imgs {
+                blit_image(mut canvas, total_w, ch, im, ox, 0u64)
+                ox = ox + im.width.to_u64()
+            }
+            .Some(Image { width: total_w.to_u32(), height: h0, has_alpha: any_alpha, pixels: canvas })
+        }
+        StackLayout.VStack => {
+            if imgs.len() < 2u64 {
+                return .None
+            }
+            let w0 = imgs[0u64].width
+            let total_h: u64 = 0u64
+            for im in imgs {
+                if im.width != w0 {
+                    return .None
+                }
+                total_h = total_h + im.height.to_u64()
+            }
+            if total_h > MAX_IMAGE_DIM.to_u64() {
+                return .None
+            }
+            let .Some(canvas) = make_canvas(w0, total_h.to_u32(), any_alpha, 0u8, 0u8, 0u8, 255u8) else {
+                return .None
+            }
+            let ch: u64 = if any_alpha { 4u64 } else { 3u64 }
+            let oy: u64 = 0u64
+            for im in imgs {
+                blit_image(mut canvas, w0.to_u64(), ch, im, 0u64, oy)
+                oy = oy + im.height.to_u64()
+            }
+            .Some(Image { width: w0, height: total_h.to_u32(), has_alpha: any_alpha, pixels: canvas })
+        }
+        StackLayout.XStack { positions } => {
+            if imgs.len() < 2u64 || positions.len() != imgs.len() {
+                return .None
+            }
+            let xs: Vec<u64> = Vec.with_capacity(imgs.len())
+            let ys: Vec<u64> = Vec.with_capacity(imgs.len())
+            let out_w: u64 = 0u64
+            let out_h: u64 = 0u64
+            let i: u64 = 0u64
+            while i < imgs.len() {
+                let .Some(px) = eval_layout_expr(positions[i].x, imgs) else { return .None }
+                let .Some(py) = eval_layout_expr(positions[i].y, imgs) else { return .None }
+                let right = px + imgs[i].width.to_u64()
+                let bot = py + imgs[i].height.to_u64()
+                if right > out_w { out_w = right }
+                if bot > out_h { out_h = bot }
+                xs.push(px)
+                ys.push(py)
+                i = i + 1u64
+            }
+            if out_w > MAX_IMAGE_DIM.to_u64() || out_h > MAX_IMAGE_DIM.to_u64() {
+                return .None
+            }
+            let out_alpha = any_alpha
+            let .Some(canvas) = make_canvas(out_w.to_u32(), out_h.to_u32(), out_alpha, 0u8, 0u8, 0u8, 255u8) else {
+                return .None
+            }
+            let ch: u64 = if out_alpha { 4u64 } else { 3u64 }
+            let j: u64 = 0u64
+            while j < imgs.len() {
+                blit_image(mut canvas, out_w, ch, imgs[j], xs[j], ys[j])
+                j = j + 1u64
+            }
+            .Some(Image { width: out_w.to_u32(), height: out_h.to_u32(), has_alpha: out_alpha, pixels: canvas })
+        }
+        StackLayout.Tile { cols, rows, padding, margin, bg_r, bg_g, bg_b, bg_a } => {
+            if cols == 0u32 || rows == 0u32 {
+                return .None
+            }
+            let cap = cols.to_u64() * rows.to_u64()
+            if imgs.len() > cap {
+                return .None
+            }
+            let tw = imgs[0u64].width
+            let th = imgs[0u64].height
+            for im in imgs {
+                if im.width != tw || im.height != th {
+                    return .None
+                }
+            }
+            let pad = padding.to_u64()
+            let mrg = margin.to_u64()
+            let c_u = cols.to_u64()
+            let r_u = rows.to_u64()
+            let out_w = mrg * 2u64 + c_u * tw.to_u64() + (c_u - 1u64) * pad
+            let out_h = mrg * 2u64 + r_u * th.to_u64() + (r_u - 1u64) * pad
+            if out_w > MAX_IMAGE_DIM.to_u64() || out_h > MAX_IMAGE_DIM.to_u64() {
+                return .None
+            }
+            let out_alpha = any_alpha || bg_a < 255u8
+            let .Some(canvas) = make_canvas(out_w.to_u32(), out_h.to_u32(), out_alpha, bg_r, bg_g, bg_b, bg_a) else {
+                return .None
+            }
+            let ch: u64 = if out_alpha { 4u64 } else { 3u64 }
+            let i: u64 = 0u64
+            while i < imgs.len() {
+                let col = i % c_u
+                let row = i / c_u
+                let ox = mrg + col * (tw.to_u64() + pad)
+                let oy = mrg + row * (th.to_u64() + pad)
+                blit_image(mut canvas, out_w, ch, imgs[i], ox, oy)
+                i = i + 1u64
+            }
+            .Some(Image { width: out_w.to_u32(), height: out_h.to_u32(), has_alpha: out_alpha, pixels: canvas })
+        }
+    }
+}
+
+/// Apply a sequence of single-input filters (`scale`/`crop`) to `src`.
+pub fn apply_filter_chain(src: Image, ops: Vec<ImgFilter>) -> Option<Image> {
+    let cur = clone_image(src)
+    for op in ops {
+        let next = match op {
+            ImgFilter.Scale(spec) => scale_image(cur, spec),
+            ImgFilter.Crop(spec) => crop_image(cur, spec),
+        }
+        let .Some(n) = next else { return .None }
+        cur = n
+    }
+    .Some(cur)
+}
+
+/// Execute single-input PNG scale/crop fast-path.
+pub fn run_filter_chain(
+    input_path: str,
+    output_path: str,
+    ops: Vec<ImgFilter>,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    let .Some(src) = read_png_file(input_path) else { return false }
+    let .Some(out) = apply_filter_chain(src, ops) else { return false }
+    write_png_file(output_path, out, overwrite)
+}
+
+/// Execute multi-input PNG `hstack`/`vstack`/`xstack`/`tile` fast-path.
+pub fn run_stack(
+    inputs: Vec<str>,
+    input_scales: Vec<Option<ScaleSpec>>,
+    output_path: str,
+    layout: StackLayout,
+    overwrite: bool,
+) -> bool needs { std.sys.Fs } {
+    if dst_blocked(output_path, overwrite) {
+        return false
+    }
+    if inputs.is_empty() || inputs.len() != input_scales.len() {
+        return false
+    }
+    let imgs: Vec<Image> = Vec.with_capacity(inputs.len())
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let .Some(im) = read_png_file(inputs[i]) else { return false }
+        let final_im = match input_scales[i] {
+            .None => im,
+            .Some(sc) => {
+                let .Some(scaled) = scale_image(im, sc) else { return false }
+                scaled
+            }
+        }
+        imgs.push(final_im)
+        i = i + 1u64
+    }
+    let .Some(out) = stack_images(imgs, layout) else { return false }
+    write_png_file(output_path, out, overwrite)
+}
+
+// ---------- Filter parsing helpers ----------
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn parse_scale_dim(s: str) -> Option<i32> {
+    if s == "-1" {
+        return .Some(-1i32)
+    }
+    if s == "-2" {
+        return .Some(-2i32)
+    }
+    let .Some(v) = parse_u64_strict(s) else { return .None }
+    if v == 0u64 || v > MAX_IMAGE_DIM.to_u64() {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn is_supported_scale_flag(flag: str) -> bool {
+    flag == "bilinear"
+        || flag == "bicubic"
+        || flag == "lanczos"
+        || flag == "area"
+        || flag == "fast_bilinear"
+        || flag == "gauss"
+        || flag == "spline"
+        || flag == "neighbor"
+}
+
+/// Parse `scale=W:H[:flags=...]` (supports `W:-1`, `-1:H`, `W:-2`, `-2:H`).
+pub fn parse_scale_spec(part: str) -> Option<ScaleSpec> {
+    let trimmed = part.trim()
+    if !trimmed.starts_with("scale=") {
+        return .None
+    }
+    let rest = trimmed[6u64..trimmed.len()].clone()
+    let segs = rest.split(":")
+    if segs.len() < 2u64 {
+        return .None
+    }
+    let .Some(w) = parse_scale_dim(segs[0u64]) else { return .None }
+    let .Some(h) = parse_scale_dim(segs[1u64]) else { return .None }
+    if w < 0i32 && h < 0i32 {
+        return .None
+    }
+    let nearest = false
+    let i: u64 = 2u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.starts_with("flags=") {
+            let fv = seg[6u64..seg.len()]
+            if !is_supported_scale_flag(fv) {
+                return .None
+            }
+            if fv == "neighbor" {
+                nearest = true
+            }
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(ScaleSpec { width: w, height: h, nearest })
+}
+
+/// Parse `crop=W:H[:X:Y]` (numeric literals only; omitted X/Y center the crop).
+pub fn parse_crop_spec(part: str) -> Option<CropSpec> {
+    let trimmed = part.trim()
+    if !trimmed.starts_with("crop=") {
+        return .None
+    }
+    let rest = trimmed[5u64..trimmed.len()].clone()
+    let segs = rest.split(":")
+    if segs.len() < 2u64 || segs.len() > 4u64 {
+        return .None
+    }
+    let .Some(w) = parse_u64_strict(segs[0u64]) else { return .None }
+    let .Some(h) = parse_u64_strict(segs[1u64]) else { return .None }
+    if w == 0u64 || h == 0u64 || w > MAX_IMAGE_DIM.to_u64() || h > MAX_IMAGE_DIM.to_u64() {
+        return .None
+    }
+    let x: i64 = -1i64
+    let y: i64 = -1i64
+    if segs.len() >= 3u64 {
+        let .Some(xv) = parse_u64_strict(segs[2u64]) else { return .None }
+        if xv > MAX_IMAGE_DIM.to_u64() { return .None }
+        x = xv.to_i64()
+    }
+    if segs.len() == 4u64 {
+        let .Some(yv) = parse_u64_strict(segs[3u64]) else { return .None }
+        if yv > MAX_IMAGE_DIM.to_u64() { return .None }
+        y = yv.to_i64()
+    }
+    .Some(CropSpec { width: w.to_u32(), height: h.to_u32(), x, y })
+}
+
+/// Parse a comma-separated `-vf` chain containing only `scale` and/or `crop` filters.
+pub fn parse_vf_chain(vf: str) -> Option<Vec<ImgFilter>> {
+    if vf.trim().is_empty() {
+        return .None
+    }
+    let ops: Vec<ImgFilter> = []
+    let parts = vf.split(",")
+    for raw in parts {
+        let p = raw.trim()
+        if p.is_empty() {
+            return .None
+        }
+        if p.starts_with("scale=") {
+            let .Some(sc) = parse_scale_spec(p) else { return .None }
+            ops.push(ImgFilter.Scale(sc))
+        } else if p.starts_with("crop=") {
+            let .Some(cr) = parse_crop_spec(p) else { return .None }
+            ops.push(ImgFilter.Crop(cr))
+        } else {
+            return .None
+        }
+    }
+    if ops.is_empty() {
+        .None
+    } else {
+        .Some(ops)
+    }
+}
+
+// Parse zero or more leading `[label]` brackets from `s`.
+priv fn peel_leading_labels(s: str) -> Option<(Vec<str>, str)> {
+    let labels: Vec<str> = []
+    let rest = s.trim()
+    while rest.starts_with("[") {
+        let close_opt: Option<u64> = .None
+        let i: u64 = 1u64
+        while i < rest.len() {
+            if rest.byte(i) == 93u8 { // ']'
+                close_opt = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        let .Some(close_at) = close_opt else { return .None }
+        let lbl = rest[1u64..close_at].clone()
+        if lbl.is_empty() {
+            return .None
+        }
+        labels.push(lbl)
+        rest = rest[(close_at + 1u64)..rest.len()].trim()
+    }
+    .Some((labels, rest.clone()))
+}
+
+// Parse zero or more trailing `[label]` brackets from `s`.
+priv fn peel_trailing_label(s: str) -> Option<(str, Option<str>)> {
+    let t = s.trim()
+    if !t.ends_with("]") {
+        return .Some((t.clone(), .None))
+    }
+    let open_opt: Option<u64> = .None
+    let i = t.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        if t.byte(idx) == 91u8 { // '['
+            open_opt = .Some(idx)
+            break
+        }
+        i = i - 1u64
+    }
+    let .Some(open_at) = open_opt else { return .None }
+    let lbl = t[(open_at + 1u64)..(t.len() - 1u64)].clone()
+    if lbl.is_empty() {
+        return .None
+    }
+    let head = t[0u64..open_at].trim().clone()
+    .Some((head, .Some(lbl)))
+}
+
+priv fn parse_input_pad_idx(lbl: str, num_inputs: u64) -> Option<u64> {
+    let num_str = if lbl.ends_with(":v") {
+        lbl[0u64..(lbl.len() - 2u64)]
+    } else if lbl.ends_with(":v:0") {
+        lbl[0u64..(lbl.len() - 4u64)]
+    } else {
+        lbl
+    }
+    let .Some(idx) = parse_u64_strict(num_str) else { return .None }
+    if idx >= num_inputs {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let h: u8 = if hi >= 48u8 && hi <= 57u8 { hi - 48u8 }
+        else if hi >= 65u8 && hi <= 70u8 { hi - 55u8 }
+        else if hi >= 97u8 && hi <= 102u8 { hi - 87u8 }
+        else { return .None }
+    let l: u8 = if lo >= 48u8 && lo <= 57u8 { lo - 48u8 }
+        else if lo >= 65u8 && lo <= 70u8 { lo - 55u8 }
+        else if lo >= 97u8 && lo <= 102u8 { lo - 87u8 }
+        else { return .None }
+    .Some((h << 4u8) | l)
+}
+
+priv fn parse_simple_color(s: str) -> Option<(u8, u8, u8, u8)> {
+    let l = ffmpeg_blood.planner.to_ascii_lower(s.trim())
+    if l == "black" {
+        return .Some((0u8, 0u8, 0u8, 255u8))
+    }
+    if l == "white" {
+        return .Some((255u8, 255u8, 255u8, 255u8))
+    }
+    if l == "transparent" || l == "none" {
+        return .Some((0u8, 0u8, 0u8, 0u8))
+    }
+    let hex = if l.starts_with("0x") {
+        l[2u64..l.len()]
+    } else if l.starts_with("#") {
+        l[1u64..l.len()]
+    } else {
+        return .None
+    }
+    if hex.len() == 6u64 || hex.len() == 8u64 {
+        let .Some(r) = parse_hex_byte(hex.byte(0u64), hex.byte(1u64)) else { return .None }
+        let .Some(g) = parse_hex_byte(hex.byte(2u64), hex.byte(3u64)) else { return .None }
+        let .Some(b) = parse_hex_byte(hex.byte(4u64), hex.byte(5u64)) else { return .None }
+        let a: u8 = if hex.len() == 8u64 {
+            let .Some(av) = parse_hex_byte(hex.byte(6u64), hex.byte(7u64)) else { return .None }
+            av
+        } else {
+            255u8
+        }
+        return .Some((r, g, b, a))
+    }
+    .None
+}
+
+priv fn parse_layout_expr(expr: str, num_inputs: u64) -> Option<Vec<LayoutTerm>> {
+    let t = expr.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let terms: Vec<LayoutTerm> = []
+    let parts = t.split("+")
+    for raw in parts {
+        let p = raw.trim()
+        if p.is_empty() {
+            return .None
+        }
+        if p.starts_with("w") {
+            let .Some(idx) = parse_u64_strict(p[1u64..p.len()]) else { return .None }
+            if idx >= num_inputs { return .None }
+            terms.push(LayoutTerm.Width(idx))
+        } else if p.starts_with("h") {
+            let .Some(idx) = parse_u64_strict(p[1u64..p.len()]) else { return .None }
+            if idx >= num_inputs { return .None }
+            terms.push(LayoutTerm.Height(idx))
+        } else {
+            let .Some(v) = parse_u64_strict(p) else { return .None }
+            if v > MAX_IMAGE_DIM.to_u64() { return .None }
+            terms.push(LayoutTerm.Const(v.to_u32()))
+        }
+    }
+    if terms.is_empty() { .None } else { .Some(terms) }
+}
+
+priv fn parse_xstack_layout(layout_str: str, num_inputs: u64) -> Option<Vec<XStackPos>> {
+    let items = layout_str.split("|")
+    if items.len() != num_inputs {
+        return .None
+    }
+    let positions: Vec<XStackPos> = []
+    for item in items {
+        let xy = item.split("_")
+        if xy.len() != 2u64 {
+            return .None
+        }
+        let .Some(x) = parse_layout_expr(xy[0u64], num_inputs) else { return .None }
+        let .Some(y) = parse_layout_expr(xy[1u64], num_inputs) else { return .None }
+        positions.push(XStackPos { x, y })
+    }
+    .Some(positions)
+}
+
+priv fn parse_tile_spec(body: str) -> Option<StackLayout> {
+    if !body.starts_with("tile=") {
+        return .None
+    }
+    let rest = body[5u64..body.len()].clone()
+    let segs = rest.split(":")
+    if segs.is_empty() {
+        return .None
+    }
+    let dims = segs[0u64].split("x")
+    if dims.len() != 2u64 {
+        return .None
+    }
+    let .Some(cols) = parse_u64_strict(dims[0u64]) else { return .None }
+    let .Some(rows) = parse_u64_strict(dims[1u64]) else { return .None }
+    if cols == 0u64 || rows == 0u64 || cols > 256u64 || rows > 256u64 {
+        return .None
+    }
+    let padding: u32 = 0u32
+    let margin: u32 = 0u32
+    let bg_r: u8 = 0u8
+    let bg_g: u8 = 0u8
+    let bg_b: u8 = 0u8
+    let bg_a: u8 = 255u8
+
+    let i: u64 = 1u64
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.starts_with("padding=") {
+            let .Some(p) = parse_u64_strict(seg[8u64..seg.len()]) else { return .None }
+            if p > 1024u64 { return .None }
+            padding = p.to_u32()
+        } else if seg.starts_with("margin=") {
+            let .Some(m) = parse_u64_strict(seg[7u64..seg.len()]) else { return .None }
+            if m > 1024u64 { return .None }
+            margin = m.to_u32()
+        } else if seg.starts_with("color=") {
+            let .Some(c) = parse_simple_color(seg[6u64..seg.len()]) else { return .None }
+            bg_r = c.0
+            bg_g = c.1
+            bg_b = c.2
+            bg_a = c.3
+        } else {
+            return .None
+        }
+        i = i + 1u64
+    }
+
+    .Some(StackLayout.Tile {
+        cols: cols.to_u32(),
+        rows: rows.to_u32(),
+        padding,
+        margin,
+        bg_r,
+        bg_g,
+        bg_b,
+        bg_a,
+    })
+}
+
+priv fn parse_concat_n(body: str, num_inputs: u64) -> Option<u64> {
+    if !body.starts_with("concat=") {
+        return .None
+    }
+    let rest = body[7u64..body.len()].clone()
+    let segs = rest.split(":")
+    let n_opt: Option<u64> = .None
+    for seg in segs {
+        if seg.starts_with("n=") {
+            let .Some(n) = parse_u64_strict(seg[2u64..seg.len()]) else { return .None }
+            n_opt = .Some(n)
+        } else if seg == "v=1" || seg == "a=0" {
+            // valid video-only concat
+        } else {
+            return .None
+        }
+    }
+    let n = n_opt ?? num_inputs
+    if n == 0u64 {
+        return .None
+    }
+    .Some(n)
+}
+
+pub struct ParsedComplex {
+    pub input_order: Vec<u64>,
+    pub input_scales: Vec<Option<ScaleSpec>>,
+    pub layout: StackLayout,
+    pub out_label: Option<str>,
+}
+
+priv fn lookup_binding(names: Vec<str>, target: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn resolve_source_label(
+    lbl: str,
+    num_inputs: u64,
+    bind_names: Vec<str>,
+    bind_src: Vec<u64>,
+    bind_scale: Vec<Option<ScaleSpec>>,
+) -> Option<(u64, Option<ScaleSpec>)> {
+    if lookup_binding(bind_names, lbl) is .Some(bi) {
+        return .Some((bind_src[bi], bind_scale[bi]))
+    }
+    let .Some(idx) = parse_input_pad_idx(lbl, num_inputs) else { return .None }
+    .Some((idx, .None))
+}
+
+/// Parse a simple multi-input PNG `-filter_complex` graph supporting:
+///   - Optional per-input `[idx:v]scale=W:H[:flags=...][lbl]` preprocessing stages
+///   - `hstack[=inputs=N]` / `vstack[=inputs=N]`
+///   - `xstack=inputs=N:layout=...`
+///   - `concat=n=N[:v=1:a=0]` followed by `;[lbl]tile=CxR...` or `,tile=CxR...`
+pub fn parse_stack_filter_complex(expr: str, num_inputs: u64) -> Option<ParsedComplex> {
+    if num_inputs == 0u64 || expr.trim().is_empty() {
+        return .None
+    }
+    let raw_stmts = expr.split(";")
+    let stmts: Vec<str> = []
+    for rs in raw_stmts {
+        let t = rs.trim()
+        if !t.is_empty() {
+            stmts.push(t.clone())
+        }
+    }
+    if stmts.is_empty() {
+        return .None
+    }
+
+    let bind_names: Vec<str> = []
+    let bind_src: Vec<u64> = []
+    let bind_scale: Vec<Option<ScaleSpec>> = []
+    let concat_label: Option<str> = .None
+    let concat_order: Vec<u64> = []
+    let concat_scales: Vec<Option<ScaleSpec>> = []
+
+    let last_idx = stmts.len() - 1u64
+    let si: u64 = 0u64
+    while si < last_idx {
+        let .Some((in_labels, mid)) = peel_leading_labels(stmts[si]) else { return .None }
+        let .Some((body, out_lbl_opt)) = peel_trailing_label(mid) else { return .None }
+        let .Some(out_lbl) = out_lbl_opt else { return .None }
+
+        if body.starts_with("scale=") {
+            if in_labels.len() != 1u64 {
+                return .None
+            }
+            let .Some(src_idx) = parse_input_pad_idx(in_labels[0u64], num_inputs) else {
+                return .None
+            }
+            let .Some(sc) = parse_scale_spec(body) else { return .None }
+            bind_names.push(out_lbl)
+            bind_src.push(src_idx)
+            bind_scale.push(.Some(sc))
+        } else if body.starts_with("concat=") {
+            if concat_label.is_some() {
+                return .None
+            }
+            let .Some(n) = parse_concat_n(body, num_inputs) else { return .None }
+            if in_labels.is_empty() {
+                if n != num_inputs {
+                    return .None
+                }
+                let k: u64 = 0u64
+                while k < num_inputs {
+                    concat_order.push(k)
+                    concat_scales.push(.None)
+                    k = k + 1u64
+                }
+            } else {
+                if in_labels.len() != n {
+                    return .None
+                }
+                for lbl in in_labels {
+                    let .Some((src_idx, sc)) = resolve_source_label(lbl, num_inputs, bind_names, bind_src, bind_scale) else {
+                        return .None
+                    }
+                    concat_order.push(src_idx)
+                    concat_scales.push(sc)
+                }
+            }
+            concat_label = .Some(out_lbl)
+        } else {
+            return .None
+        }
+        si = si + 1u64
+    }
+
+    // Final statement
+    let .Some((fin_in_labels, fin_mid)) = peel_leading_labels(stmts[last_idx]) else { return .None }
+    let .Some((fin_body, fin_out_lbl)) = peel_trailing_label(fin_mid) else { return .None }
+
+    // Case 1: Tile following a prior concat statement (`[c]tile=CxR...`)
+    if fin_body.starts_with("tile=") {
+        let .Some(clbl) = concat_label else { return .None }
+        if fin_in_labels.len() != 1u64 || fin_in_labels[0u64] != clbl {
+            return .None
+        }
+        let .Some(layout) = parse_tile_spec(fin_body) else { return .None }
+        return .Some(ParsedComplex {
+            input_order: concat_order,
+            input_scales: concat_scales,
+            layout,
+            out_label: fin_out_lbl,
+        })
+    }
+
+    // Case 2: Inline `concat=n=N[:v=1:a=0],tile=CxR...`
+    if fin_body.starts_with("concat=") && concat_label.is_none() {
+        let cparts = fin_body.split(",")
+        if cparts.len() != 2u64 {
+            return .None
+        }
+        let .Some(n) = parse_concat_n(cparts[0u64].trim(), num_inputs) else { return .None }
+        let .Some(layout) = parse_tile_spec(cparts[1u64].trim()) else { return .None }
+        let order: Vec<u64> = []
+        let scales: Vec<Option<ScaleSpec>> = []
+        if fin_in_labels.is_empty() {
+            if n != num_inputs {
+                return .None
+            }
+            let k: u64 = 0u64
+            while k < num_inputs {
+                order.push(k)
+                scales.push(.None)
+                k = k + 1u64
+            }
+        } else {
+            if fin_in_labels.len() != n {
+                return .None
+            }
+            for lbl in fin_in_labels {
+                let .Some((src_idx, sc)) = resolve_source_label(lbl, num_inputs, bind_names, bind_src, bind_scale) else {
+                    return .None
+                }
+                order.push(src_idx)
+                scales.push(sc)
+            }
+        }
+        return .Some(ParsedComplex {
+            input_order: order,
+            input_scales: scales,
+            layout,
+            out_label: fin_out_lbl,
+        })
+    }
+
+    if concat_label.is_some() {
+        return .None
+    }
+
+    // Case 3: hstack / vstack / xstack
+    let is_hstack = fin_body == "hstack" || fin_body.starts_with("hstack=")
+    let is_vstack = fin_body == "vstack" || fin_body.starts_with("vstack=")
+    let is_xstack = fin_body.starts_with("xstack=")
+    if !is_hstack && !is_vstack && !is_xstack {
+        return .None
+    }
+
+    let expected_inputs: u64 = if !fin_in_labels.is_empty() { fin_in_labels.len() } else { num_inputs }
+    let layout: StackLayout = StackLayout.HStack
+
+    if is_hstack || is_vstack {
+        let eq_opt: Option<str> = if is_hstack && fin_body.starts_with("hstack=") {
+            .Some(fin_body[7u64..fin_body.len()].clone())
+        } else if is_vstack && fin_body.starts_with("vstack=") {
+            .Some(fin_body[7u64..fin_body.len()].clone())
+        } else {
+            .None
+        }
+        if eq_opt is .Some(rest) {
+            let segs = rest.split(":")
+            let saw_inputs = false
+            for seg in segs {
+                if seg.starts_with("inputs=") {
+                    if saw_inputs { return .None }
+                    let .Some(nv) = parse_u64_strict(seg[7u64..seg.len()]) else { return .None }
+                    expected_inputs = nv
+                    saw_inputs = true
+                } else {
+                    return .None
+                }
+            }
+        } else if expected_inputs != 2u64 {
+            // Bare `hstack` / `vstack` without `inputs=N` defaults to 2 in ffmpeg.
+            return .None
+        }
+        if expected_inputs < 2u64 {
+            return .None
+        }
+        layout = if is_hstack { StackLayout.HStack } else { StackLayout.VStack }
+    } else {
+        let rest = fin_body[7u64..fin_body.len()].clone()
+        let segs = rest.split(":")
+        let n_opt: Option<u64> = .None
+        let layout_opt: Option<str> = .None
+        for seg in segs {
+            if seg.starts_with("inputs=") {
+                let .Some(nv) = parse_u64_strict(seg[7u64..seg.len()]) else { return .None }
+                n_opt = .Some(nv)
+            } else if seg.starts_with("layout=") {
+                layout_opt = .Some(seg[7u64..seg.len()].clone())
+            } else {
+                return .None
+            }
+        }
+        let .Some(nv) = n_opt else { return .None }
+        let .Some(lstr) = layout_opt else { return .None }
+        if nv < 2u64 {
+            return .None
+        }
+        expected_inputs = nv
+        let .Some(positions) = parse_xstack_layout(lstr, expected_inputs) else {
+            return .None
+        }
+        layout = StackLayout.XStack { positions }
+    }
+
+    let order: Vec<u64> = []
+    let scales: Vec<Option<ScaleSpec>> = []
+    if fin_in_labels.is_empty() {
+        if expected_inputs != num_inputs {
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < num_inputs {
+            order.push(k)
+            scales.push(.None)
+            k = k + 1u64
+        }
+    } else {
+        if fin_in_labels.len() != expected_inputs {
+            return .None
+        }
+        for lbl in fin_in_labels {
+            let .Some((src_idx, sc)) = resolve_source_label(lbl, num_inputs, bind_names, bind_src, bind_scale) else {
+                return .None
+            }
+            order.push(src_idx)
+            scales.push(sc)
+        }
+    }
+
+    .Some(ParsedComplex {
+        input_order: order,
+        input_scales: scales,
+        layout,
+        out_label: fin_out_lbl,
+    })
+}
