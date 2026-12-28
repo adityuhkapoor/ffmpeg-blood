@@ -79,7 +79,7 @@ priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blo
     msg.push("real_ffmpeg: $real_ffmpeg\n")
     msg.push("real_ffprobe: $real_ffprobe\n")
     msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
-    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence)\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence) | native-png (scale/crop/hstack/vstack/xstack/tile)\n")
     msg.push("observability: --fallback-stats [--json] [--clear] (alias: --gaps)\n")
     msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1 | FFMPEG_BLOOD_FALLBACK_LOG=<path|0> | FFMPEG_BLOOD_FALLBACK_WARN=1\n")
     std.sys.Stdio.write_out(msg)?
@@ -401,6 +401,38 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             ffmpeg_blood.fallback_ledger.record(
                 "wav-fallback",
                 "${wav_label}_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
+        } else if plan.image_op is .Some(iop) {
+            let timer = std.time.Timer.start()
+            let img_label = ""
+            let img_ok = match iop {
+                ffmpeg_blood.planner.ImageOp.FilterChain { input, output, ops, overwrite } => {
+                    img_label = "native-img-filter"
+                    ffmpeg_blood.image_sheet.run_filter_chain(input, output, ops, overwrite)
+                }
+                ffmpeg_blood.planner.ImageOp.Stack { inputs, input_scales, output, layout, overwrite } => {
+                    img_label = match layout {
+                        ffmpeg_blood.image_sheet.StackLayout.HStack => "native-img-hstack",
+                        ffmpeg_blood.image_sheet.StackLayout.VStack => "native-img-vstack",
+                        ffmpeg_blood.image_sheet.StackLayout.XStack { .. } => "native-img-xstack",
+                        ffmpeg_blood.image_sheet.StackLayout.Tile { .. } => "native-img-tile",
+                    }
+                    ffmpeg_blood.image_sheet.run_stack(inputs, input_scales, output, layout, overwrite)
+                }
+            }
+            if img_ok {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=$img_label elapsed_us=$us")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "image-fallback",
+                "${img_label}_failed",
                 ffmpeg_blood.fallback_ledger.sanitize_summary(args),
                 timer.elapsed_ms(),
             )

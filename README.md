@@ -6,6 +6,7 @@ A high-performance, multi-call drop-in **`ffmpeg` & `ffprobe`** acceleration lay
   - **Sub-millisecond native `ffprobe`** (`0.07–0.20 ms` parse/format; **7–11× faster** end-to-end than stock `ffprobe`) for **MP4/MOV/M4V/M4A (ISO BMFF)**, **Matroska/WebM (EBML)**, **WAV (RIFF)**, **PNG (`IHDR`)**, **JPEG (`SOF0`/`SOF1`/`SOF2`)**, **WebP (`VP8`/`VP8L`/`VP8X`)**, **GIF (`GIF87a`/`GIF89a`)**, **FLAC (`STREAMINFO`)**, **MP3 (MPEG/Xing/VBRI)**, and **OGG (Opus/Vorbis)** using targeted `read_at` header/atom reads (never reads gigabyte `mdat` payloads!).
   - **Native MP4/MOV copy, trim, concat & `+faststart` atom relocator** (**2.9× faster** than stock `ffmpeg`, **4.2× faster** than a wrapper) for `-c copy -movflags +faststart`, `-c copy -an [-movflags +faststart]`, keyframe-aligned `-ss`/`-to`/`-t` stream-copy trims, and `-f concat` remuxing with automatic `stco` → `co64` promotion, all written directly in Blood.
   - **Native canonical WAV/PCM audio fast-paths** for sample-aligned trim, concat, linear/dB volume gain (`s16le` clamped & `f32le`), and `anullsrc` silence generation (`RIFF`/`WAVE`).
+  - **Native pure-Blood PNG codec & image fast-paths** (`src/image_sheet.blood`) for 8-bit non-interlaced PNG decode (Grayscale, RGB, Indexed `PLTE`/`tRNS`, Grayscale+Alpha, RGBA; all 5 scanline filters) and RGB/RGBA encode, handling `scale`/`crop` chains and multi-input `hstack`, `vstack`, `xstack`, and `concat+tile` contact sheets with zero subprocess spawn and strict `-n` protection.
 - **Deterministic fallback ledger & gap reporter** (`--fallback-stats [--json] [--clear]`, alias `--gaps`) logging compact, privacy-sanitized JSONL entries (flag/codec/extension tokens only — never paths or URLs) whenever execution falls back to upstream `ffprobe` or software/unaccelerated `ffmpeg`, auto-rotated at ~1 MiB.
 - **Zero-copy Apple Silicon VideoToolbox / Metal / AudioToolbox acceleration** (`h264_videotoolbox`, `hevc_videotoolbox` + `hvc1`, `prores_videotoolbox`, `aac_at`, `scale_vt`, `transpose_vt`, `yadif_videotoolbox`) + **cross-machine NVENC** (`h264_nvenc`, `hevc_nvenc`, `-hwaccel cuda`) with bulletproof automatic software fallback.
 - **Apple Silicon QoS-aware dual-pool `flock` scheduler** with macOS `kern.sched_recommended_cores` thermal/battery-aware slot scaling and zero-overhead `execv` passthrough for info/bypass commands.
@@ -54,7 +55,11 @@ argv[0] / flags
    - Bails safely to real `ffmpeg` on fragmented MP4s (`mvex`/`moof`), `moov > 64 MiB`, incompatible tracks, `-n` collisions, or unsupported directives.
 3. **Pure-Blood Native WAV/PCM Audio Fast-Paths (`src/wav_ops.blood`)**
    - Supports canonical PCM (`u8`/`s16le`/`s24le`/`s32le`) and IEEE float (`f32le`) for sample-aligned trim, matching-format concat, linear/dB `volume=` gain (`s16le` clamped and `f32le`), and `anullsrc` silence generation.
-4. **Zero-Copy VideoToolbox / Metal Pipeline (`src/planner.blood`)**
+4. **Pure-Blood Native PNG Codec & Image Fast-Paths (`src/image_sheet.blood`)**
+   - Clean-room 8-bit non-interlaced PNG decoder (`inflate_zlib`, color types 0/2/3/4/6, `PLTE` + optional `tRNS`, all 5 scanline filters, CRC32 check) and RGB/RGBA encoder (`deflate_zlib_level(..., 3)` + IEEE CRC32).
+   - Handles single-input `-vf` `scale=W:H` (including `-1`/`-2` aspect preservation and `:flags=`) and `crop=W:H[:X:Y]` chains using separable 2-pass area/bilinear resampling with premultiplied alpha.
+   - Handles multi-input `-filter_complex` `hstack`, `vstack`, `xstack`, and `concat+tile` contact sheets (including optional per-input `scale` stages), respecting `-n` no-overwrite and falling back safely to upstream `ffmpeg` for interlaced/16-bit PNGs, mismatched dimensions, or complex filter expressions.
+5. **Zero-Copy VideoToolbox / Metal Pipeline (`src/planner.blood`)**
    - Upgrades `libx264` / `libx265` on rawvideo `pipe:0`/`-` inputs to `h264_videotoolbox` / `hevc_videotoolbox` (`-prio_speed 1 -allow_sw 1`, `-tag:v hvc1` for HEVC, `-q:v` CRF mapping, no replay fallback on stdin).
    - Rewrites `libx264` → `h264_videotoolbox`, `libx265` → `hevc_videotoolbox` (auto-adding `-tag:v hvc1` for MP4/MOV), `prores`/`prores_ks`/`prores_aw` → `prores_videotoolbox`, and `aac` → `aac_at`.
    - Rewrites simple `-vf` chains (`fps=N`, even `scale=W:H`, `transpose=0..3`, `yadif`) into zero-copy `videotoolbox_vld` chains (`fps=N,yadif_videotoolbox,transpose_vt=...,scale_vt=...`), placing `fps=` first so the GPU scales fewer frames.
@@ -62,9 +67,9 @@ argv[0] / flags
    - With `-n`, runs the requested codecs and filters once. This preserves explicit hardware options and prevents a failed automatic hardware attempt from leaving a partial file that blocks the software retry.
    - Skips `-hwaccel` readback for CPU image sequence outputs (`.png`, `.jpg`, `.webp`, `image2`), keeping frame extraction fast.
    - Respects x264/x265-specific guards (`-x264-params`, `-x265-params`, `-pass`, `-tune`, `-qp`, `-crf 0`, `-bf`, 10-bit/4:4:4 pixel formats, `-f null`, pipes).
-4. **Cross-Machine NVENC Support**
+6. **Cross-Machine NVENC Support**
    - Automatically detects CUDA/NVENC on Linux/Windows (or via `FFMPEG_BLOOD_BACKEND=nvenc`) and upgrades `libx264`/`libx265` to `h264_nvenc`/`hevc_nvenc` with mapped `-preset p1..p7` and `-rc vbr -cq`.
-5. **Apple Silicon QoS-Aware Dual-Pool Scheduling**
+7. **Apple Silicon QoS-Aware Dual-Pool Scheduling**
    - `ffmpeg-hw` pool (`8` slots AC, adaptive via `kern.sched_recommended_cores`, `nice=0` to avoid macOS E-core throttling on Media Engine feeder threads, `-threads 2`).
    - `ffmpeg-cpu` pool (`3` slots AC, adaptive, `nice=5`, `-threads 4` / `-threads 6` for image extraction, `-filter_threads 2`).
 
