@@ -1187,6 +1187,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let has_stream_copy_v = false
     let has_stream_copy_all = false
     let has_stdin_input = false
+    let has_wav_input = false
     let no_overwrite = false
 
     let cur_has_hwaccel = false
@@ -1201,6 +1202,11 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             let path = orig[i + 1u64].clone()
             if path == "-" || path.starts_with("pipe:") {
                 has_stdin_input = true
+            }
+            if cur_fmt is .Some(fmt) {
+                if to_ascii_lower(fmt) == "wav" { has_wav_input = true }
+            } else if is_wav_like_path(path) {
+                has_wav_input = true
             }
             let fmt_taken = std.mem.replace(mut cur_fmt, Option.None)
             input_entries.push(InputEntry {
@@ -1454,7 +1460,10 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         false
     }
 
+    // AudioToolbox can pad the last AAC packet beyond the WAV sample count.
+    // Keep the requested AAC encoder for WAV mixes without disabling video acceleration.
     let upgrade_aac_at = is_vt
+        && !has_wav_input
         && !out_forbid_aac_at
         && !out_is_stdout
         && (if out_acodec is .Some(ac) { ac == "aac" } else { false })

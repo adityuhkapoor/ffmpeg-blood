@@ -39,6 +39,23 @@ test "planner upgrades x264 and aac to zero-copy videotoolbox" {
     assert !has_arg(p.args, "-pix_fmt")
 }
 
+test "WAV mixes preserve AAC duration without disabling VideoToolbox video" {
+    let vt = ffmpeg_blood.sys_native.Backend.VideoToolbox
+    let p = ffmpeg_blood.planner.build_plan(
+        ["-i", "frame%05d.png", "-i", "mix.WAV", "-c:v", "libx264", "-c:a", "aac", "out.mp4"], vt,
+    )
+    assert arg_after(p.args, "-c:v") == .Some("h264_videotoolbox")
+    assert arg_after(p.args, "-c:a") == .Some("aac")
+    let pipe = ffmpeg_blood.planner.build_plan(
+        ["-f", "wav", "-i", "pipe:0", "-acodec", "aac", "out.m4a"], vt,
+    )
+    assert arg_after(pipe.args, "-acodec") == .Some("aac")
+    let explicit = ffmpeg_blood.planner.build_plan(
+        ["-i", "mix.wav", "-c:a", "aac_at", "out.m4a"], vt,
+    )
+    assert arg_after(explicit.args, "-c:a") == .Some("aac_at")
+}
+
 test "planner reorders fps before scale_vt with bt709 and drops auto_scale_0 triggers" {
     let p = ffmpeg_blood.planner.build_plan(
         [
