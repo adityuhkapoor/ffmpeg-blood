@@ -117,7 +117,7 @@ priv fn discover_real_binary(env_name: str, tool_name: str) -> str needs { std.s
         "/usr/bin/$tool_name",
     ]
     for cand in candidates {
-        if ffmpeg_blood.sys_native.is_executable(cand) {
+        if ffmpeg_blood.sys_native.is_upstream_executable(cand) {
             return cand.clone()
         }
     }

@@ -36,6 +36,7 @@ pub shareable extern service NativeSys {
         mut err_len_out: u64,
     ) -> i32 = "fb_spawn_wait_packed";
     fn is_executable_file(path: [u8]) -> i32 = "fb_is_executable_file";
+    fn is_upstream_executable_file(path: [u8]) -> i32 = "fb_is_upstream_executable_file";
 }
 
 pub fn platform() -> Platform needs { NativeSys } {
@@ -152,6 +153,10 @@ pub fn spawn_and_wait(
 
 pub fn is_executable(path: str) -> bool needs { NativeSys } {
     NativeSys.is_executable_file(path) != 0i32
+}
+
+pub fn is_upstream_executable(path: str) -> bool needs { NativeSys } {
+    NativeSys.is_upstream_executable_file(path) != 0i32
 }
 
 // Kernel flock-based concurrency pool guard (auto-released when closed).
