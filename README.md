@@ -47,6 +47,7 @@ argv[0] / flags
 
 1. **Pure-Blood Native `ffprobe` (`src/probe_native.blood`)**
    - Supports `-show_format`, `-show_streams`, `-show_packets`, `-show_entries`, `-select_streams`, and `-of json|default|compact|flat|csv` (including `noprint_wrappers=1`, `nokey=1`, `p=0`).
+   - Reads H.264 profile and level from MP4/MOV `avcC`, plus color range, matrix, transfer and primaries from `colr` (`nclx` or `nclc`). Explicit queries for missing codec metadata retain the standard probe path.
    - Computes MP4/MOV `avg_frame_rate`, `codec_tag`, `time_base`, `start_pts`, `start_time`, `duration_ts`, `duration`, `nb_frames`, and non-fragmented MP4/MOV packet tables (`stream_index`, `pts`, `pts_time`, `dts`, `dts_time`, `duration`, `duration_time`, `size`, `pos`, `flags`, honoring `elst`/`ctts` v0 & v1/`stss` and byte-offset ordering across streams) with zero subprocess spawn.
    - Uses targeted `Fs.read_at` atom/chunk walking so multi-gigabyte MP4/WAV files only read headers and the `moov` atom.
    - Transparently falls back via `execv` to stock `ffprobe` for frame dumps, fragmented MP4 (`moof`/`mvex`), complex multi-entry `elst` edit lists when `start_time`/`start_pts` or packets are requested, network URLs, or unsupported containers.

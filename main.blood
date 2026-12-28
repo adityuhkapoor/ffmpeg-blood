@@ -284,6 +284,8 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                 if ffmpeg_blood.probe_native.query_requests_start_time(query)
                     && ffmpeg_blood.probe_native.has_complex_elst_for_query(info, query) {
                     fallback_reason = "complex_elst"
+                } else if ffmpeg_blood.probe_native.needs_video_config(info, query) {
+                    fallback_reason = "missing_video_config"
                 } else {
                     let out = ffmpeg_blood.probe_native.format_probe_output_with_packets(info, query, packets)
                     let ok = try {
@@ -309,6 +311,8 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                 if ffmpeg_blood.probe_native.query_requests_start_time(query)
                     && ffmpeg_blood.probe_native.has_complex_elst_for_query(info, query) {
                     fallback_reason = "complex_elst"
+                } else if ffmpeg_blood.probe_native.needs_video_config(info, query) {
+                    fallback_reason = "missing_video_config"
                 } else {
                     let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
                     let ok = try {
