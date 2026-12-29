@@ -112,6 +112,8 @@ priv fn discover_real_binary(env_name: str, tool_name: str) -> str needs { std.s
         return "$tool_name.exe"
     }
     let candidates: Vec<str> = [
+        "/opt/homebrew/opt/ffmpeg/bin/$tool_name",
+        "/usr/local/opt/ffmpeg/bin/$tool_name",
         "/opt/homebrew/bin/$tool_name",
         "/usr/local/bin/$tool_name",
         "/usr/bin/$tool_name",
