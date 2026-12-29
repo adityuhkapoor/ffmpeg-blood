@@ -1,0 +1,1085 @@
+namespace ffmpeg_blood.video_metrics
+
+// Clean-room pure-Blood video/image quality metrics & frame hashing:
+//   - Exact per-channel RGB and BT.709 Y-luma MSE + PSNR (`10 * log10(255^2 / mse)`, `inf` on identical).
+//   - Exact Wang-Bovik 8x8 windowed SSIM (stride-4 pre-summed 4x4 blocks matching FFmpeg's `vf_ssim`,
+//     with C1 = (0.01 * 255)^2 and C2 = (0.03 * 255)^2).
+//   - Per-frame cryptographic hashes via `std.hash.blake3` and `std.crypto.md5`.
+//   - Optional amplified RGB diff heatmap PNG generation (`--diff-out`).
+//   - Exact FFmpeg version-2 `framemd5` formatter and raw-frame API hooks so multi-frame
+//     demux/decode pipelines can plug straight into these helpers.
+
+pub const MAX_ABS_DIFF_GAIN: u32 = 4u32
+const MAX_PIXEL_VAL_SQ: f64 = 65025.0 // 255.0 * 255.0
+const SSIM_C1: f64 = 6.5025           // (0.01 * 255.0)^2
+const SSIM_C2: f64 = 58.5225          // (0.03 * 255.0)^2
+
+pub struct PsnrStats {
+    pub mse_r: f64,
+    pub mse_g: f64,
+    pub mse_b: f64,
+    pub mse_rgb: f64,
+    pub mse_y: f64,
+    pub psnr_r: f64,
+    pub psnr_g: f64,
+    pub psnr_b: f64,
+    pub psnr_rgb: f64,
+    pub psnr_y: f64,
+}
+
+@derive(Copy)
+pub struct SsimStats {
+    pub ssim_r: f64,
+    pub ssim_g: f64,
+    pub ssim_b: f64,
+    pub ssim_all: f64,
+    pub ssim_y: f64,
+}
+
+@derive(Copy)
+pub struct Block4Sums {
+    pub s1: u64,
+    pub s2: u64,
+    pub ss: u64,
+    pub s12: u64,
+}
+
+pub struct CompareReport {
+    pub width: u32,
+    pub height: u32,
+    pub identical: bool,
+    pub max_abs_diff: u32,
+    pub mean_abs_diff: f64,
+    pub mse: f64,
+    pub psnr_r: f64,
+    pub psnr_g: f64,
+    pub psnr_b: f64,
+    pub psnr_rgb: f64,
+    pub psnr_y: f64,
+    pub ssim_r: f64,
+    pub ssim_g: f64,
+    pub ssim_b: f64,
+    pub ssim_all: f64,
+    pub ssim_y: f64,
+    pub blake3_a: str,
+    pub blake3_b: str,
+}
+
+pub struct FrameHashReport {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub size: u64,
+    pub md5: str,
+    pub blake3: str,
+}
+
+// ---------- Numeric & formatting helpers ----------
+
+pub fn psnr_from_mse(mse: f64) -> f64 {
+    if mse <= 0.0 {
+        std.f64.INFINITY
+    } else {
+        10.0 * std.f64.log10(MAX_PIXEL_VAL_SQ / mse)
+    }
+}
+
+pub fn ssim_to_db(ssim: f64) -> f64 {
+    let d = 1.0 - ssim
+    if d <= 0.0 {
+        std.f64.INFINITY
+    } else {
+        -10.0 * std.f64.log10(d)
+    }
+}
+
+priv fn bt709_y_f64(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()
+}
+
+priv fn bt709_y_u8(r: u8, g: u8, b: u8) -> u8 {
+    let y = bt709_y_f64(r, g, b) + 0.5
+    if y <= 0.0 {
+        0u8
+    } else if y >= 255.0 {
+        255u8
+    } else {
+        y.to_u8()
+    }
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b {
+        (a - b).to_u32()
+    } else {
+        (b - a).to_u32()
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    let s = "$v"
+    out.push_str(s)
+}
+
+/// Format an `f64` with exactly 6 fractional digits (`inf`, `-inf`, `nan` for non-finite).
+pub fn fmt_fixed6(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "nan"
+    }
+    if std.f64.is_infinite(v) {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scale = 1000000.0
+    let scaled = (mag * scale + 0.5).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8) // '-'
+    }
+    push_u64_dec(mut out, whole)
+    out.push_byte(46u8) // '.'
+    // Zero-pad 6 fractional digits.
+    let div: u64 = 100000u64
+    while div > 0u64 {
+        let d = ((frac / div) % 10u64).to_u8()
+        out.push_byte(48u8 + d)
+        div = div / 10u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Format an `f64` as a valid JSON value (quotes `"inf"` / `"-inf"` / `"nan"`).
+pub fn fmt_fixed6_json(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        let s = fmt_fixed6(v)
+        return "\"$s\""
+    }
+    fmt_fixed6(v)
+}
+
+priv fn push_right_aligned_i64(mut out: str, val: i64, width: u64) {
+    let s = "$val"
+    if s.len() < width {
+        let pad = width - s.len()
+        let p: u64 = 0u64
+        while p < pad {
+            out.push(" ")
+            p = p + 1u64
+        }
+    }
+    out.push(s)
+}
+
+priv fn push_right_aligned_u64(mut out: str, val: u64, width: u64) {
+    let s = "$val"
+    if s.len() < width {
+        let pad = width - s.len()
+        let p: u64 = 0u64
+        while p < pad {
+            out.push(" ")
+            p = p + 1u64
+        }
+    }
+    out.push(s)
+}
+
+// ---------- Cryptographic per-frame hashes ----------
+
+/// Compute BLAKE3-256 digest of a raw frame buffer (RGB8 / RGBA8 / planar YUV).
+pub fn frame_blake3(data: [u8]) -> [u8; 32] {
+    std.hash.blake3(data)
+}
+
+/// Compute lowercase hex BLAKE3-256 digest of a raw frame buffer.
+pub fn frame_blake3_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(data))
+}
+
+/// Compute MD5 digest of a raw frame buffer (RGB8 / RGBA8 / planar YUV).
+pub fn frame_md5(data: [u8]) -> [u8; 16] {
+    std.crypto.md5(data)
+}
+
+/// Compute lowercase hex MD5 digest of a raw frame buffer.
+pub fn frame_md5_hex(data: [u8]) -> str {
+    let d = std.crypto.md5(data)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b = d[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------- PSNR ----------
+
+/// Compute per-channel R/G/B, overall RGB, and BT.709 Y-luma MSE + PSNR between two same-size images.
+pub fn compute_psnr_rgb(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<PsnrStats> {
+    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    let count = a.width.to_u64() * a.height.to_u64()
+    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+        return .None
+    }
+
+    let sse_r: u64 = 0u64
+    let sse_g: u64 = 0u64
+    let sse_b: u64 = 0u64
+    let sse_y: f64 = 0.0
+
+    let i: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while i < count {
+        let ra = a.pixels[ia]
+        let ga = a.pixels[ia + 1u64]
+        let ba = a.pixels[ia + 2u64]
+        let rb = b.pixels[ib]
+        let gb = b.pixels[ib + 1u64]
+        let bb = b.pixels[ib + 2u64]
+
+        let dr = abs_diff_u8(ra, rb).to_u64()
+        let dg = abs_diff_u8(ga, gb).to_u64()
+        let db = abs_diff_u8(ba, bb).to_u64()
+        sse_r = sse_r + dr * dr
+        sse_g = sse_g + dg * dg
+        sse_b = sse_b + db * db
+
+        if dr != 0u64 || dg != 0u64 || db != 0u64 {
+            let dy = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+            sse_y = sse_y + dy * dy
+        }
+
+        i = i + 1u64
+        ia = ia + ch_a
+        ib = ib + ch_b
+    }
+
+    let cf = count.to_f64()
+    let mse_r = sse_r.to_f64() / cf
+    let mse_g = sse_g.to_f64() / cf
+    let mse_b = sse_b.to_f64() / cf
+    let mse_rgb = (sse_r + sse_g + sse_b).to_f64() / (cf * 3.0)
+    let mse_y = sse_y / cf
+
+    .Some(PsnrStats {
+        mse_r,
+        mse_g,
+        mse_b,
+        mse_rgb,
+        mse_y,
+        psnr_r: psnr_from_mse(mse_r),
+        psnr_g: psnr_from_mse(mse_g),
+        psnr_b: psnr_from_mse(mse_b),
+        psnr_rgb: psnr_from_mse(mse_rgb),
+        psnr_y: psnr_from_mse(mse_y),
+    })
+}
+
+/// Compute BT.709 Y-luma PSNR between two same-size images (`inf` when identical).
+pub fn compute_psnr_y(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<f64> {
+    if compute_psnr_rgb(a, b) is .Some(st) {
+        .Some(st.psnr_y)
+    } else {
+        .None
+    }
+}
+
+// ---------- Windowed SSIM ----------
+
+priv fn ssim_end_window(s1: u64, s2: u64, ss: u64, s12: u64, n_px: f64) -> f64 {
+    let f1 = s1.to_f64()
+    let f2 = s2.to_f64()
+    let fss = ss.to_f64()
+    let f12 = s12.to_f64()
+    let n2 = n_px * n_px
+    let c1 = n2 * SSIM_C1
+    let c2 = n2 * SSIM_C2
+    let vars = n_px * fss - f1 * f1 - f2 * f2
+    let covar = n_px * f12 - f1 * f2
+    let num = (2.0 * f1 * f2 + c1) * (2.0 * covar + c2)
+    let den = (f1 * f1 + f2 * f2 + c1) * (vars + c2)
+    if den <= 0.0 {
+        return 1.0
+    }
+    let val = num / den
+    if val < 0.0 {
+        0.0
+    } else if val > 1.0 {
+        1.0
+    } else {
+        val
+    }
+}
+
+/// Compute Wang-Bovik 8x8 windowed SSIM on a single 8-bit plane.
+/// Uses stride-4 pre-summed 4x4 sub-blocks combined into 8x8 windows (matching FFmpeg's `vf_ssim`).
+/// For planes smaller than 8x8, evaluates a single window covering the entire plane.
+pub fn compute_ssim_plane(a: [u8], b: [u8], width: u32, height: u32) -> f64 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 {
+        return 1.0
+    }
+    let total = w * h
+    if a.len() < total || b.len() < total {
+        return 0.0
+    }
+
+    if w < 8u64 || h < 8u64 {
+        let s1: u64 = 0u64
+        let s2: u64 = 0u64
+        let ss: u64 = 0u64
+        let s12: u64 = 0u64
+        let i: u64 = 0u64
+        while i < total {
+            let x = a[i].to_u64()
+            let y = b[i].to_u64()
+            s1 = s1 + x
+            s2 = s2 + y
+            ss = ss + x * x + y * y
+            s12 = s12 + x * y
+            i = i + 1u64
+        }
+        return ssim_end_window(s1, s2, ss, s12, total.to_f64())
+    }
+
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let prev: Vec<Block4Sums> = Vec.with_capacity(bw)
+    let curr: Vec<Block4Sums> = Vec.with_capacity(bw)
+    let init_k: u64 = 0u64
+    while init_k < bw {
+        prev.push(Block4Sums { s1: 0u64, s2: 0u64, ss: 0u64, s12: 0u64 })
+        curr.push(Block4Sums { s1: 0u64, s2: 0u64, ss: 0u64, s12: 0u64 })
+        init_k = init_k + 1u64
+    }
+
+    let mssim: f64 = 0.0
+    let win_count: u64 = 0u64
+    let by: u64 = 0u64
+    while by < bh {
+        let row_y0 = by * 4u64
+        let bx: u64 = 0u64
+        while bx < bw {
+            let col_x0 = bx * 4u64
+            let s1: u64 = 0u64
+            let s2: u64 = 0u64
+            let ss: u64 = 0u64
+            let s12: u64 = 0u64
+            let dy: u64 = 0u64
+            while dy < 4u64 {
+                let row_off = (row_y0 + dy) * w + col_x0
+                let dx: u64 = 0u64
+                while dx < 4u64 {
+                    let x = a[row_off + dx].to_u64()
+                    let y = b[row_off + dx].to_u64()
+                    s1 = s1 + x
+                    s2 = s2 + y
+                    ss = ss + x * x + y * y
+                    s12 = s12 + x * y
+                    dx = dx + 1u64
+                }
+                dy = dy + 1u64
+            }
+            curr[bx] = Block4Sums { s1, s2, ss, s12 }
+            bx = bx + 1u64
+        }
+
+        if by > 0u64 {
+            let wx: u64 = 0u64
+            while wx + 1u64 < bw {
+                let b00 = prev[wx]
+                let b01 = prev[wx + 1u64]
+                let b10 = curr[wx]
+                let b11 = curr[wx + 1u64]
+                let s1 = b00.s1 + b01.s1 + b10.s1 + b11.s1
+                let s2 = b00.s2 + b01.s2 + b10.s2 + b11.s2
+                let ss = b00.ss + b01.ss + b10.ss + b11.ss
+                let s12 = b00.s12 + b01.s12 + b10.s12 + b11.s12
+                mssim = mssim + ssim_end_window(s1, s2, ss, s12, 64.0)
+                win_count = win_count + 1u64
+                wx = wx + 1u64
+            }
+        }
+
+        let swap_i: u64 = 0u64
+        while swap_i < bw {
+            prev[swap_i] = curr[swap_i]
+            swap_i = swap_i + 1u64
+        }
+        by = by + 1u64
+    }
+
+    if win_count == 0u64 {
+        1.0
+    } else {
+        mssim / win_count.to_f64()
+    }
+}
+
+/// Compute BT.709 Y-luma SSIM in `[0.0, 1.0]` between two same-size images.
+pub fn compute_ssim_y(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<f64> {
+    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    let count = a.width.to_u64() * a.height.to_u64()
+    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+        return .None
+    }
+    let ya: Vec<u8> = Vec.with_capacity(count)
+    let yb: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while i < count {
+        ya.push(bt709_y_u8(a.pixels[ia], a.pixels[ia + 1u64], a.pixels[ia + 2u64]))
+        yb.push(bt709_y_u8(b.pixels[ib], b.pixels[ib + 1u64], b.pixels[ib + 2u64]))
+        i = i + 1u64
+        ia = ia + ch_a
+        ib = ib + ch_b
+    }
+    .Some(compute_ssim_plane(ya.view_of(), yb.view_of(), a.width, a.height))
+}
+
+/// Compute per-channel R/G/B, overall average, and BT.709 Y-luma SSIM.
+pub fn compute_ssim_rgb(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<SsimStats> {
+    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    let count = a.width.to_u64() * a.height.to_u64()
+    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+        return .None
+    }
+
+    let ra_p: Vec<u8> = Vec.with_capacity(count)
+    let ga_p: Vec<u8> = Vec.with_capacity(count)
+    let ba_p: Vec<u8> = Vec.with_capacity(count)
+    let ya_p: Vec<u8> = Vec.with_capacity(count)
+    let rb_p: Vec<u8> = Vec.with_capacity(count)
+    let gb_p: Vec<u8> = Vec.with_capacity(count)
+    let bb_p: Vec<u8> = Vec.with_capacity(count)
+    let yb_p: Vec<u8> = Vec.with_capacity(count)
+
+    let i: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while i < count {
+        let ra = a.pixels[ia]
+        let ga = a.pixels[ia + 1u64]
+        let ba = a.pixels[ia + 2u64]
+        let rb = b.pixels[ib]
+        let gb = b.pixels[ib + 1u64]
+        let bb = b.pixels[ib + 2u64]
+        ra_p.push(ra)
+        ga_p.push(ga)
+        ba_p.push(ba)
+        ya_p.push(bt709_y_u8(ra, ga, ba))
+        rb_p.push(rb)
+        gb_p.push(gb)
+        bb_p.push(bb)
+        yb_p.push(bt709_y_u8(rb, gb, bb))
+        i = i + 1u64
+        ia = ia + ch_a
+        ib = ib + ch_b
+    }
+
+    let ssim_r = compute_ssim_plane(ra_p.view_of(), rb_p.view_of(), a.width, a.height)
+    let ssim_g = compute_ssim_plane(ga_p.view_of(), gb_p.view_of(), a.width, a.height)
+    let ssim_b = compute_ssim_plane(ba_p.view_of(), bb_p.view_of(), a.width, a.height)
+    let ssim_y = compute_ssim_plane(ya_p.view_of(), yb_p.view_of(), a.width, a.height)
+    let ssim_all = (ssim_r + ssim_g + ssim_b) / 3.0
+
+    .Some(SsimStats { ssim_r, ssim_g, ssim_b, ssim_all, ssim_y })
+}
+
+// ---------- Diff heatmap ----------
+
+/// Build an RGB8 diff heatmap amplifying per-channel absolute differences by `gain`.
+/// Identical pixels produce black (0, 0, 0); any non-zero delta produces a visible pixel.
+pub fn build_diff_heatmap(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+    gain: u32,
+) -> Option<ffmpeg_blood.image_sheet.Image> {
+    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    let count = a.width.to_u64() * a.height.to_u64()
+    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+        return .None
+    }
+    let eff_gain = if gain == 0u32 { 1u32 } else { gain }
+    let out: Vec<u8> = Vec.with_capacity(count * 3u64)
+    let i: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while i < count {
+        let dr = abs_diff_u8(a.pixels[ia], b.pixels[ib]) * eff_gain
+        let dg = abs_diff_u8(a.pixels[ia + 1u64], b.pixels[ib + 1u64]) * eff_gain
+        let db = abs_diff_u8(a.pixels[ia + 2u64], b.pixels[ib + 2u64]) * eff_gain
+        out.push(if dr > 255u32 { 255u8 } else { dr.to_u8() })
+        out.push(if dg > 255u32 { 255u8 } else { dg.to_u8() })
+        out.push(if db > 255u32 { 255u8 } else { db.to_u8() })
+        i = i + 1u64
+        ia = ia + ch_a
+        ib = ib + ch_b
+    }
+    .Some(ffmpeg_blood.image_sheet.Image {
+        width: a.width,
+        height: a.height,
+        has_alpha: false,
+        pixels: out,
+    })
+}
+
+// ---------- High-level comparison & hashing API ----------
+
+/// Compare two decoded same-size images and compute all diff, PSNR, SSIM, and BLAKE3 metrics.
+pub fn compare_images(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<CompareReport> {
+    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    let count = a.width.to_u64() * a.height.to_u64()
+    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+        return .None
+    }
+
+    let max_abs: u32 = 0u32
+    let sum_abs: u64 = 0u64
+    let sse_r: u64 = 0u64
+    let sse_g: u64 = 0u64
+    let sse_b: u64 = 0u64
+    let sse_y: f64 = 0.0
+
+    let ra_p: Vec<u8> = Vec.with_capacity(count)
+    let ga_p: Vec<u8> = Vec.with_capacity(count)
+    let ba_p: Vec<u8> = Vec.with_capacity(count)
+    let ya_p: Vec<u8> = Vec.with_capacity(count)
+    let rb_p: Vec<u8> = Vec.with_capacity(count)
+    let gb_p: Vec<u8> = Vec.with_capacity(count)
+    let bb_p: Vec<u8> = Vec.with_capacity(count)
+    let yb_p: Vec<u8> = Vec.with_capacity(count)
+
+    let i: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while i < count {
+        let ra = a.pixels[ia]
+        let ga = a.pixels[ia + 1u64]
+        let ba = a.pixels[ia + 2u64]
+        let rb = b.pixels[ib]
+        let gb = b.pixels[ib + 1u64]
+        let bb = b.pixels[ib + 2u64]
+
+        ra_p.push(ra)
+        ga_p.push(ga)
+        ba_p.push(ba)
+        ya_p.push(bt709_y_u8(ra, ga, ba))
+        rb_p.push(rb)
+        gb_p.push(gb)
+        bb_p.push(bb)
+        yb_p.push(bt709_y_u8(rb, gb, bb))
+
+        let dr = abs_diff_u8(ra, rb)
+        let dg = abs_diff_u8(ga, gb)
+        let db = abs_diff_u8(ba, bb)
+        if dr > max_abs { max_abs = dr }
+        if dg > max_abs { max_abs = dg }
+        if db > max_abs { max_abs = db }
+        sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+
+        let dr64 = dr.to_u64()
+        let dg64 = dg.to_u64()
+        let db64 = db.to_u64()
+        sse_r = sse_r + dr64 * dr64
+        sse_g = sse_g + dg64 * dg64
+        sse_b = sse_b + db64 * db64
+        if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
+            let dy = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+            sse_y = sse_y + dy * dy
+        }
+
+        i = i + 1u64
+        ia = ia + ch_a
+        ib = ib + ch_b
+    }
+
+    let cf = count.to_f64()
+    let mean_abs = sum_abs.to_f64() / (cf * 3.0)
+    let mse_r = sse_r.to_f64() / cf
+    let mse_g = sse_g.to_f64() / cf
+    let mse_b = sse_b.to_f64() / cf
+    let mse = (sse_r + sse_g + sse_b).to_f64() / (cf * 3.0)
+    let mse_y = sse_y / cf
+
+    let ssim_r = compute_ssim_plane(ra_p.view_of(), rb_p.view_of(), a.width, a.height)
+    let ssim_g = compute_ssim_plane(ga_p.view_of(), gb_p.view_of(), a.width, a.height)
+    let ssim_b = compute_ssim_plane(ba_p.view_of(), bb_p.view_of(), a.width, a.height)
+    let ssim_y = compute_ssim_plane(ya_p.view_of(), yb_p.view_of(), a.width, a.height)
+    let ssim_all = (ssim_r + ssim_g + ssim_b) / 3.0
+
+    let blake3_a = frame_blake3_hex(a.pixels.view_of())
+    let blake3_b = frame_blake3_hex(b.pixels.view_of())
+
+    .Some(CompareReport {
+        width: a.width,
+        height: a.height,
+        identical: max_abs == 0u32,
+        max_abs_diff: max_abs,
+        mean_abs_diff: mean_abs,
+        mse,
+        psnr_r: psnr_from_mse(mse_r),
+        psnr_g: psnr_from_mse(mse_g),
+        psnr_b: psnr_from_mse(mse_b),
+        psnr_rgb: psnr_from_mse(mse),
+        psnr_y: psnr_from_mse(mse_y),
+        ssim_r,
+        ssim_g,
+        ssim_b,
+        ssim_all,
+        ssim_y,
+        blake3_a,
+        blake3_b,
+    })
+}
+
+/// Compare two raw packed RGB8 frame buffers (reusable hook for multi-frame video comparison).
+pub fn compare_raw_rgb_frame(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+) -> Option<CompareReport> {
+    let expected = width.to_u64() * height.to_u64() * 3u64
+    if a.len() < expected || b.len() < expected {
+        return .None
+    }
+    let px_a: Vec<u8> = Vec.with_capacity(expected)
+    let px_b: Vec<u8> = Vec.with_capacity(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        px_a.push(a[i])
+        px_b.push(b[i])
+        i = i + 1u64
+    }
+    let img_a = ffmpeg_blood.image_sheet.Image { width, height, has_alpha: false, pixels: px_a }
+    let img_b = ffmpeg_blood.image_sheet.Image { width, height, has_alpha: false, pixels: px_b }
+    compare_images(img_a, img_b)
+}
+
+/// Compute MD5 + BLAKE3 hashes for a decoded image.
+pub fn hash_image(img: ffmpeg_blood.image_sheet.Image) -> FrameHashReport {
+    let ch = ffmpeg_blood.image_sheet.image_channels(img).to_u32()
+    let sz = img.pixels.len()
+    let md5 = frame_md5_hex(img.pixels.view_of())
+    let blake3 = frame_blake3_hex(img.pixels.view_of())
+    FrameHashReport {
+        width: img.width,
+        height: img.height,
+        channels: ch,
+        size: sz,
+        md5,
+        blake3,
+    }
+}
+
+// ---------- Formatters (JSON, text, FFmpeg psnr/ssim/framemd5) ----------
+
+pub fn format_compare_json(r: CompareReport) -> str {
+    let mean_s = fmt_fixed6(r.mean_abs_diff)
+    let mse_s = fmt_fixed6(r.mse)
+    let psnr_rgb_s = fmt_fixed6_json(r.psnr_rgb)
+    let psnr_y_s = fmt_fixed6_json(r.psnr_y)
+    let ssim_y_s = fmt_fixed6(r.ssim_y)
+    "{\"width\":${r.width},\"height\":${r.height},\"identical\":${r.identical},\"max_abs_diff\":${r.max_abs_diff},\"mean_abs_diff\":$mean_s,\"mse\":$mse_s,\"psnr_rgb\":$psnr_rgb_s,\"psnr_y\":$psnr_y_s,\"ssim_y\":$ssim_y_s,\"blake3_a\":\"${r.blake3_a}\",\"blake3_b\":\"${r.blake3_b}\"}\n"
+}
+
+pub fn format_compare_text(r: CompareReport) -> str {
+    let mean_s = fmt_fixed6(r.mean_abs_diff)
+    let mse_s = fmt_fixed6(r.mse)
+    let psnr_rgb_s = fmt_fixed6(r.psnr_rgb)
+    let psnr_y_s = fmt_fixed6(r.psnr_y)
+    let ssim_y_s = fmt_fixed6(r.ssim_y)
+    "width=${r.width} height=${r.height} identical=${r.identical} max_abs_diff=${r.max_abs_diff} mean_abs_diff=$mean_s mse=$mse_s psnr_rgb=$psnr_rgb_s psnr_y=$psnr_y_s ssim_y=$ssim_y_s blake3_a=${r.blake3_a} blake3_b=${r.blake3_b}\n"
+}
+
+pub fn format_framehash_json(r: FrameHashReport) -> str {
+    "{\"width\":${r.width},\"height\":${r.height},\"channels\":${r.channels},\"size\":${r.size},\"md5\":\"${r.md5}\",\"blake3\":\"${r.blake3}\"}\n"
+}
+
+pub fn format_framehash_text(r: FrameHashReport) -> str {
+    "md5=${r.md5} blake3=${r.blake3} width=${r.width} height=${r.height} channels=${r.channels} size=${r.size}\n"
+}
+
+pub fn format_ffmpeg_psnr_line(st: PsnrStats) -> str {
+    let rs = fmt_fixed6(st.psnr_r)
+    let gs = fmt_fixed6(st.psnr_g)
+    let bs = fmt_fixed6(st.psnr_b)
+    let av = fmt_fixed6(st.psnr_rgb)
+    "[Parsed_psnr_0 @ 0x0] PSNR r:$rs g:$gs b:$bs average:$av min:$av max:$av\n"
+}
+
+pub fn format_ffmpeg_ssim_line(st: SsimStats) -> str {
+    let rs = fmt_fixed6(st.ssim_r)
+    let rd = fmt_fixed6(ssim_to_db(st.ssim_r))
+    let gs = fmt_fixed6(st.ssim_g)
+    let gd = fmt_fixed6(ssim_to_db(st.ssim_g))
+    let bs = fmt_fixed6(st.ssim_b)
+    let bd = fmt_fixed6(ssim_to_db(st.ssim_b))
+    let als = fmt_fixed6(st.ssim_all)
+    let ald = fmt_fixed6(ssim_to_db(st.ssim_all))
+    "[Parsed_ssim_0 @ 0x0] SSIM R:$rs ($rd) G:$gs ($gd) B:$bs ($bd) All:$als ($ald)\n"
+}
+
+/// Format FFmpeg version-2 `framemd5` header block for a single video stream.
+pub fn format_framemd5_header(width: u32, height: u32, tb_num: u32, tb_den: u32) -> str {
+    let out = "#format: frame checksums\n"
+    out.push("#version: 2\n")
+    out.push("#hash: MD5\n")
+    out.push("#software: ffmpeg-blood 0.1.0\n")
+    out.push("#tb 0: $tb_num/$tb_den\n")
+    out.push("#media_type 0: video\n")
+    out.push("#codec_id 0: rawvideo\n")
+    out.push("#dimensions 0: ${width}x${height}\n")
+    out.push("#sar 0: 0/1\n")
+    out.push("#stream#, dts,        pts, duration,     size, hash\n")
+    out
+}
+
+/// Format one FFmpeg version-2 `framemd5` record line for a raw frame payload.
+pub fn format_framemd5_line(stream_idx: u32, dts: i64, pts: i64, duration: u64, raw_frame: [u8]) -> str {
+    let md5 = frame_md5_hex(raw_frame)
+    let out = "$stream_idx, "
+    push_right_aligned_i64(mut out, dts, 10u64)
+    out.push(", ")
+    push_right_aligned_i64(mut out, pts, 10u64)
+    out.push(", ")
+    push_right_aligned_u64(mut out, duration, 8u64)
+    out.push(", ")
+    push_right_aligned_u64(mut out, raw_frame.len(), 8u64)
+    out.push(", $md5\n")
+    out
+}
+
+/// Format a complete single-frame FFmpeg version-2 `framemd5` document.
+pub fn format_framemd5_single(img: ffmpeg_blood.image_sheet.Image) -> str {
+    let out = format_framemd5_header(img.width, img.height, 1u32, 25u32)
+    out.push(format_framemd5_line(0u32, 0i64, 0i64, 1u64, img.pixels.view_of()))
+    out
+}
+
+// ---------- File & CLI runners ----------
+
+/// Check whether a PNG file is non-interlaced 8-bit RGB (color_type=2) or RGBA (color_type=6)
+/// with no tRNS chunk before IDAT, ensuring 100% bit-exact parity with FFmpeg's `framemd5`.
+priv fn is_exact_rgb_or_rgba_png(data: [u8]) -> bool {
+    if data.len() < 33u64 {
+        return false
+    }
+    let sig_ok = data[0u64] == 137u8
+        && data[1u64] == 80u8
+        && data[2u64] == 78u8
+        && data[3u64] == 71u8
+        && data[4u64] == 13u8
+        && data[5u64] == 10u8
+        && data[6u64] == 26u8
+        && data[7u64] == 10u8
+    if !sig_ok {
+        return false
+    }
+    let bit_depth = data[24u64]
+    let color_type = data[25u64]
+    let compression = data[26u64]
+    let filter_method = data[27u64]
+    let interlace = data[28u64]
+    if bit_depth != 8u8 || (color_type != 2u8 && color_type != 6u8) {
+        return false
+    }
+    if compression != 0u8 || filter_method != 0u8 || interlace != 0u8 {
+        return false
+    }
+    // Reject if a tRNS chunk appears before IDAT.
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let clen = ((data[pos].to_u32()) << 24u32)
+            | ((data[pos + 1u64].to_u32()) << 16u32)
+            | ((data[pos + 2u64].to_u32()) << 8u32)
+            | (data[pos + 3u64].to_u32())
+        let tag_at = pos + 4u64
+        if data[tag_at] == 116u8 && data[tag_at + 1u64] == 82u8 && data[tag_at + 2u64] == 78u8 && data[tag_at + 3u64] == 83u8 {
+            return false
+        }
+        if data[tag_at] == 73u8 && data[tag_at + 1u64] == 68u8 && data[tag_at + 2u64] == 65u8 && data[tag_at + 3u64] == 84u8 {
+            return true
+        }
+        let next = pos + 12u64 + clen.to_u64()
+        if next <= pos {
+            return false
+        }
+        pos = next
+    }
+    false
+}
+
+/// Run intercepted `ffmpeg -i a.png -i b.png -lavfi psnr -f null -`.
+/// Returns `false` on unsupported input, non-RGB PNG, or dimension mismatch for clean fallback.
+pub fn run_ffmpeg_psnr(input_a: str, input_b: str, emit_info: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ba_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(input_a, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let bb_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(input_b, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(ba) = ba_opt else { return false }
+    let .Some(bb) = bb_opt else { return false }
+    let va = ba.view_of()
+    let vb = bb.view_of()
+    if !is_exact_rgb_or_rgba_png(va) || !is_exact_rgb_or_rgba_png(vb) {
+        return false
+    }
+    let .Some(img_a) = ffmpeg_blood.image_sheet.decode_png(va) else { return false }
+    let .Some(img_b) = ffmpeg_blood.image_sheet.decode_png(vb) else { return false }
+    if img_a.has_alpha != img_b.has_alpha {
+        return false
+    }
+    let .Some(st) = compute_psnr_rgb(img_a, img_b) else { return false }
+    if !emit_info {
+        return true
+    }
+    let line = format_ffmpeg_psnr_line(st)
+    try {
+        std.sys.Stdio.write_err_bytes(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Run intercepted `ffmpeg -i a.png -i b.png -lavfi ssim -f null -`.
+/// Returns `false` on unsupported input, non-RGB PNG, or dimension mismatch for clean fallback.
+pub fn run_ffmpeg_ssim(input_a: str, input_b: str, emit_info: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ba_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(input_a, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let bb_opt: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(input_b, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(ba) = ba_opt else { return false }
+    let .Some(bb) = bb_opt else { return false }
+    let va = ba.view_of()
+    let vb = bb.view_of()
+    if !is_exact_rgb_or_rgba_png(va) || !is_exact_rgb_or_rgba_png(vb) {
+        return false
+    }
+    let .Some(img_a) = ffmpeg_blood.image_sheet.decode_png(va) else { return false }
+    let .Some(img_b) = ffmpeg_blood.image_sheet.decode_png(vb) else { return false }
+    if img_a.has_alpha != img_b.has_alpha {
+        return false
+    }
+    let .Some(st) = compute_ssim_rgb(img_a, img_b) else { return false }
+    if !emit_info {
+        return true
+    }
+    let line = format_ffmpeg_ssim_line(st)
+    try {
+        std.sys.Stdio.write_err_bytes(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Run intercepted `ffmpeg -i a.png -f framemd5 -`.
+/// Returns `false` for non-RGB/RGBA/interlaced/unsupported PNGs so upstream `ffmpeg` handles them.
+pub fn run_ffmpeg_framemd5(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes_res: Option<std.bytes.Bytes> = try {
+        Option.Some(std.sys.Fs.read_regular_bounded(input, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(b) = bytes_res else { return false }
+    let view = b.view_of()
+    if !is_exact_rgb_or_rgba_png(view) {
+        return false
+    }
+    let .Some(img) = ffmpeg_blood.image_sheet.decode_png(view) else { return false }
+    let doc = format_framemd5_single(img)
+    try {
+        std.sys.Stdio.write_out(doc)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Execute `ffmpeg-blood --compare <a> <b> [--json] [--diff-out <diff.png>]`.
+pub fn run_compare_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let as_json = false
+    let diff_out: Option<str> = .None
+    let paths: Vec<str> = []
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a == "--diff-out" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: --diff-out requires an output path")
+                return 1i32
+            }
+            diff_out = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a.starts_with("--diff-out=") {
+            let p = a[11u64..a.len()].clone()
+            if p.is_empty() {
+                std.sys.Stdio.eprintln("error: --diff-out requires an output path")
+                return 1i32
+            }
+            diff_out = .Some(p)
+            i = i + 1u64
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag for --compare: $a")
+            return 1i32
+        } else {
+            paths.push(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    if paths.len() != 2u64 {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood --compare <a.png|.jpg> <b.png|.jpg> [--json] [--diff-out <diff.png>]")
+        return 1i32
+    }
+
+    let path_a = paths[0u64]
+    let path_b = paths[1u64]
+    let .Some(img_a) = ffmpeg_blood.image_sheet.read_image_file(path_a) else {
+        std.sys.Stdio.eprintln("error: failed to decode image: $path_a")
+        return 1i32
+    }
+    let .Some(img_b) = ffmpeg_blood.image_sheet.read_image_file(path_b) else {
+        std.sys.Stdio.eprintln("error: failed to decode image: $path_b")
+        return 1i32
+    }
+    if img_a.width != img_b.width || img_a.height != img_b.height {
+        std.sys.Stdio.eprintln("error: image dimension mismatch: ${img_a.width}x${img_a.height} != ${img_b.width}x${img_b.height}")
+        return 1i32
+    }
+
+    if diff_out is .Some(dp) {
+        let .Some(hm) = build_diff_heatmap(img_a, img_b, MAX_ABS_DIFF_GAIN) else {
+            std.sys.Stdio.eprintln("error: failed to generate diff heatmap")
+            return 1i32
+        }
+        if !ffmpeg_blood.image_sheet.write_image_file(dp, hm, true, .None) {
+            std.sys.Stdio.eprintln("error: failed to write diff heatmap: $dp")
+            return 1i32
+        }
+    }
+
+    let .Some(rep) = compare_images(img_a, img_b) else {
+        std.sys.Stdio.eprintln("error: failed to compare images")
+        return 1i32
+    }
+
+    let out = if as_json {
+        format_compare_json(rep)
+    } else {
+        format_compare_text(rep)
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+/// Execute `ffmpeg-blood --framehash <file.png|.jpg> [--json]`.
+pub fn run_framehash_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let as_json = false
+    let paths: Vec<str> = []
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i = i + 1u64
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag for --framehash: $a")
+            return 1i32
+        } else {
+            paths.push(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    if paths.len() != 1u64 {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood --framehash <file.png|.jpg> [--json]")
+        return 1i32
+    }
+
+    let path = paths[0u64]
+    let .Some(img) = ffmpeg_blood.image_sheet.read_image_file(path) else {
+        std.sys.Stdio.eprintln("error: failed to decode image: $path")
+        return 1i32
+    }
+    let rep = hash_image(img)
+    let out = if as_json {
+        format_framehash_json(rep)
+    } else {
+        format_framehash_text(rep)
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
