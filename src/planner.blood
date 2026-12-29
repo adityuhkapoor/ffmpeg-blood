@@ -402,6 +402,22 @@ pub enum ImageOp {
     },
 }
 
+pub enum MetricOp {
+    Psnr {
+        input_a: str,
+        input_b: str,
+        emit_info: bool,
+    },
+    Ssim {
+        input_a: str,
+        input_b: str,
+        emit_info: bool,
+    },
+    FrameMd5 {
+        input: str,
+    },
+}
+
 pub struct Plan {
     pub args: Vec<str>,
     pub rewritten: bool,
@@ -416,6 +432,7 @@ pub struct Plan {
     pub wav_op: Option<WavOp>,
     pub image_op: Option<ImageOp>,
     pub video_frame_op: Option<ffmpeg_blood.video_frames.VideoFrameOp>,
+    pub metric_op: Option<MetricOp>,
     pub fallback_reason: str,
 }
 
@@ -1368,6 +1385,137 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
     })
 }
 
+priv fn loglevel_emits_info(lvl: str) -> bool {
+    let l = to_ascii_lower(lvl.trim())
+    if l == "quiet" || l == "panic" || l == "fatal" || l == "error" || l == "warning" {
+        return false
+    }
+    if l == "-8" || l == "0" || l == "8" || l == "16" || l == "24" {
+        return false
+    }
+    true
+}
+
+priv fn is_null_sink_path(path: str) -> bool {
+    path == "-" || path == "/dev/null" || to_ascii_lower(path) == "nul"
+}
+
+/// Detect pure-Blood image quality metric & frame-hash invocations:
+///   - `[-hide_banner] [-loglevel L] -i a.(png|jpg|jpeg) -i b.(png|jpg|jpeg) (-lavfi|-filter_complex) psnr -f null -`
+///   - `[-hide_banner] [-loglevel L] -i a.(png|jpg|jpeg) -i b.(png|jpg|jpeg) (-lavfi|-filter_complex) ssim -f null -`
+///   - `[-hide_banner] [-loglevel L] -i a.png -f framemd5 -`
+pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
+    let inputs: Vec<str> = []
+    let output: Option<str> = .None
+    let out_fmt: Option<str> = .None
+    let fc_spec: Option<str> = .None
+    let emit_info = true
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" || a == "-stats"
+            || a == "-an" || a == "-sn" || a == "-dn" || a == "-y" || a == "-n" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            emit_info = loglevel_emits_info(orig[i + 1u64])
+            i = i + 2u64
+        } else if (a == "-threads" || a == "-filter_threads" || a == "-filter_complex_threads") && i + 1u64 < orig.len() {
+            let .Some(_) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            i = i + 2u64
+        } else if (a == "-frames:v" || a == "-vframes" || a == "-frames") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "1" {
+                return .None
+            }
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if output.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_native_image_path(p) {
+                return .None
+            }
+            inputs.push(p.clone())
+            i = i + 2u64
+        } else if (a == "-lavfi" || a == "-filter_complex") && i + 1u64 < orig.len() {
+            if fc_spec.is_some() {
+                return .None
+            }
+            fc_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "-f" && i + 1u64 < orig.len() {
+            if inputs.is_empty() || out_fmt.is_some() {
+                return .None
+            }
+            out_fmt = .Some(to_ascii_lower(orig[i + 1u64]))
+            i = i + 2u64
+        } else if a == "-" {
+            if output.is_some() {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let .Some(fmt) = out_fmt else { return .None }
+    let .Some(outp) = output else { return .None }
+
+    if fmt == "framemd5" {
+        if fc_spec.is_some() || inputs.len() != 1u64 {
+            return .None
+        }
+        if outp != "-" && outp != "pipe:1" {
+            return .None
+        }
+        let inp = inputs[0u64]
+        if !to_ascii_lower(inp).ends_with(".png") {
+            return .None
+        }
+        return .Some(MetricOp.FrameMd5 { input: inp.clone() })
+    }
+
+    if fmt == "null" {
+        if inputs.len() != 2u64 || !is_null_sink_path(outp) {
+            return .None
+        }
+        // Restrict intercepted ffmpeg psnr/ssim to PNG pairs so output matches upstream's
+        // exact RGB/gbrp channel layout (`r/g/b` / `R/G/B`). JPEG pairs use yuvj420p in
+        // upstream ffmpeg (`y/u/v`) and remain supported natively via `--compare`.
+        if !to_ascii_lower(inputs[0u64]).ends_with(".png")
+            || !to_ascii_lower(inputs[1u64]).ends_with(".png") {
+            return .None
+        }
+        let .Some(fc) = fc_spec else { return .None }
+        let expr = to_ascii_lower(fc.trim())
+        if expr == "psnr" || expr == "[0:v][1:v]psnr" || expr == "[0][1]psnr" {
+            return .Some(MetricOp.Psnr {
+                input_a: inputs[0u64].clone(),
+                input_b: inputs[1u64].clone(),
+                emit_info,
+            })
+        }
+        if expr == "ssim" || expr == "[0:v][1:v]ssim" || expr == "[0][1]ssim" {
+            return .Some(MetricOp.Ssim {
+                input_a: inputs[0u64].clone(),
+                input_b: inputs[1u64].clone(),
+                emit_info,
+            })
+        }
+    }
+
+    .None
+}
+
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
     let streaming = false
     for a in orig {
@@ -1383,6 +1531,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let wav_op = detect_wav_op(orig)
     let image_op = detect_image_op(orig)
     let video_frame_op = detect_video_frame_op(orig)
+    let metric_op = detect_metric_op(orig)
 
     let input_entries: Vec<InputEntry> = []
     let has_input_threads = false
@@ -1610,6 +1759,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             wav_op,
             image_op,
             video_frame_op,
+            metric_op,
             fallback_reason: "",
         }
     }
@@ -1950,6 +2100,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         wav_op,
         image_op,
         video_frame_op,
+        metric_op,
         fallback_reason,
     }
 }

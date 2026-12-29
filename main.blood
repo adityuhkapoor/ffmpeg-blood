@@ -159,7 +159,7 @@ priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blo
     msg.push("real_ffmpeg: $real_ffmpeg\n")
     msg.push("real_ffprobe: $real_ffprobe\n")
     msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
-    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence) | native-image (PNG/JPEG scale/crop/hstack/vstack/xstack/tile) | native-vt-frame-extract (VideoToolbox MP4/MOV -> PNG/JPEG frame & tile)\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence) | native-image (PNG/JPEG scale/crop/hstack/vstack/xstack/tile) | native-vt-frame-extract (VideoToolbox MP4/MOV -> PNG/JPEG frame & tile) | native-video-metrics (compare/diff/psnr/ssim/framemd5/framehash)\n")
     msg.push("observability: --fallback-stats [--json] [--clear] (alias: --gaps)\n")
     msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1 | FFMPEG_BLOOD_FALLBACK_LOG=<path|0> | FFMPEG_BLOOD_FALLBACK_WARN=1\n")
     std.sys.Stdio.write_out(msg)?
@@ -400,6 +400,14 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
         return run_ffprobe_mode(rest, trace, passthrough, no_fastpath)
     }
 
+    // Native pure-Blood image quality metrics & frame-hash subcommands.
+    if args.len() >= 1u64 && (args[0u64] == "--compare" || args[0u64] == "--diff") {
+        return ffmpeg_blood.video_metrics.run_compare_cmd(args)
+    }
+    if args.len() >= 1u64 && args[0u64] == "--framehash" {
+        return ffmpeg_blood.video_metrics.run_framehash_cmd(args)
+    }
+
     let has_info = false
     for a in args {
         if ffmpeg_blood.planner.is_info_flag(a) {
@@ -568,6 +576,37 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                 )
                 already_logged_fallback = true
             }
+        } else if plan.metric_op is .Some(mop) {
+            let timer = std.time.Timer.start()
+            let metric_label = ""
+            let metric_ok = match mop {
+                ffmpeg_blood.planner.MetricOp.Psnr { input_a, input_b, emit_info } => {
+                    metric_label = "native-metric-psnr"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_psnr(input_a, input_b, emit_info)
+                }
+                ffmpeg_blood.planner.MetricOp.Ssim { input_a, input_b, emit_info } => {
+                    metric_label = "native-metric-ssim"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_ssim(input_a, input_b, emit_info)
+                }
+                ffmpeg_blood.planner.MetricOp.FrameMd5 { input } => {
+                    metric_label = "native-metric-framemd5"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(input)
+                }
+            }
+            if metric_ok {
+                if trace {
+                    let us = timer.elapsed_ns() / 1000u64
+                    std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=$metric_label elapsed_us=$us")
+                }
+                return 0i32
+            }
+            ffmpeg_blood.fallback_ledger.record(
+                "metric-fallback",
+                "${metric_label}_failed",
+                ffmpeg_blood.fallback_ledger.sanitize_summary(args),
+                timer.elapsed_ms(),
+            )
+            already_logged_fallback = true
         }
     }
 

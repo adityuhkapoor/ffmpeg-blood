@@ -593,7 +593,7 @@ priv fn is_png_ext(path: str) -> bool {
     ffmpeg_blood.planner.to_ascii_lower(path).ends_with(".png")
 }
 
-priv fn read_image_file(path: str) -> Option<Image> needs { std.sys.Fs } {
+pub fn read_image_file(path: str) -> Option<Image> needs { std.sys.Fs } {
     let bytes_res: Option<std.bytes.Bytes> = try {
         Option.Some(std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE_BYTES)?)
     } catch {
