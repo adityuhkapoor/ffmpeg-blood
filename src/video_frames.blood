@@ -16,6 +16,7 @@ namespace ffmpeg_blood.video_frames
 pub shareable extern service VtDecode {
     fn available() -> i32 = "fb_vt_available";
     fn open(codec_id: i32, cfg: [u8], width: i32, height: i32) -> u64 = "fb_vt_open";
+    fn open_yuv(codec_id: i32, cfg: [u8], width: i32, height: i32) -> u64 = "fb_vt_open_yuv";
     fn reset_targets(handle: u64) -> i32 = "fb_vt_reset_targets";
     fn add_target(handle: u64, frame_tag: i64) -> i32 = "fb_vt_add_target";
     fn decode_sample(
@@ -27,6 +28,14 @@ pub shareable extern service VtDecode {
         frame_tag: i64,
         keep_frame: i32,
     ) -> i32 = "fb_vt_decode_sample";
+    fn wait_async(handle: u64) -> i32 = "fb_vt_wait_async";
+    fn pop_yuv_frame(
+        handle: u64,
+        target_tag: i64,
+        mut out_w: i32,
+        mut out_h: i32,
+        mut dst: [u8],
+    ) -> i32 = "fb_vt_pop_yuv_frame";
     fn flush(handle: u64) -> i32 = "fb_vt_flush";
     fn get_frame_info(handle: u64, slot_idx: u64, mut out_w: i32, mut out_h: i32) -> i32 = "fb_vt_get_frame_info";
     fn copy_frame(handle: u64, slot_idx: u64, mut dst: [u8]) -> i32 = "fb_vt_copy_frame";
@@ -405,15 +414,15 @@ priv fn clone_image(img: ffmpeg_blood.image_sheet.Image) -> ffmpeg_blood.image_s
     }
 }
 
-priv struct Timeline {
-    pts_us: Vec<i64>,
-    dts_us: Vec<i64>,
-    dur_us: Vec<i64>,
-    pres_order: Vec<u64>,
-    end_us: i64,
+pub struct Timeline {
+    pub pts_us: Vec<i64>,
+    pub dts_us: Vec<i64>,
+    pub dur_us: Vec<i64>,
+    pub pres_order: Vec<u64>,
+    pub end_us: i64,
 }
 
-priv fn build_timeline(track: ffmpeg_blood.mp4_edit.VideoDecodeTrack) -> Timeline {
+pub fn build_timeline(track: ffmpeg_blood.mp4_edit.VideoDecodeTrack) -> Timeline {
     let n = track.samples.len()
     let raw_pts_ticks: Vec<i64> = Vec.with_capacity(n)
     let dts_ticks: Vec<u64> = Vec.with_capacity(n)
@@ -804,4 +813,230 @@ pub fn run_video_frame_op(op: VideoFrameOp) -> bool needs { std.sys.Fs, VtDecode
         return false
     }
     ffmpeg_blood.image_sheet.write_image_file(op.output, final_img, op.overwrite, op.jpeg_qv)
+}
+
+// ---------- Bounded-RAM streaming planar I420 (yuv420p) decoder ----------
+
+pub struct YuvVideoStream {
+    pub track: ffmpeg_blood.mp4_edit.VideoDecodeTrack,
+    pub tl: Timeline,
+    pub handle: u64,
+    pub fd: std.os.Fd,
+    pub sample_buf: std.bytes.Bytes,
+    pub feed_i: u64,
+    pub pres_i: u64,
+    pub flushed: bool,
+    pub width: u32,
+    pub height: u32,
+    pub frame_bytes: u64,
+    pub tb_num: u32,
+    pub tb_den: u32,
+    pub cfr: bool,
+    pub frame_delta: u64,
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0u64 { 1u64 } else { x }
+}
+
+/// Open a streaming planar I420 (yuv420p) VideoToolbox session over an MP4/MOV file.
+/// Returns `.None` on non-Apple platforms, odd dimensions, fragmented MP4, or unsupported codecs.
+pub fn open_yuv_stream(path: str) -> Option<YuvVideoStream> needs { std.sys.Fs, VtDecode } {
+    if !is_available() {
+        return .None
+    }
+    let .Some(track) = ffmpeg_blood.mp4_edit.load_video_decode_track(path) else {
+        return .None
+    }
+    if track.width == 0u32 || track.height == 0u32 || (track.width & 1u32) != 0u32 || (track.height & 1u32) != 0u32 {
+        return .None
+    }
+    let handle = VtDecode.open_yuv(
+        track.codec_id,
+        track.extradata.view_of(),
+        track.width.to_i32(),
+        track.height.to_i32(),
+    )
+    if handle == 0u64 {
+        return .None
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else {
+        VtDecode.close(handle)
+        return .None
+    }
+
+    let tl = build_timeline(track)
+    let w = track.width
+    let h = track.height
+    let frame_bytes = w.to_u64() * h.to_u64() + 2u64 * ((w / 2u32).to_u64() * (h / 2u32).to_u64())
+
+    // Check constant-delta CFR framing so framemd5 timebase matches upstream ffmpeg (`1/fps`).
+    let first_delta = track.samples[0u64].delta.to_u64()
+    let cfr = first_delta > 0u64
+    let si: u64 = 1u64
+    while si < track.samples.len() && cfr {
+        if track.samples[si].delta.to_u64() != first_delta {
+            cfr = false
+        }
+        si = si + 1u64
+    }
+    let tb_num: u32 = 1u32
+    let tb_den: u32 = if track.timescale > 0u64 && track.timescale <= 4294967295u64 {
+        track.timescale.to_u32()
+    } else {
+        1000u32
+    }
+    if cfr && track.timescale > 0u64 {
+        let g = gcd_u64(first_delta, track.timescale)
+        let n = first_delta / g
+        let d = track.timescale / g
+        if n > 0u64 && d > 0u64 && n <= 4294967295u64 && d <= 4294967295u64 {
+            tb_num = n.to_u32()
+            tb_den = d.to_u32()
+        }
+    }
+
+    .Some(YuvVideoStream {
+        track,
+        tl,
+        handle,
+        fd,
+        sample_buf: std.bytes.Bytes.new(),
+        feed_i: 0u64,
+        pres_i: 0u64,
+        flushed: false,
+        width: w,
+        height: h,
+        frame_bytes,
+        tb_num,
+        tb_den,
+        cfr,
+        frame_delta: first_delta,
+    })
+}
+
+priv fn feed_one_yuv_sample(mut st: YuvVideoStream) -> bool needs { std.sys.Fs, VtDecode } {
+    let si = st.feed_i
+    if si >= st.track.samples.len() {
+        return true
+    }
+    let samp = st.track.samples[si]
+    st.sample_buf.clear()
+    if samp.size > 0u64 {
+        let got = try {
+            std.sys.Fs.read_at(st.fd, samp.offset, samp.size, mut st.sample_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got != samp.size {
+            return false
+        }
+    }
+    if VtDecode.decode_sample(
+        st.handle,
+        st.sample_buf.view_of(),
+        st.tl.pts_us[si],
+        st.tl.dts_us[si],
+        st.tl.dur_us[si],
+        si.to_i64(),
+        1i32,
+    ) == 0i32 {
+        return false
+    }
+    st.feed_i = si + 1u64
+    true
+}
+
+/// Pop the next presentation-order planar I420 frame into `dst` (must be `>= st.frame_bytes`).
+/// Returns `1` on frame ready, `0` on EOF, `-1` on decode/IO error.
+pub fn yuv_stream_next_frame(mut st: YuvVideoStream, mut dst: [u8]) -> i32 needs { std.sys.Fs, VtDecode } {
+    let n = st.tl.pres_order.len()
+    if st.pres_i >= n {
+        return 0i32
+    }
+    if dst.len() < st.frame_bytes {
+        return -1i32
+    }
+    let want_idx = st.tl.pres_order[st.pres_i]
+    let want_tag = want_idx.to_i64()
+
+    // Keep up to 24 samples in flight ahead on the Media Engine so B-frame reorder
+    // buffers stay filled while overlapping HW decode with CPU metric computation.
+    let target_feed = if st.pres_i + 24u64 > want_idx + 17u64 {
+        st.pres_i + 24u64
+    } else {
+        want_idx + 17u64
+    }
+    while st.feed_i < n && st.feed_i < target_feed {
+        if !feed_one_yuv_sample(mut st) {
+            return -1i32
+        }
+    }
+
+    let fw: i32 = 0i32
+    let fh: i32 = 0i32
+    let tries: u64 = 0u64
+    while tries < 1024u64 {
+        let rc = VtDecode.pop_yuv_frame(st.handle, want_tag, mut fw, mut fh, mut dst)
+        if rc == 1i32 {
+            if fw.to_u32() != st.width || fh.to_u32() != st.height {
+                return -1i32
+            }
+            st.pres_i = st.pres_i + 1u64
+            return 1i32
+        }
+        if rc < 0i32 {
+            return -1i32
+        }
+        if st.feed_i < n {
+            // Drain currently-queued async frames if we already have >= 32 in flight;
+            // otherwise feed one more sample to satisfy deep B-frame reorder depth.
+            if st.feed_i > st.pres_i + 32u64 {
+                if VtDecode.wait_async(st.handle) == 0i32 {
+                    return -1i32
+                }
+                let rc2 = VtDecode.pop_yuv_frame(st.handle, want_tag, mut fw, mut fh, mut dst)
+                if rc2 == 1i32 {
+                    if fw.to_u32() != st.width || fh.to_u32() != st.height {
+                        return -1i32
+                    }
+                    st.pres_i = st.pres_i + 1u64
+                    return 1i32
+                }
+                if rc2 < 0i32 {
+                    return -1i32
+                }
+            }
+            if !feed_one_yuv_sample(mut st) {
+                return -1i32
+            }
+        } else if !st.flushed {
+            if VtDecode.flush(st.handle) == 0i32 {
+                return -1i32
+            }
+            st.flushed = true
+        } else {
+            // Flushed and frame never arrived -> bail cleanly so caller falls back.
+            return -1i32
+        }
+        tries = tries + 1u64
+    }
+    -1i32
+}
+
+pub fn close_yuv_stream(move st: YuvVideoStream) needs { std.sys.Fs, VtDecode } {
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move st.fd)
+    VtDecode.close(st.handle)
 }

@@ -416,6 +416,19 @@ pub enum MetricOp {
     FrameMd5 {
         input: str,
     },
+    PsnrMp4 {
+        input_a: str,
+        input_b: str,
+        emit_info: bool,
+    },
+    SsimMp4 {
+        input_a: str,
+        input_b: str,
+        emit_info: bool,
+    },
+    FrameMd5Mp4 {
+        input: str,
+    },
 }
 
 pub struct Plan {
@@ -1400,16 +1413,18 @@ priv fn is_null_sink_path(path: str) -> bool {
     path == "-" || path == "/dev/null" || to_ascii_lower(path) == "nul"
 }
 
-/// Detect pure-Blood image quality metric & frame-hash invocations:
-///   - `[-hide_banner] [-loglevel L] -i a.(png|jpg|jpeg) -i b.(png|jpg|jpeg) (-lavfi|-filter_complex) psnr -f null -`
-///   - `[-hide_banner] [-loglevel L] -i a.(png|jpg|jpeg) -i b.(png|jpg|jpeg) (-lavfi|-filter_complex) ssim -f null -`
-///   - `[-hide_banner] [-loglevel L] -i a.png -f framemd5 -`
+/// Detect pure-Blood image & VideoToolbox MP4 quality metric & frame-hash invocations:
+///   - `[-hide_banner] [-loglevel L] -i a.(png|mp4|mov|m4v) -i b.(png|mp4|mov|m4v) (-lavfi|-filter_complex) psnr -f null -`
+///   - `[-hide_banner] [-loglevel L] -i a.(png|mp4|mov|m4v) -i b.(png|mp4|mov|m4v) (-lavfi|-filter_complex) ssim -f null -`
+///   - `[-hide_banner] [-loglevel L] -i a.(png|mp4|mov|m4v) [-map 0:v:0] [-an] -f framemd5 (-|pipe:1)`
 pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
     let inputs: Vec<str> = []
     let output: Option<str> = .None
     let out_fmt: Option<str> = .None
     let fc_spec: Option<str> = .None
     let emit_info = true
+    let has_frames_1 = false
+    let has_map = false
 
     let i: u64 = 0u64
     while i < orig.len() {
@@ -1427,13 +1442,21 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
             if orig[i + 1u64] != "1" {
                 return .None
             }
+            has_frames_1 = true
+            i = i + 2u64
+        } else if a == "-map" && i + 1u64 < orig.len() {
+            let m = to_ascii_lower(orig[i + 1u64].trim())
+            if m != "0:v:0" && m != "0:v" && m != "0:0" && m != "0" {
+                return .None
+            }
+            has_map = true
             i = i + 2u64
         } else if a == "-i" && i + 1u64 < orig.len() {
             if output.is_some() {
                 return .None
             }
             let p = orig[i + 1u64]
-            if !is_native_image_path(p) {
+            if !is_native_image_path(p) && !is_mp4_like_path(p) {
                 return .None
             }
             inputs.push(p.clone())
@@ -1478,38 +1501,41 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
             return .None
         }
         let inp = inputs[0u64]
-        if !to_ascii_lower(inp).ends_with(".png") {
-            return .None
+        let low = to_ascii_lower(inp)
+        if low.ends_with(".png") {
+            return .Some(MetricOp.FrameMd5 { input: inp.clone() })
         }
-        return .Some(MetricOp.FrameMd5 { input: inp.clone() })
+        if is_mp4_like_path(inp) && !has_frames_1 {
+            return .Some(MetricOp.FrameMd5Mp4 { input: inp.clone() })
+        }
+        return .None
     }
 
     if fmt == "null" {
-        if inputs.len() != 2u64 || !is_null_sink_path(outp) {
-            return .None
-        }
-        // Restrict intercepted ffmpeg psnr/ssim to PNG pairs so output matches upstream's
-        // exact RGB/gbrp channel layout (`r/g/b` / `R/G/B`). JPEG pairs use yuvj420p in
-        // upstream ffmpeg (`y/u/v`) and remain supported natively via `--compare`.
-        if !to_ascii_lower(inputs[0u64]).ends_with(".png")
-            || !to_ascii_lower(inputs[1u64]).ends_with(".png") {
+        if inputs.len() != 2u64 || !is_null_sink_path(outp) || has_map {
             return .None
         }
         let .Some(fc) = fc_spec else { return .None }
         let expr = to_ascii_lower(fc.trim())
-        if expr == "psnr" || expr == "[0:v][1:v]psnr" || expr == "[0][1]psnr" {
-            return .Some(MetricOp.Psnr {
-                input_a: inputs[0u64].clone(),
-                input_b: inputs[1u64].clone(),
-                emit_info,
-            })
+        let is_psnr = expr == "psnr" || expr == "[0:v][1:v]psnr" || expr == "[0][1]psnr"
+        let is_ssim = expr == "ssim" || expr == "[0:v][1:v]ssim" || expr == "[0][1]ssim"
+        if !is_psnr && !is_ssim {
+            return .None
         }
-        if expr == "ssim" || expr == "[0:v][1:v]ssim" || expr == "[0][1]ssim" {
-            return .Some(MetricOp.Ssim {
-                input_a: inputs[0u64].clone(),
-                input_b: inputs[1u64].clone(),
-                emit_info,
-            })
+
+        let a = inputs[0u64]
+        let b = inputs[1u64]
+        if to_ascii_lower(a).ends_with(".png") && to_ascii_lower(b).ends_with(".png") {
+            if is_psnr {
+                return .Some(MetricOp.Psnr { input_a: a.clone(), input_b: b.clone(), emit_info })
+            }
+            return .Some(MetricOp.Ssim { input_a: a.clone(), input_b: b.clone(), emit_info })
+        }
+        if is_mp4_like_path(a) && is_mp4_like_path(b) && !has_frames_1 {
+            if is_psnr {
+                return .Some(MetricOp.PsnrMp4 { input_a: a.clone(), input_b: b.clone(), emit_info })
+            }
+            return .Some(MetricOp.SsimMp4 { input_a: a.clone(), input_b: b.clone(), emit_info })
         }
     }
 

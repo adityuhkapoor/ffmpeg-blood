@@ -26,6 +26,7 @@ static uint64_t fb_vt_now_us(void) {
 typedef struct fb_vt_target {
     int64_t tag;
     uint8_t *rgb;
+    size_t byte_len;
     uint32_t width;
     uint32_t height;
     int32_t ready;
@@ -38,6 +39,7 @@ typedef struct fb_vt_decoder {
     int32_t codec_id;
     int32_t width;
     int32_t height;
+    int32_t yuv_mode;
     int32_t trace;
     int32_t using_hw;
     uint64_t open_us;
@@ -62,12 +64,47 @@ static void fb_vt_clear_targets_locked(fb_vt_decoder *dec) {
     for (size_t i = 0; i < dec->target_count; ++i) {
         free(dec->targets[i].rgb);
         dec->targets[i].rgb = NULL;
+        dec->targets[i].byte_len = 0;
         dec->targets[i].width = 0;
         dec->targets[i].height = 0;
         dec->targets[i].ready = 0;
     }
     dec->target_count = 0;
     dec->decode_err = 0;
+}
+
+// Convert NV12 (420YpCbCr8BiPlanar) directly to tightly packed planar I420 (yuv420p):
+// Y plane (out_w * out_h), U plane ((out_w/2) * (out_h/2)), V plane ((out_w/2) * (out_h/2)).
+static void fb_nv12_to_i420(
+    const uint8_t *y_plane, size_t y_bpr,
+    const uint8_t *uv_plane, size_t uv_bpr,
+    size_t out_w, size_t out_h,
+    uint8_t *dst
+) {
+    size_t y_size = out_w * out_h;
+    size_t cw = out_w >> 1;
+    size_t ch = out_h >> 1;
+    size_t c_size = cw * ch;
+
+    if (y_bpr == out_w) {
+        memcpy(dst, y_plane, y_size);
+    } else {
+        for (size_t y = 0; y < out_h; ++y) {
+            memcpy(dst + y * out_w, y_plane + y * y_bpr, out_w);
+        }
+    }
+
+    uint8_t *u_dst = dst + y_size;
+    uint8_t *v_dst = u_dst + c_size;
+    for (size_t y = 0; y < ch; ++y) {
+        const uint8_t *uvr = uv_plane + y * uv_bpr;
+        uint8_t *ur = u_dst + y * cw;
+        uint8_t *vr = v_dst + y * cw;
+        for (size_t x = 0; x < cw; ++x) {
+            ur[x] = uvr[x * 2u];
+            vr[x] = uvr[x * 2u + 1u];
+        }
+    }
 }
 
 // Convert NV12 (420YpCbCr8BiPlanar VideoRange or FullRange) directly to RGB8
@@ -219,16 +256,19 @@ static void fb_vt_output_callback(
     int64_t tag = (int64_t)(intptr_t)sourceFrameRefCon;
 
     pthread_mutex_lock(&dec->mu);
+    int32_t yuv_mode = dec->yuv_mode;
     size_t found = dec->target_count;
-    for (size_t i = 0; i < dec->target_count; ++i) {
-        if (dec->targets[i].tag == tag) {
-            found = i;
-            break;
+    if (!yuv_mode) {
+        for (size_t i = 0; i < dec->target_count; ++i) {
+            if (dec->targets[i].tag == tag) {
+                found = i;
+                break;
+            }
         }
-    }
-    if (found >= dec->target_count) {
-        pthread_mutex_unlock(&dec->mu);
-        return;
+        if (found >= dec->target_count) {
+            pthread_mutex_unlock(&dec->mu);
+            return;
+        }
     }
     if (status != noErr || imageBuffer == NULL) {
         dec->decode_err = status != noErr ? (int32_t)status : -1;
@@ -260,7 +300,8 @@ static void fb_vt_output_callback(
         out_h = (size_t)coded_h;
     }
 
-    if (out_w == 0 || out_h == 0 || out_w > 16384u || out_h > 16384u) {
+    if (out_w == 0 || out_h == 0 || out_w > 16384u || out_h > 16384u ||
+        (yuv_mode && ((out_w & 1u) != 0u || (out_h & 1u) != 0u))) {
         CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
         pthread_mutex_lock(&dec->mu);
         dec->decode_err = -3;
@@ -277,9 +318,9 @@ static void fb_vt_output_callback(
         return;
     }
 
-    size_t rgb_bytes = (size_t)(npix * 3ULL);
-    uint8_t *rgb = (uint8_t *)malloc(rgb_bytes);
-    if (!rgb) {
+    size_t out_bytes = yuv_mode ? (size_t)(npix + 2ULL * ((uint64_t)(out_w >> 1) * (uint64_t)(out_h >> 1))) : (size_t)(npix * 3ULL);
+    uint8_t *buf = (uint8_t *)malloc(out_bytes);
+    if (!buf) {
         CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
         pthread_mutex_lock(&dec->mu);
         dec->decode_err = -5;
@@ -302,18 +343,22 @@ static void fb_vt_output_callback(
         size_t need_uv_h = (out_h + 1u) >> 1;
         size_t need_uv_bytes = ((out_w + 1u) >> 1) * 2u;
         if (y_plane && uv_plane && y_bpr >= out_w && uv_bpr >= need_uv_bytes && uv_h >= need_uv_h && uv_w >= ((out_w + 1u) >> 1)) {
-            int full_range = (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0;
-            int matrix_id = fb_detect_matrix_id(imageBuffer);
-            fb_nv12_to_rgb(y_plane, y_bpr, uv_plane, uv_bpr, out_w, out_h, full_range, matrix_id, rgb);
+            if (yuv_mode) {
+                fb_nv12_to_i420(y_plane, y_bpr, uv_plane, uv_bpr, out_w, out_h, buf);
+            } else {
+                int full_range = (pix_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0;
+                int matrix_id = fb_detect_matrix_id(imageBuffer);
+                fb_nv12_to_rgb(y_plane, y_bpr, uv_plane, uv_bpr, out_w, out_h, full_range, matrix_id, buf);
+            }
             converted = 1;
         }
-    } else if (pix_fmt == kCVPixelFormatType_32BGRA) {
+    } else if (!yuv_mode && pix_fmt == kCVPixelFormatType_32BGRA) {
         const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(imageBuffer);
         size_t bpr = CVPixelBufferGetBytesPerRow(imageBuffer);
         if (base && bpr >= out_w * 4u) {
             for (size_t y = 0; y < out_h; ++y) {
                 const uint8_t *src = base + y * bpr;
-                uint8_t *dst = rgb + y * out_w * 3u;
+                uint8_t *dst = buf + y * out_w * 3u;
                 for (size_t x = 0; x < out_w; ++x) {
                     dst[0] = src[2];
                     dst[1] = src[1];
@@ -332,11 +377,36 @@ static void fb_vt_output_callback(
 
     pthread_mutex_lock(&dec->mu);
     if (!converted) {
-        free(rgb);
+        free(buf);
         dec->decode_err = -6;
+    } else if (yuv_mode) {
+        if (dec->target_count >= dec->target_cap) {
+            size_t new_cap = dec->target_cap == 0 ? 32 : dec->target_cap * 2;
+            fb_vt_target *nt = (fb_vt_target *)realloc(dec->targets, new_cap * sizeof(fb_vt_target));
+            if (!nt) {
+                free(buf);
+                dec->decode_err = -7;
+                pthread_mutex_unlock(&dec->mu);
+                return;
+            }
+            dec->targets = nt;
+            dec->target_cap = new_cap;
+        }
+        fb_vt_target *slot = &dec->targets[dec->target_count++];
+        slot->tag = tag;
+        slot->rgb = buf;
+        slot->byte_len = out_bytes;
+        slot->width = (uint32_t)out_w;
+        slot->height = (uint32_t)out_h;
+        slot->ready = 1;
+        if (trace) {
+            dec->conv_us += (tc1 - tc0);
+            dec->frames_converted += 1;
+        }
     } else if (found < dec->target_count && dec->targets[found].tag == tag) {
         free(dec->targets[found].rgb);
-        dec->targets[found].rgb = rgb;
+        dec->targets[found].rgb = buf;
+        dec->targets[found].byte_len = out_bytes;
         dec->targets[found].width = (uint32_t)out_w;
         dec->targets[found].height = (uint32_t)out_h;
         dec->targets[found].ready = 1;
@@ -345,7 +415,7 @@ static void fb_vt_output_callback(
             dec->frames_converted += 1;
         }
     } else {
-        free(rgb);
+        free(buf);
     }
     pthread_mutex_unlock(&dec->mu);
 }
@@ -354,12 +424,13 @@ int32_t fb_vt_available(void) {
     return 1;
 }
 
-uint64_t fb_vt_open(
+static uint64_t fb_vt_open_impl(
     int32_t codec_id,
     const uint8_t *cfg_ptr,
     size_t cfg_len,
     int32_t width,
-    int32_t height
+    int32_t height,
+    int32_t yuv_mode
 ) {
     if (!cfg_ptr || cfg_len == 0 || width <= 0 || height <= 0) {
         return 0ULL;
@@ -444,6 +515,7 @@ uint64_t fb_vt_open(
     dec->codec_id = codec_id;
     dec->width = width;
     dec->height = height;
+    dec->yuv_mode = yuv_mode;
     dec->trace = trace;
     if (pthread_mutex_init(&dec->mu, NULL) != 0) {
         CFRelease(fmt_desc);
@@ -531,6 +603,92 @@ uint64_t fb_vt_open(
         dec->open_us = fb_vt_now_us() - t0;
     }
     return (uint64_t)(uintptr_t)dec;
+}
+
+uint64_t fb_vt_open(
+    int32_t codec_id,
+    const uint8_t *cfg_ptr,
+    size_t cfg_len,
+    int32_t width,
+    int32_t height
+) {
+    return fb_vt_open_impl(codec_id, cfg_ptr, cfg_len, width, height, 0);
+}
+
+uint64_t fb_vt_open_yuv(
+    int32_t codec_id,
+    const uint8_t *cfg_ptr,
+    size_t cfg_len,
+    int32_t width,
+    int32_t height
+) {
+    if ((width & 1) != 0 || (height & 1) != 0) {
+        return 0ULL;
+    }
+    return fb_vt_open_impl(codec_id, cfg_ptr, cfg_len, width, height, 1);
+}
+
+int32_t fb_vt_wait_async(uint64_t handle) {
+    fb_vt_decoder *dec = (fb_vt_decoder *)(uintptr_t)handle;
+    if (!dec || !dec->session) {
+        return 0;
+    }
+    OSStatus st = VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
+    pthread_mutex_lock(&dec->mu);
+    int32_t err = dec->decode_err;
+    pthread_mutex_unlock(&dec->mu);
+    return (st == noErr && err == 0) ? 1 : 0;
+}
+
+// Pop a single streaming I420 frame matching `target_tag` into `dst_ptr`, freeing its
+// C buffer immediately. Returns 1 on success, 0 if not yet ready, -1 on error.
+int32_t fb_vt_pop_yuv_frame(
+    uint64_t handle,
+    int64_t target_tag,
+    int32_t *out_w,
+    int32_t *out_h,
+    uint8_t *dst_ptr,
+    size_t dst_len
+) {
+    fb_vt_decoder *dec = (fb_vt_decoder *)(uintptr_t)handle;
+    if (!dec || !out_w || !out_h || !dst_ptr) {
+        return -1;
+    }
+    *out_w = 0;
+    *out_h = 0;
+    pthread_mutex_lock(&dec->mu);
+    if (dec->decode_err != 0) {
+        pthread_mutex_unlock(&dec->mu);
+        return -1;
+    }
+    size_t found = dec->target_count;
+    for (size_t i = 0; i < dec->target_count; ++i) {
+        if (dec->targets[i].ready && dec->targets[i].tag == target_tag) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= dec->target_count) {
+        pthread_mutex_unlock(&dec->mu);
+        return 0;
+    }
+    fb_vt_target slot = dec->targets[found];
+    size_t last = dec->target_count - 1u;
+    if (found != last) {
+        dec->targets[found] = dec->targets[last];
+    }
+    dec->target_count = last;
+    pthread_mutex_unlock(&dec->mu);
+
+    int32_t rc = -1;
+    if (slot.rgb != NULL && slot.byte_len > 0 && dst_len >= slot.byte_len) {
+        memcpy(dst_ptr, slot.rgb, slot.byte_len);
+        *out_w = (int32_t)slot.width;
+        *out_h = (int32_t)slot.height;
+        rc = 1;
+    }
+    free(slot.rgb);
+    return rc;
 }
 
 int32_t fb_vt_reset_targets(uint64_t handle) {
@@ -696,7 +854,10 @@ int32_t fb_vt_copy_frame(uint64_t handle, uint64_t slot_idx, uint8_t *dst_ptr, s
     pthread_mutex_lock(&dec->mu);
     int32_t ok = 0;
     if (slot_idx < dec->target_count && dec->targets[slot_idx].ready && dec->targets[slot_idx].rgb != NULL) {
-        size_t need = (size_t)dec->targets[slot_idx].width * (size_t)dec->targets[slot_idx].height * 3u;
+        size_t need = dec->targets[slot_idx].byte_len;
+        if (need == 0) {
+            need = (size_t)dec->targets[slot_idx].width * (size_t)dec->targets[slot_idx].height * 3u;
+        }
         if (dst_len >= need) {
             memcpy(dst_ptr, dec->targets[slot_idx].rgb, need);
             ok = 1;
@@ -750,12 +911,13 @@ int32_t fb_vt_available(void) {
     return 0;
 }
 
-uint64_t fb_vt_open(
+static uint64_t fb_vt_open_impl(
     int32_t codec_id,
     const uint8_t *cfg_ptr,
     size_t cfg_len,
     int32_t width,
-    int32_t height
+    int32_t height,
+    int32_t yuv_mode
 ) {
     (void)codec_id;
     (void)cfg_ptr;
@@ -816,6 +978,43 @@ int32_t fb_vt_copy_frame(uint64_t handle, uint64_t slot_idx, uint8_t *dst_ptr, s
     (void)dst_ptr;
     (void)dst_len;
     return 0;
+}
+
+uint64_t fb_vt_open_yuv(
+    int32_t codec_id,
+    const uint8_t *cfg_ptr,
+    size_t cfg_len,
+    int32_t width,
+    int32_t height
+) {
+    (void)codec_id;
+    (void)cfg_ptr;
+    (void)cfg_len;
+    (void)width;
+    (void)height;
+    return 0ULL;
+}
+
+int32_t fb_vt_wait_async(uint64_t handle) {
+    (void)handle;
+    return 0;
+}
+
+int32_t fb_vt_pop_yuv_frame(
+    uint64_t handle,
+    int64_t target_tag,
+    int32_t *out_w,
+    int32_t *out_h,
+    uint8_t *dst_ptr,
+    size_t dst_len
+) {
+    (void)handle;
+    (void)target_tag;
+    (void)dst_ptr;
+    (void)dst_len;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return -1;
 }
 
 void fb_vt_close(uint64_t handle) {
