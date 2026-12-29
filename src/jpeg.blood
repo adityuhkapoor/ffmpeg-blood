@@ -1,0 +1,1755 @@
+namespace ffmpeg_blood.jpeg
+
+// Clean-room pure-Blood baseline JPEG codec (ITU-T T.81 / JFIF):
+//   - Decoder: SOF0 8-bit grayscale (1 comp) and YCbCr (3 comp, 4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 / 4:1:1),
+//     DQT (8-bit and 16-bit), DHT (with Annex K MJPEG defaults when omitted), DRI/RST,
+//     integer LLM 8x8 IDCT, triangle (3:1) chroma upsampling -> RGB8.
+//     Returns `.None` on progressive (SOF2), extended/lossless/arithmetic, CMYK/Adobe RGB,
+//     multi-scan, or malformed streams so callers safely fall back to upstream `ffmpeg`.
+//   - Encoder: RGB8/RGBA8 (alpha composited on black) -> YCbCr 4:2:0 or 4:4:4,
+//     AAN 8x8 FDCT, standard Annex K luminance/chrominance quantization tables scaled by quality,
+//     standard Annex K Huffman tables -> valid JFIF baseline `.jpg`.
+
+priv const ZIGZAG: [u64; 64] = [
+    0u64,  1u64,  8u64, 16u64,  9u64,  2u64,  3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64,  4u64,  5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64,  6u64,  7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+// ITU-T T.81 Annex K.1 luminance quantization table (natural 8x8 order)
+priv const STD_LUMA_Q: [u32; 64] = [
+    16u32, 11u32, 10u32, 16u32,  24u32,  40u32,  51u32,  61u32,
+    12u32, 12u32, 14u32, 19u32,  26u32,  58u32,  60u32,  55u32,
+    14u32, 13u32, 16u32, 24u32,  40u32,  57u32,  69u32,  56u32,
+    14u32, 17u32, 22u32, 29u32,  51u32,  87u32,  80u32,  62u32,
+    18u32, 22u32, 37u32, 56u32,  68u32, 109u32, 103u32,  77u32,
+    24u32, 35u32, 55u32, 64u32,  81u32, 104u32, 113u32,  92u32,
+    49u32, 64u32, 78u32, 87u32, 103u32, 121u32, 120u32, 101u32,
+    72u32, 92u32, 95u32, 98u32, 112u32, 100u32, 103u32,  99u32,
+]
+
+// ITU-T T.81 Annex K.2 chrominance quantization table (natural 8x8 order)
+priv const STD_CHROMA_Q: [u32; 64] = [
+    17u32, 18u32, 24u32, 47u32, 99u32, 99u32, 99u32, 99u32,
+    18u32, 21u32, 26u32, 66u32, 99u32, 99u32, 99u32, 99u32,
+    24u32, 26u32, 56u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    47u32, 66u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+]
+
+// ITU-T T.81 Annex K.3 DC Luminance Huffman table
+priv const STD_DC_LUMA_BITS: [u8; 16] = [
+    0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const STD_DC_LUMA_VALS: [u8; 12] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8,
+]
+
+// ITU-T T.81 Annex K.4 DC Chrominance Huffman table
+priv const STD_DC_CHROMA_BITS: [u8; 16] = [
+    0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+priv const STD_DC_CHROMA_VALS: [u8; 12] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8,
+]
+
+// ITU-T T.81 Annex K.5 AC Luminance Huffman table
+priv const STD_AC_LUMA_BITS: [u8; 16] = [
+    0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8,
+]
+priv const STD_AC_LUMA_VALS: [u8; 162] = [
+    0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8,
+    0x21u8, 0x31u8, 0x41u8, 0x06u8, 0x13u8, 0x51u8, 0x61u8, 0x07u8,
+    0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xa1u8, 0x08u8,
+    0x23u8, 0x42u8, 0xb1u8, 0xc1u8, 0x15u8, 0x52u8, 0xd1u8, 0xf0u8,
+    0x24u8, 0x33u8, 0x62u8, 0x72u8, 0x82u8, 0x09u8, 0x0au8, 0x16u8,
+    0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x29u8, 0x2au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8,
+    0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8,
+    0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8,
+    0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8,
+    0x7au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+    0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8,
+    0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8,
+    0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8,
+    0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8,
+    0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8, 0xd3u8, 0xd4u8,
+    0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8, 0xe1u8, 0xe2u8,
+    0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8, 0xeau8,
+    0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+    0xf9u8, 0xfau8,
+]
+
+// ITU-T T.81 Annex K.6 AC Chrominance Huffman table
+priv const STD_AC_CHROMA_BITS: [u8; 16] = [
+    0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8,
+]
+priv const STD_AC_CHROMA_VALS: [u8; 162] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x11u8, 0x04u8, 0x05u8, 0x21u8,
+    0x31u8, 0x06u8, 0x12u8, 0x41u8, 0x51u8, 0x07u8, 0x61u8, 0x71u8,
+    0x13u8, 0x22u8, 0x32u8, 0x81u8, 0x08u8, 0x14u8, 0x42u8, 0x91u8,
+    0xa1u8, 0xb1u8, 0xc1u8, 0x09u8, 0x23u8, 0x33u8, 0x52u8, 0xf0u8,
+    0x15u8, 0x62u8, 0x72u8, 0xd1u8, 0x0au8, 0x16u8, 0x24u8, 0x34u8,
+    0xe1u8, 0x25u8, 0xf1u8, 0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x26u8,
+    0x27u8, 0x28u8, 0x29u8, 0x2au8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+    0x39u8, 0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    0x49u8, 0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+    0x59u8, 0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+    0x69u8, 0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8,
+    0x79u8, 0x7au8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+    0x88u8, 0x89u8, 0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8,
+    0x97u8, 0x98u8, 0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8,
+    0xa6u8, 0xa7u8, 0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8,
+    0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8,
+    0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8,
+    0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8,
+    0xe2u8, 0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8,
+    0xeau8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+    0xf9u8, 0xfau8,
+]
+
+// AAN FDCT scale factors: aasf[k] = cos(k * pi / 16) * sqrt(2) for k > 0, 1.0 for k == 0.
+priv const AAN_SCALE: [f64; 8] = [
+    1.0,
+    1.3870398453221475,
+    1.3065629648763766,
+    1.1758756024193588,
+    1.0,
+    0.7856949583871022,
+    0.5411961001461970,
+    0.2758993792829430,
+]
+
+priv fn u16_be(d: [u8], at: u64) -> u16 {
+    ((d[at].to_u16()) << 8u16) | (d[at + 1u64].to_u16())
+}
+
+priv fn clamp_u8_i64(v: i64) -> u8 {
+    if v <= 0i64 {
+        0u8
+    } else if v >= 255i64 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Map ffmpeg `-q:v` (1..31, lower is higher quality) to an IJG quality percentage (1..100).
+pub fn qv_to_quality(qv_opt: Option<u8>) -> u8 {
+    let .Some(qv) = qv_opt else { return 88u8 }
+    if qv <= 1u8 {
+        98u8
+    } else if qv == 2u8 {
+        95u8
+    } else if qv == 3u8 {
+        90u8
+    } else if qv == 4u8 {
+        86u8
+    } else if qv == 5u8 {
+        82u8
+    } else if qv == 6u8 {
+        78u8
+    } else if qv == 7u8 {
+        74u8
+    } else if qv == 8u8 {
+        70u8
+    } else if qv >= 31u8 {
+        15u8
+    } else {
+        let drop = (qv.to_i32() - 8i32) * 2i32
+        let q = 70i32 - drop
+        if q < 15i32 { 15u8 } else { q.to_u8() }
+    }
+}
+
+// ---------- Decoder Huffman table ----------
+
+priv struct DecHuff {
+    present: bool,
+    maxcode: Vec<i32>,   // 16 entries, -1 if no codes of length (i+1)
+    valoffset: Vec<i32>, // 16 entries
+    symbols: Vec<u8>,
+    fast_sym: Vec<u8>,   // 256 entries (8-bit prefix LUT)
+    fast_len: Vec<u8>,   // 256 entries, 0 means >8 bits or invalid
+}
+
+priv fn empty_dec_huff() -> DecHuff {
+    let maxcode: Vec<i32> = Vec.with_capacity(16u64)
+    let valoffset: Vec<i32> = Vec.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        maxcode.push(-1i32)
+        valoffset.push(0i32)
+        i = i + 1u64
+    }
+    let fast_sym: Vec<u8> = Vec.with_capacity(256u64)
+    let fast_len: Vec<u8> = Vec.with_capacity(256u64)
+    let j: u64 = 0u64
+    while j < 256u64 {
+        fast_sym.push(0u8)
+        fast_len.push(0u8)
+        j = j + 1u64
+    }
+    DecHuff {
+        present: false,
+        maxcode,
+        valoffset,
+        symbols: [],
+        fast_sym,
+        fast_len,
+    }
+}
+
+priv fn build_dec_huff(counts: [u8], syms: [u8]) -> Option<DecHuff> {
+    if counts.len() != 16u64 {
+        return .None
+    }
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        total = total + counts[ci].to_u64()
+        ci = ci + 1u64
+    }
+    if total > 256u64 || total != syms.len() {
+        return .None
+    }
+
+    let tbl = empty_dec_huff()
+    let symbols: Vec<u8> = Vec.with_capacity(total)
+    let si: u64 = 0u64
+    while si < total {
+        symbols.push(syms[si])
+        si = si + 1u64
+    }
+
+    let code: i32 = 0i32
+    let sym_idx: i32 = 0i32
+    let bits: u64 = 1u64
+    while bits <= 16u64 {
+        let cnt = counts[bits - 1u64].to_i32()
+        if cnt == 0i32 {
+            tbl.maxcode[bits - 1u64] = -1i32
+            tbl.valoffset[bits - 1u64] = 0i32
+        } else {
+            tbl.valoffset[bits - 1u64] = sym_idx - code
+            let k: i32 = 0i32
+            while k < cnt {
+                if bits <= 8u64 {
+                    let shift = 8u64 - bits
+                    let fill = 1u64 << shift
+                    let base = (code.to_u64()) << shift
+                    if base + fill > 256u64 {
+                        return .None
+                    }
+                    let sym = symbols[sym_idx.to_u64()]
+                    let f: u64 = 0u64
+                    while f < fill {
+                        tbl.fast_sym[base + f] = sym
+                        tbl.fast_len[base + f] = bits.to_u8()
+                        f = f + 1u64
+                    }
+                }
+                code = code + 1i32
+                sym_idx = sym_idx + 1i32
+                k = k + 1i32
+            }
+            tbl.maxcode[bits - 1u64] = code - 1i32
+            let limit = 1i32 << bits.to_i32()
+            if code > limit {
+                return .None
+            }
+        }
+        code = code << 1i32
+        bits = bits + 1u64
+    }
+
+    tbl.symbols = symbols
+    tbl.present = true
+    .Some(tbl)
+}
+
+priv fn build_std_dec_huff_dc(is_chroma: bool) -> DecHuff {
+    let counts: Vec<u8> = Vec.with_capacity(16u64)
+    let syms: Vec<u8> = Vec.with_capacity(12u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        counts.push(if is_chroma { STD_DC_CHROMA_BITS[i] } else { STD_DC_LUMA_BITS[i] })
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 12u64 {
+        syms.push(if is_chroma { STD_DC_CHROMA_VALS[j] } else { STD_DC_LUMA_VALS[j] })
+        j = j + 1u64
+    }
+    build_dec_huff(counts.view_of(), syms.view_of()) ?? empty_dec_huff()
+}
+
+priv fn build_std_dec_huff_ac(is_chroma: bool) -> DecHuff {
+    let counts: Vec<u8> = Vec.with_capacity(16u64)
+    let syms: Vec<u8> = Vec.with_capacity(162u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        counts.push(if is_chroma { STD_AC_CHROMA_BITS[i] } else { STD_AC_LUMA_BITS[i] })
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 162u64 {
+        syms.push(if is_chroma { STD_AC_CHROMA_VALS[j] } else { STD_AC_LUMA_VALS[j] })
+        j = j + 1u64
+    }
+    build_dec_huff(counts.view_of(), syms.view_of()) ?? empty_dec_huff()
+}
+
+// ---------- Decoder Bit Reader ----------
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64,
+    bit_buf: u64,
+    bit_cnt: u32,
+    hit_marker: bool,
+    failed: bool,
+}
+
+priv fn br_fill(mut br: BitReader, data: [u8]) {
+    let n = data.len()
+    while br.bit_cnt <= 24u32 && !br.hit_marker {
+        if br.pos >= n {
+            br.hit_marker = true
+            break
+        }
+        let b = data[br.pos]
+        if b == 255u8 {
+            if br.pos + 1u64 >= n {
+                br.hit_marker = true
+                break
+            }
+            let nxt = data[br.pos + 1u64]
+            if nxt == 0u8 {
+                br.pos = br.pos + 2u64
+                br.bit_buf = (br.bit_buf << 8u64) | 255u64
+                br.bit_cnt = br.bit_cnt + 8u32
+            } else {
+                // Stop before marker without consuming 0xFF <marker>
+                br.hit_marker = true
+                break
+            }
+        } else {
+            br.pos = br.pos + 1u64
+            br.bit_buf = (br.bit_buf << 8u64) | b.to_u64()
+            br.bit_cnt = br.bit_cnt + 8u32
+        }
+    }
+}
+
+priv fn br_read_bits(mut br: BitReader, data: [u8], count: u32) -> i32 {
+    if count == 0u32 {
+        return 0i32
+    }
+    if br.bit_cnt < count {
+        br_fill(mut br, data)
+    }
+    if br.bit_cnt < count {
+        br.failed = true
+        return 0i32
+    }
+    let shift = (br.bit_cnt - count).to_u64()
+    let mask = (1u64 << count.to_u64()) - 1u64
+    let v = ((br.bit_buf >> shift) & mask).to_i32()
+    br.bit_cnt = br.bit_cnt - count
+    v
+}
+
+priv fn br_decode_huff(mut br: BitReader, data: [u8], tbl: DecHuff) -> u8 {
+    if br.bit_cnt < 16u32 {
+        br_fill(mut br, data)
+    }
+    if br.bit_cnt >= 8u32 {
+        let peek = ((br.bit_buf >> (br.bit_cnt - 8u32).to_u64()) & 255u64)
+        let flen = tbl.fast_len[peek]
+        if flen > 0u8 {
+            br.bit_cnt = br.bit_cnt - flen.to_u32()
+            return tbl.fast_sym[peek]
+        }
+    }
+
+    let code: i32 = 0i32
+    let bits: u64 = 1u64
+    while bits <= 16u64 {
+        if br.bit_cnt == 0u32 {
+            br_fill(mut br, data)
+            if br.bit_cnt == 0u32 {
+                br.failed = true
+                return 0u8
+            }
+        }
+        br.bit_cnt = br.bit_cnt - 1u32
+        let bit = ((br.bit_buf >> br.bit_cnt.to_u64()) & 1u64).to_i32()
+        code = (code << 1i32) | bit
+        let mc = tbl.maxcode[bits - 1u64]
+        if mc >= 0i32 && code <= mc {
+            let idx = (code + tbl.valoffset[bits - 1u64]).to_u64()
+            if idx >= tbl.symbols.len() {
+                br.failed = true
+                return 0u8
+            }
+            return tbl.symbols[idx]
+        }
+        bits = bits + 1u64
+    }
+
+    br.failed = true
+    0u8
+}
+
+priv fn huff_extend(v: i32, nbits: u32) -> i32 {
+    let thresh = 1i32 << (nbits - 1u32).to_i32()
+    if v < thresh {
+        v - ((1i32 << nbits.to_i32()) - 1i32)
+    } else {
+        v
+    }
+}
+
+priv fn br_consume_restart(mut br: BitReader, data: [u8], expected_rst: u8) -> bool {
+    let n = data.len()
+    br.bit_buf = 0u64
+    br.bit_cnt = 0u32
+    br.hit_marker = false
+    // Skip any fill 0xFF bytes up to the restart marker
+    if br.pos >= n || data[br.pos] != 255u8 {
+        return false
+    }
+    while br.pos < n && data[br.pos] == 255u8 {
+        br.pos = br.pos + 1u64
+    }
+    if br.pos >= n {
+        return false
+    }
+    let m = data[br.pos]
+    if m != (208u8 + (expected_rst & 7u8)) {
+        return false
+    }
+    br.pos = br.pos + 1u64
+    true
+}
+
+// ---------- Integer 8x8 IDCT (LLM / IJG slow-integer, 12-bit fractional precision) ----------
+
+priv fn idct_block_to_plane(
+    coeffs: Vec<i64>,
+    mut plane: Vec<u8>,
+    stride: u64,
+    ox: u64,
+    oy: u64,
+) {
+    let tmp: Vec<i64> = Vec.with_capacity(64u64)
+    let zi: u64 = 0u64
+    while zi < 64u64 {
+        tmp.push(0i64)
+        zi = zi + 1u64
+    }
+
+    // Pass 1: Columns
+    let c: u64 = 0u64
+    while c < 8u64 {
+        let s0 = coeffs[c]
+        let s1 = coeffs[c + 8u64]
+        let s2 = coeffs[c + 16u64]
+        let s3 = coeffs[c + 24u64]
+        let s4 = coeffs[c + 32u64]
+        let s5 = coeffs[c + 40u64]
+        let s6 = coeffs[c + 48u64]
+        let s7 = coeffs[c + 56u64]
+
+        if s1 == 0i64 && s2 == 0i64 && s3 == 0i64 && s4 == 0i64 && s5 == 0i64 && s6 == 0i64 && s7 == 0i64 {
+            let dc = s0 << 2i64
+            tmp[c] = dc
+            tmp[c + 8u64] = dc
+            tmp[c + 16u64] = dc
+            tmp[c + 24u64] = dc
+            tmp[c + 32u64] = dc
+            tmp[c + 40u64] = dc
+            tmp[c + 48u64] = dc
+            tmp[c + 56u64] = dc
+        } else {
+            let p1 = (s2 + s6) * 2217i64
+            let t2 = p1 + s6 * (-7568i64)
+            let t3 = p1 + s2 * 3135i64
+            let t0 = (s0 + s4) << 12i64
+            let t1 = (s0 - s4) << 12i64
+            let x0 = t0 + t3 + 512i64
+            let x3 = t0 - t3 + 512i64
+            let x1 = t1 + t2 + 512i64
+            let x2 = t1 - t2 + 512i64
+
+            let o0 = s7
+            let o1 = s5
+            let o2 = s3
+            let o3 = s1
+            let p3 = o0 + o2
+            let p4 = o1 + o3
+            let op1 = o0 + o3
+            let op2 = o1 + o2
+            let p5 = (p3 + p4) * 4816i64
+
+            let u0 = o0 * 1223i64
+            let u1 = o1 * 8410i64
+            let u2 = o2 * 12586i64
+            let u3 = o3 * 6149i64
+
+            let rp1 = p5 + op1 * (-3686i64)
+            let rp2 = p5 + op2 * (-10497i64)
+            let rp3 = p3 * (-8034i64)
+            let rp4 = p4 * (-1598i64)
+
+            let v3 = u3 + rp1 + rp4
+            let v2 = u2 + rp2 + rp3
+            let v1 = u1 + rp2 + rp4
+            let v0 = u0 + rp1 + rp3
+
+            tmp[c] = (x0 + v3) >> 10i64
+            tmp[c + 56u64] = (x0 - v3) >> 10i64
+            tmp[c + 8u64] = (x1 + v2) >> 10i64
+            tmp[c + 48u64] = (x1 - v2) >> 10i64
+            tmp[c + 16u64] = (x2 + v1) >> 10i64
+            tmp[c + 40u64] = (x2 - v1) >> 10i64
+            tmp[c + 24u64] = (x3 + v0) >> 10i64
+            tmp[c + 32u64] = (x3 - v0) >> 10i64
+        }
+        c = c + 1u64
+    }
+
+    // Pass 2: Rows -> clamp [0, 255] directly into component plane
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let base = r * 8u64
+        let dst = (oy + r) * stride + ox
+        let s0 = tmp[base]
+        let s1 = tmp[base + 1u64]
+        let s2 = tmp[base + 2u64]
+        let s3 = tmp[base + 3u64]
+        let s4 = tmp[base + 4u64]
+        let s5 = tmp[base + 5u64]
+        let s6 = tmp[base + 6u64]
+        let s7 = tmp[base + 7u64]
+
+        if s1 == 0i64 && s2 == 0i64 && s3 == 0i64 && s4 == 0i64 && s5 == 0i64 && s6 == 0i64 && s7 == 0i64 {
+            let v = clamp_u8_i64(((s0 + 16i64) >> 5i64) + 128i64)
+            plane[dst] = v
+            plane[dst + 1u64] = v
+            plane[dst + 2u64] = v
+            plane[dst + 3u64] = v
+            plane[dst + 4u64] = v
+            plane[dst + 5u64] = v
+            plane[dst + 6u64] = v
+            plane[dst + 7u64] = v
+        } else {
+            let p1 = (s2 + s6) * 2217i64
+            let t2 = p1 + s6 * (-7568i64)
+            let t3 = p1 + s2 * 3135i64
+            let t0 = (s0 + s4) << 12i64
+            let t1 = (s0 - s4) << 12i64
+            let bias = 65536i64 + (128i64 << 17i64)
+            let x0 = t0 + t3 + bias
+            let x3 = t0 - t3 + bias
+            let x1 = t1 + t2 + bias
+            let x2 = t1 - t2 + bias
+
+            let o0 = s7
+            let o1 = s5
+            let o2 = s3
+            let o3 = s1
+            let p3 = o0 + o2
+            let p4 = o1 + o3
+            let op1 = o0 + o3
+            let op2 = o1 + o2
+            let p5 = (p3 + p4) * 4816i64
+
+            let u0 = o0 * 1223i64
+            let u1 = o1 * 8410i64
+            let u2 = o2 * 12586i64
+            let u3 = o3 * 6149i64
+
+            let rp1 = p5 + op1 * (-3686i64)
+            let rp2 = p5 + op2 * (-10497i64)
+            let rp3 = p3 * (-8034i64)
+            let rp4 = p4 * (-1598i64)
+
+            let v3 = u3 + rp1 + rp4
+            let v2 = u2 + rp2 + rp3
+            let v1 = u1 + rp2 + rp4
+            let v0 = u0 + rp1 + rp3
+
+            plane[dst] = clamp_u8_i64((x0 + v3) >> 17i64)
+            plane[dst + 7u64] = clamp_u8_i64((x0 - v3) >> 17i64)
+            plane[dst + 1u64] = clamp_u8_i64((x1 + v2) >> 17i64)
+            plane[dst + 6u64] = clamp_u8_i64((x1 - v2) >> 17i64)
+            plane[dst + 2u64] = clamp_u8_i64((x2 + v1) >> 17i64)
+            plane[dst + 5u64] = clamp_u8_i64((x2 - v1) >> 17i64)
+            plane[dst + 3u64] = clamp_u8_i64((x3 + v0) >> 17i64)
+            plane[dst + 4u64] = clamp_u8_i64((x3 - v0) >> 17i64)
+        }
+        r = r + 1u64
+    }
+}
+
+@derive(Copy)
+priv struct CompInfo {
+    cid: u8,
+    h_samp: u64,
+    v_samp: u64,
+    qt_id: u64,
+    dc_id: u64,
+    ac_id: u64,
+}
+
+priv fn sample_chroma_2x(
+    plane: Vec<u8>,
+    stride: u64,
+    cw: u64,
+    ch: u64,
+    x: u64,
+    y: u64,
+    sub_x: bool,
+    sub_y: bool,
+) -> i64 {
+    if !sub_x && !sub_y {
+        return plane[y * stride + x].to_i64()
+    }
+    if sub_x && !sub_y {
+        let cx = x >> 1u64
+        let nx: u64 = if (x & 1u64) == 0u64 {
+            if cx > 0u64 { cx - 1u64 } else { 0u64 }
+        } else {
+            if cx + 1u64 < cw { cx + 1u64 } else { cw - 1u64 }
+        }
+        let row = y * stride
+        let c0 = plane[row + cx].to_i64()
+        let c1 = plane[row + nx].to_i64()
+        return (3i64 * c0 + c1 + 2i64) >> 2i64
+    }
+    if !sub_x && sub_y {
+        let cy = y >> 1u64
+        let ny: u64 = if (y & 1u64) == 0u64 {
+            if cy > 0u64 { cy - 1u64 } else { 0u64 }
+        } else {
+            if cy + 1u64 < ch { cy + 1u64 } else { ch - 1u64 }
+        }
+        let c0 = plane[cy * stride + x].to_i64()
+        let c1 = plane[ny * stride + x].to_i64()
+        return (3i64 * c0 + c1 + 2i64) >> 2i64
+    }
+    // Both 2x horizontal and 2x vertical (4:2:0)
+    let cx = x >> 1u64
+    let nx: u64 = if (x & 1u64) == 0u64 {
+        if cx > 0u64 { cx - 1u64 } else { 0u64 }
+    } else {
+        if cx + 1u64 < cw { cx + 1u64 } else { cw - 1u64 }
+    }
+    let cy = y >> 1u64
+    let ny: u64 = if (y & 1u64) == 0u64 {
+        if cy > 0u64 { cy - 1u64 } else { 0u64 }
+    } else {
+        if cy + 1u64 < ch { cy + 1u64 } else { ch - 1u64 }
+    }
+    let r0 = cy * stride
+    let r1 = ny * stride
+    let v00 = plane[r0 + cx].to_i64()
+    let v10 = plane[r0 + nx].to_i64()
+    let v01 = plane[r1 + cx].to_i64()
+    let v11 = plane[r1 + nx].to_i64()
+    (9i64 * v00 + 3i64 * v10 + 3i64 * v01 + v11 + 8i64) >> 4i64
+}
+
+priv fn make_zero_plane(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        v.push(0u8)
+        i = i + 1u64
+    }
+    v
+}
+
+/// Decode a baseline (SOF0) 8-bit grayscale or YCbCr JPEG into packed RGB8 `Image`.
+/// Returns `.None` for progressive (`SOF2`), arithmetic, CMYK, Adobe RGB, multi-scan,
+/// or corrupted streams so callers can safely fall back to upstream `ffmpeg`.
+pub fn decode_jpeg(data: [u8]) -> Option<ffmpeg_blood.image_sheet.Image> {
+    let total_len = data.len()
+    if total_len < 4u64 || data[0u64] != 255u8 || data[1u64] != 216u8 {
+        return .None
+    }
+
+    // Quantization tables (4 tables x 64 entries in zigzag order)
+    let qtables: Vec<i64> = Vec.with_capacity(256u64)
+    let qi: u64 = 0u64
+    while qi < 256u64 {
+        qtables.push(0i64)
+        qi = qi + 1u64
+    }
+    let qt_present: Vec<bool> = [false, false, false, false]
+
+    let dc_huff: Vec<DecHuff> = [empty_dec_huff(), empty_dec_huff(), empty_dec_huff(), empty_dec_huff()]
+    let ac_huff: Vec<DecHuff> = [empty_dec_huff(), empty_dec_huff(), empty_dec_huff(), empty_dec_huff()]
+    let saw_dht = false
+
+    let saw_sof = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let num_comp: u64 = 0u64
+    let comps: Vec<CompInfo> = []
+    let max_h: u64 = 1u64
+    let max_v: u64 = 1u64
+    let restart_interval: u64 = 0u64
+    let adobe_transform: i32 = -1i32 // -1 = absent, 0 = RGB/CMYK, 1 = YCbCr, 2 = YCCK
+
+    let pos: u64 = 2u64
+    while pos < total_len {
+        if data[pos] != 255u8 {
+            return .None
+        }
+        while pos < total_len && data[pos] == 255u8 {
+            pos = pos + 1u64
+        }
+        if pos >= total_len {
+            return .None
+        }
+        let marker = data[pos]
+        pos = pos + 1u64
+
+        if marker == 217u8 { // EOI before SOS
+            return .None
+        }
+        if marker == 1u8 || (marker >= 208u8 && marker <= 215u8) {
+            continue
+        }
+
+        // Reject progressive, extended, lossless, differential, arithmetic SOF / DAC markers
+        if (marker >= 193u8 && marker <= 195u8)
+            || (marker >= 197u8 && marker <= 199u8)
+            || (marker >= 201u8 && marker <= 207u8) {
+            return .None
+        }
+
+        if pos + 2u64 > total_len {
+            return .None
+        }
+        let seg_len = u16_be(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > total_len {
+            return .None
+        }
+        let seg_start = pos + 2u64
+        let seg_end = pos + seg_len
+
+        if marker == 219u8 { // DQT
+            let off = seg_start
+            while off < seg_end {
+                let pq_tq = data[off]
+                let pq = pq_tq >> 4u8
+                let tq = (pq_tq & 15u8).to_u64()
+                off = off + 1u64
+                if tq >= 4u64 || pq > 1u8 {
+                    return .None
+                }
+                let base = tq * 64u64
+                if pq == 0u8 {
+                    if off + 64u64 > seg_end {
+                        return .None
+                    }
+                    let k: u64 = 0u64
+                    while k < 64u64 {
+                        let qv = data[off + k].to_i64()
+                        if qv == 0i64 { return .None }
+                        qtables[base + k] = qv
+                        k = k + 1u64
+                    }
+                    off = off + 64u64
+                } else {
+                    if off + 128u64 > seg_end {
+                        return .None
+                    }
+                    let k: u64 = 0u64
+                    while k < 64u64 {
+                        let qv = u16_be(data, off + k * 2u64).to_i64()
+                        if qv == 0i64 { return .None }
+                        qtables[base + k] = qv
+                        k = k + 1u64
+                    }
+                    off = off + 128u64
+                }
+                qt_present[tq] = true
+            }
+        } else if marker == 196u8 { // DHT
+            let off = seg_start
+            while off < seg_end {
+                if off + 17u64 > seg_end {
+                    return .None
+                }
+                let tc_th = data[off]
+                let tc = tc_th >> 4u8
+                let th = (tc_th & 15u8).to_u64()
+                off = off + 1u64
+                if tc > 1u8 || th >= 4u64 {
+                    return .None
+                }
+                let counts = data[off..(off + 16u64)]
+                off = off + 16u64
+                let total: u64 = 0u64
+                let ci: u64 = 0u64
+                while ci < 16u64 {
+                    total = total + counts[ci].to_u64()
+                    ci = ci + 1u64
+                }
+                if total > 256u64 || off + total > seg_end {
+                    return .None
+                }
+                let syms = data[off..(off + total)]
+                off = off + total
+                let .Some(tbl) = build_dec_huff(counts, syms) else { return .None }
+                if tc == 0u8 {
+                    dc_huff[th] = tbl
+                } else {
+                    ac_huff[th] = tbl
+                }
+                saw_dht = true
+            }
+        } else if marker == 221u8 { // DRI
+            if seg_len != 4u64 {
+                return .None
+            }
+            restart_interval = u16_be(data, seg_start).to_u64()
+        } else if marker == 238u8 { // APP14 Adobe
+            if seg_end - seg_start >= 12u64
+                && data[seg_start] == 65u8
+                && data[seg_start + 1u64] == 100u8
+                && data[seg_start + 2u64] == 111u8
+                && data[seg_start + 3u64] == 98u8
+                && data[seg_start + 4u64] == 101u8 {
+                adobe_transform = data[seg_start + 11u64].to_i32()
+            }
+        } else if marker == 192u8 { // SOF0 Baseline DCT
+            if saw_sof || seg_len < 8u64 {
+                return .None
+            }
+            let prec = data[seg_start]
+            if prec != 8u8 {
+                return .None
+            }
+            height = u16_be(data, seg_start + 1u64).to_u32()
+            width = u16_be(data, seg_start + 3u64).to_u32()
+            num_comp = data[seg_start + 5u64].to_u64()
+            if width == 0u32 || height == 0u32
+                || width > ffmpeg_blood.image_sheet.MAX_IMAGE_DIM
+                || height > ffmpeg_blood.image_sheet.MAX_IMAGE_DIM {
+                return .None
+            }
+            if (width.to_u64() * height.to_u64()) > ffmpeg_blood.image_sheet.MAX_IMAGE_PIXELS {
+                return .None
+            }
+            if num_comp != 1u64 && num_comp != 3u64 {
+                return .None
+            }
+            if seg_len != 8u64 + 3u64 * num_comp {
+                return .None
+            }
+            let blocks_per_mcu: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < num_comp {
+                let cbase = seg_start + 6u64 + ci * 3u64
+                let cid = data[cbase]
+                let hv = data[cbase + 1u64]
+                let hs = (hv >> 4u8).to_u64()
+                let vs = (hv & 15u8).to_u64()
+                let tq = data[cbase + 2u64].to_u64()
+                if hs == 0u64 || hs > 4u64 || vs == 0u64 || vs > 4u64 || tq >= 4u64 {
+                    return .None
+                }
+                if hs > max_h { max_h = hs }
+                if vs > max_v { max_v = vs }
+                blocks_per_mcu = blocks_per_mcu + hs * vs
+                comps.push(CompInfo {
+                    cid,
+                    h_samp: hs,
+                    v_samp: vs,
+                    qt_id: tq,
+                    dc_id: 0u64,
+                    ac_id: 0u64,
+                })
+                ci = ci + 1u64
+            }
+            if blocks_per_mcu > 10u64 {
+                return .None
+            }
+            // Validate sampling ratios divide max_h and max_v
+            let vi: u64 = 0u64
+            while vi < num_comp {
+                if (max_h % comps[vi].h_samp) != 0u64 || (max_v % comps[vi].v_samp) != 0u64 {
+                    return .None
+                }
+                vi = vi + 1u64
+            }
+            // Reject Adobe RGB / explicit RGB component IDs (let upstream handle color space)
+            if num_comp == 3u64 {
+                if adobe_transform == 0i32 || adobe_transform == 2i32 {
+                    return .None
+                }
+                if comps[0u64].cid == 82u8 && comps[1u64].cid == 71u8 && comps[2u64].cid == 66u8 {
+                    return .None
+                }
+            }
+            saw_sof = true
+        } else if marker == 218u8 { // SOS
+            if !saw_sof {
+                return .None
+            }
+            let ns = data[seg_start].to_u64()
+            if ns != num_comp || seg_len != 6u64 + 2u64 * ns {
+                return .None
+            }
+            // Populate standard Annex K MJPEG Huffman tables if no DHT was present
+            if !saw_dht {
+                dc_huff[0u64] = build_std_dec_huff_dc(false)
+                dc_huff[1u64] = build_std_dec_huff_dc(true)
+                ac_huff[0u64] = build_std_dec_huff_ac(false)
+                ac_huff[1u64] = build_std_dec_huff_ac(true)
+            }
+
+            let scan_order: Vec<u64> = Vec.with_capacity(ns)
+            let si: u64 = 0u64
+            while si < ns {
+                let cs = data[seg_start + 1u64 + si * 2u64]
+                let td_ta = data[seg_start + 2u64 + si * 2u64]
+                let td = (td_ta >> 4u8).to_u64()
+                let ta = (td_ta & 15u8).to_u64()
+                if td >= 4u64 || ta >= 4u64 || !dc_huff[td].present || !ac_huff[ta].present {
+                    return .None
+                }
+                let found: Option<u64> = .None
+                let cj: u64 = 0u64
+                while cj < num_comp {
+                    if comps[cj].cid == cs {
+                        found = .Some(cj)
+                        break
+                    }
+                    cj = cj + 1u64
+                }
+                let .Some(cidx) = found else { return .None }
+                if !qt_present[comps[cidx].qt_id] {
+                    return .None
+                }
+                comps[cidx].dc_id = td
+                comps[cidx].ac_id = ta
+                scan_order.push(cidx)
+                si = si + 1u64
+            }
+
+            let ss = data[seg_start + 1u64 + 2u64 * ns]
+            let se = data[seg_start + 2u64 + 2u64 * ns]
+            let ahal = data[seg_start + 3u64 + 2u64 * ns]
+            if ss != 0u8 || se != 63u8 || ahal != 0u8 {
+                return .None
+            }
+
+            // Decode entropy-coded scan into per-component planes
+            let w_u64 = width.to_u64()
+            let h_u64 = height.to_u64()
+            let mcu_w = max_h * 8u64
+            let mcu_h = max_v * 8u64
+            let mcus_x = (w_u64 + mcu_w - 1u64) / mcu_w
+            let mcus_y = (h_u64 + mcu_h - 1u64) / mcu_h
+
+            let plane_strides: Vec<u64> = Vec.with_capacity(num_comp)
+            let planes: Vec<Vec<u8>> = Vec.with_capacity(num_comp)
+            let pi: u64 = 0u64
+            while pi < num_comp {
+                let pw = mcus_x * comps[pi].h_samp * 8u64
+                let ph = mcus_y * comps[pi].v_samp * 8u64
+                plane_strides.push(pw)
+                planes.push(make_zero_plane(pw * ph))
+                pi = pi + 1u64
+            }
+
+            let br = BitReader {
+                pos: seg_end,
+                bit_buf: 0u64,
+                bit_cnt: 0u32,
+                hit_marker: false,
+                failed: false,
+            }
+            let dc_pred: Vec<i32> = [0i32, 0i32, 0i32]
+            let block: Vec<i64> = Vec.with_capacity(64u64)
+            let bi: u64 = 0u64
+            while bi < 64u64 {
+                block.push(0i64)
+                bi = bi + 1u64
+            }
+
+            let total_mcus = mcus_x * mcus_y
+            let mcu_idx: u64 = 0u64
+            let rst_count: u8 = 0u8
+
+            let my: u64 = 0u64
+            while my < mcus_y {
+                let mx: u64 = 0u64
+                while mx < mcus_x {
+                    if restart_interval > 0u64 && mcu_idx > 0u64 && (mcu_idx % restart_interval) == 0u64 {
+                        if !br_consume_restart(mut br, data, rst_count) {
+                            return .None
+                        }
+                        rst_count = (rst_count + 1u8) & 7u8
+                        dc_pred[0u64] = 0i32
+                        dc_pred[1u64] = 0i32
+                        dc_pred[2u64] = 0i32
+                    }
+
+                    let sci: u64 = 0u64
+                    while sci < ns {
+                        let cidx = scan_order[sci]
+                        let comp = comps[cidx]
+                        let qbase = comp.qt_id * 64u64
+                        let dc_t = dc_huff[comp.dc_id]
+                        let ac_t = ac_huff[comp.ac_id]
+                        let stride = plane_strides[cidx]
+
+                        let bv: u64 = 0u64
+                        while bv < comp.v_samp {
+                            let bh: u64 = 0u64
+                            while bh < comp.h_samp {
+                                // Clear block
+                                let z: u64 = 0u64
+                                while z < 64u64 {
+                                    block[z] = 0i64
+                                    z = z + 1u64
+                                }
+
+                                // DC
+                                let dc_cat = br_decode_huff(mut br, data, dc_t)
+                                if br.failed || dc_cat > 11u8 {
+                                    return .None
+                                }
+                                let diff: i32 = if dc_cat > 0u8 {
+                                    let raw_v = br_read_bits(mut br, data, dc_cat.to_u32())
+                                    if br.failed { return .None }
+                                    huff_extend(raw_v, dc_cat.to_u32())
+                                } else {
+                                    0i32
+                                }
+                                let dc_val = dc_pred[cidx] + diff
+                                dc_pred[cidx] = dc_val
+                                block[0u64] = dc_val.to_i64() * qtables[qbase]
+
+                                // AC
+                                let k: u64 = 1u64
+                                while k < 64u64 {
+                                    let rs = br_decode_huff(mut br, data, ac_t)
+                                    if br.failed {
+                                        return .None
+                                    }
+                                    let run = (rs >> 4u8).to_u64()
+                                    let cat = rs & 15u8
+                                    if cat == 0u8 {
+                                        if run == 0u64 {
+                                            break // EOB
+                                        }
+                                        if run == 15u64 {
+                                            k = k + 16u64
+                                            continue // ZRL
+                                        }
+                                        return .None
+                                    }
+                                    if cat > 10u8 {
+                                        return .None
+                                    }
+                                    k = k + run
+                                    if k >= 64u64 {
+                                        return .None
+                                    }
+                                    let raw_ac = br_read_bits(mut br, data, cat.to_u32())
+                                    if br.failed {
+                                        return .None
+                                    }
+                                    let ac_val = huff_extend(raw_ac, cat.to_u32())
+                                    block[ZIGZAG[k]] = ac_val.to_i64() * qtables[qbase + k]
+                                    k = k + 1u64
+                                }
+
+                                let ox = (mx * comp.h_samp + bh) * 8u64
+                                let oy = (my * comp.v_samp + bv) * 8u64
+                                idct_block_to_plane(block, mut planes[cidx], stride, ox, oy)
+
+                                bh = bh + 1u64
+                            }
+                            bv = bv + 1u64
+                        }
+                        sci = sci + 1u64
+                    }
+
+                    mcu_idx = mcu_idx + 1u64
+                    mx = mx + 1u64
+                }
+                my = my + 1u64
+            }
+            if mcu_idx != total_mcus {
+                return .None
+            }
+
+            // Convert component planes to packed RGB8 pixels
+            let pixels: Vec<u8> = Vec.with_capacity(w_u64 * h_u64 * 3u64)
+            if num_comp == 1u64 {
+                let ystride = plane_strides[0u64]
+                let y: u64 = 0u64
+                while y < h_u64 {
+                    let row = y * ystride
+                    let x: u64 = 0u64
+                    while x < w_u64 {
+                        let g = planes[0u64][row + x]
+                        pixels.push(g)
+                        pixels.push(g)
+                        pixels.push(g)
+                        x = x + 1u64
+                    }
+                    y = y + 1u64
+                }
+            } else {
+                let y_h = comps[0u64].h_samp
+                let y_v = comps[0u64].v_samp
+                let cb_h = comps[1u64].h_samp
+                let cb_v = comps[1u64].v_samp
+                let cr_h = comps[2u64].h_samp
+                let cr_v = comps[2u64].v_samp
+
+                let y_stride = plane_strides[0u64]
+                let cb_stride = plane_strides[1u64]
+                let cr_stride = plane_strides[2u64]
+
+                let fast_y = y_h == max_h && y_v == max_v
+                let cb_2x_ok = fast_y && (cb_h == max_h || cb_h * 2u64 == max_h) && (cb_v == max_v || cb_v * 2u64 == max_v)
+                let cr_2x_ok = fast_y && (cr_h == max_h || cr_h * 2u64 == max_h) && (cr_v == max_v || cr_v * 2u64 == max_v)
+                let cb_sub_x = cb_h * 2u64 == max_h
+                let cb_sub_y = cb_v * 2u64 == max_v
+                let cr_sub_x = cr_h * 2u64 == max_h
+                let cr_sub_y = cr_v * 2u64 == max_v
+                let cb_w = if cb_sub_x { (w_u64 + 1u64) >> 1u64 } else { w_u64 }
+                let cb_ch = if cb_sub_y { (h_u64 + 1u64) >> 1u64 } else { h_u64 }
+                let cr_w = if cr_sub_x { (w_u64 + 1u64) >> 1u64 } else { w_u64 }
+                let cr_ch = if cr_sub_y { (h_u64 + 1u64) >> 1u64 } else { h_u64 }
+
+                let y: u64 = 0u64
+                while y < h_u64 {
+                    let y_row = if fast_y { y * y_stride } else { ((y * y_v) / max_v) * y_stride }
+                    let x: u64 = 0u64
+                    while x < w_u64 {
+                        let yv = if fast_y {
+                            planes[0u64][y_row + x].to_i64()
+                        } else {
+                            planes[0u64][y_row + (x * y_h) / max_h].to_i64()
+                        }
+                        let cbv = if cb_2x_ok {
+                            sample_chroma_2x(planes[1u64], cb_stride, cb_w, cb_ch, x, y, cb_sub_x, cb_sub_y)
+                        } else {
+                            planes[1u64][((y * cb_v) / max_v) * cb_stride + (x * cb_h) / max_h].to_i64()
+                        }
+                        let crv = if cr_2x_ok {
+                            sample_chroma_2x(planes[2u64], cr_stride, cr_w, cr_ch, x, y, cr_sub_x, cr_sub_y)
+                        } else {
+                            planes[2u64][((y * cr_v) / max_v) * cr_stride + (x * cr_h) / max_h].to_i64()
+                        }
+
+                        let cb = cbv - 128i64
+                        let cr = crv - 128i64
+                        let r = yv + ((91881i64 * cr + 32768i64) >> 16i64)
+                        let g = yv + ((-22554i64 * cb - 46802i64 * cr + 32768i64) >> 16i64)
+                        let b = yv + ((116130i64 * cb + 32768i64) >> 16i64)
+
+                        pixels.push(clamp_u8_i64(r))
+                        pixels.push(clamp_u8_i64(g))
+                        pixels.push(clamp_u8_i64(b))
+                        x = x + 1u64
+                    }
+                    y = y + 1u64
+                }
+            }
+
+            return .Some(ffmpeg_blood.image_sheet.Image {
+                width,
+                height,
+                has_alpha: false,
+                pixels,
+            })
+        }
+
+        pos = seg_end
+    }
+
+    .None
+}
+
+// ---------- Baseline JPEG Encoder ----------
+
+priv struct EncHuff {
+    codes: Vec<u16>,
+    lens: Vec<u8>,
+}
+
+priv fn build_enc_huff(bits: [u8], vals: [u8]) -> EncHuff {
+    let codes: Vec<u16> = Vec.with_capacity(256u64)
+    let lens: Vec<u8> = Vec.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        codes.push(0u16)
+        lens.push(0u8)
+        i = i + 1u64
+    }
+    let code: u32 = 0u32
+    let vi: u64 = 0u64
+    let b: u64 = 1u64
+    while b <= 16u64 {
+        let cnt = bits[b - 1u64].to_u64()
+        let k: u64 = 0u64
+        while k < cnt {
+            let sym = vals[vi].to_u64()
+            codes[sym] = code.to_u16()
+            lens[sym] = b.to_u8()
+            code = code + 1u32
+            vi = vi + 1u64
+            k = k + 1u64
+        }
+        code = code << 1u32
+        b = b + 1u64
+    }
+    EncHuff { codes, lens }
+}
+
+priv struct BitWriter {
+    out: std.bytes.Bytes,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+priv fn bw_put_bits(mut bw: BitWriter, bits: u32, count: u32) {
+    if count == 0u32 {
+        return
+    }
+    let mask = (1u64 << count.to_u64()) - 1u64
+    bw.bit_buf = (bw.bit_buf << count.to_u64()) | (bits.to_u64() & mask)
+    bw.bit_cnt = bw.bit_cnt + count
+    while bw.bit_cnt >= 8u32 {
+        bw.bit_cnt = bw.bit_cnt - 8u32
+        let byte = ((bw.bit_buf >> bw.bit_cnt.to_u64()) & 255u64).to_u8()
+        bw.out.push_byte(byte)
+        if byte == 255u8 {
+            bw.out.push_byte(0u8)
+        }
+    }
+}
+
+priv fn bw_flush(mut bw: BitWriter) {
+    if bw.bit_cnt > 0u32 {
+        let pad = 8u32 - bw.bit_cnt
+        let ones = (1u32 << pad) - 1u32
+        bw_put_bits(mut bw, ones, pad)
+    }
+}
+
+priv fn val_category_bits(val: i32) -> (u32, u32) {
+    if val == 0i32 {
+        return (0u32, 0u32)
+    }
+    let av = if val < 0i32 { -val } else { val }
+    let cat: u32 = 1u32
+    while (1i32 << cat.to_i32()) <= av {
+        cat = cat + 1u32
+    }
+    let bits: u32 = if val < 0i32 {
+        (val + ((1i32 << cat.to_i32()) - 1i32)).to_u32()
+    } else {
+        val.to_u32()
+    }
+    (cat, bits)
+}
+
+priv fn round_f64_i32(v: f64) -> i32 {
+    if v >= 0.0 {
+        (v + 0.5).to_i32()
+    } else {
+        -(((-v) + 0.5).to_i32())
+    }
+}
+
+// Forward 8x8 AAN DCT + quantization + Huffman encoding for one 8x8 block.
+priv fn encode_block(
+    mut bw: BitWriter,
+    mut block: Vec<f64>,
+    fdtbl: Vec<f64>,
+    dc_huff: EncHuff,
+    ac_huff: EncHuff,
+    prev_dc: i32,
+) -> i32 {
+    // Pass 1: Rows
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let b = r * 8u64
+        let d0 = block[b]
+        let d1 = block[b + 1u64]
+        let d2 = block[b + 2u64]
+        let d3 = block[b + 3u64]
+        let d4 = block[b + 4u64]
+        let d5 = block[b + 5u64]
+        let d6 = block[b + 6u64]
+        let d7 = block[b + 7u64]
+
+        let tmp0 = d0 + d7
+        let tmp7 = d0 - d7
+        let tmp1 = d1 + d6
+        let tmp6 = d1 - d6
+        let tmp2 = d2 + d5
+        let tmp5 = d2 - d5
+        let tmp3 = d3 + d4
+        let tmp4 = d3 - d4
+
+        let tmp10 = tmp0 + tmp3
+        let tmp13 = tmp0 - tmp3
+        let tmp11 = tmp1 + tmp2
+        let tmp12 = tmp1 - tmp2
+
+        block[b] = tmp10 + tmp11
+        block[b + 4u64] = tmp10 - tmp11
+        let z1 = (tmp12 + tmp13) * 0.7071067811865475
+        block[b + 2u64] = tmp13 + z1
+        block[b + 6u64] = tmp13 - z1
+
+        let o10 = tmp4 + tmp5
+        let o11 = tmp5 + tmp6
+        let o12 = tmp6 + tmp7
+        let z5 = (o10 - o12) * 0.3826834323650898
+        let z2 = 0.5411961001461970 * o10 + z5
+        let z4 = 1.3065629648763766 * o12 + z5
+        let z3 = o11 * 0.7071067811865475
+        let z11 = tmp7 + z3
+        let z13 = tmp7 - z3
+
+        block[b + 5u64] = z13 + z2
+        block[b + 3u64] = z13 - z2
+        block[b + 1u64] = z11 + z4
+        block[b + 7u64] = z11 - z4
+        r = r + 1u64
+    }
+
+    // Pass 2: Columns
+    let c: u64 = 0u64
+    while c < 8u64 {
+        let d0 = block[c]
+        let d1 = block[c + 8u64]
+        let d2 = block[c + 16u64]
+        let d3 = block[c + 24u64]
+        let d4 = block[c + 32u64]
+        let d5 = block[c + 40u64]
+        let d6 = block[c + 48u64]
+        let d7 = block[c + 56u64]
+
+        let tmp0 = d0 + d7
+        let tmp7 = d0 - d7
+        let tmp1 = d1 + d6
+        let tmp6 = d1 - d6
+        let tmp2 = d2 + d5
+        let tmp5 = d2 - d5
+        let tmp3 = d3 + d4
+        let tmp4 = d3 - d4
+
+        let tmp10 = tmp0 + tmp3
+        let tmp13 = tmp0 - tmp3
+        let tmp11 = tmp1 + tmp2
+        let tmp12 = tmp1 - tmp2
+
+        block[c] = tmp10 + tmp11
+        block[c + 32u64] = tmp10 - tmp11
+        let z1 = (tmp12 + tmp13) * 0.7071067811865475
+        block[c + 16u64] = tmp13 + z1
+        block[c + 48u64] = tmp13 - z1
+
+        let o10 = tmp4 + tmp5
+        let o11 = tmp5 + tmp6
+        let o12 = tmp6 + tmp7
+        let z5 = (o10 - o12) * 0.3826834323650898
+        let z2 = 0.5411961001461970 * o10 + z5
+        let z4 = 1.3065629648763766 * o12 + z5
+        let z3 = o11 * 0.7071067811865475
+        let z11 = tmp7 + z3
+        let z13 = tmp7 - z3
+
+        block[c + 40u64] = z13 + z2
+        block[c + 24u64] = z13 - z2
+        block[c + 8u64] = z11 + z4
+        block[c + 56u64] = z11 - z4
+        c = c + 1u64
+    }
+
+    // Quantize in zigzag order
+    let zz: Vec<i32> = Vec.with_capacity(64u64)
+    let last_nz: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let nat = ZIGZAG[k]
+        let qv = round_f64_i32(block[nat] * fdtbl[nat])
+        let clamped = if k == 0u64 {
+            clamp_i32(qv, -1024i32, 1023i32)
+        } else {
+            clamp_i32(qv, -1023i32, 1023i32)
+        }
+        zz.push(clamped)
+        if k > 0u64 && clamped != 0i32 {
+            last_nz = k
+        }
+        k = k + 1u64
+    }
+
+    // Encode DC difference
+    let dc = zz[0u64]
+    let diff = clamp_i32(dc - prev_dc, -2047i32, 2047i32)
+    let (dc_cat, dc_bits) = val_category_bits(diff)
+    let dc_sym = dc_cat.to_u64()
+    bw_put_bits(mut bw, dc_huff.codes[dc_sym].to_u32(), dc_huff.lens[dc_sym].to_u32())
+    if dc_cat > 0u32 {
+        bw_put_bits(mut bw, dc_bits, dc_cat)
+    }
+
+    // Encode AC coefficients
+    let i: u64 = 1u64
+    while i <= last_nz {
+        let zrun: u64 = 0u64
+        while zz[i] == 0i32 {
+            zrun = zrun + 1u64
+            i = i + 1u64
+        }
+        while zrun >= 16u64 {
+            bw_put_bits(mut bw, ac_huff.codes[0xF0u64].to_u32(), ac_huff.lens[0xF0u64].to_u32())
+            zrun = zrun - 16u64
+        }
+        let (ac_cat, ac_bits) = val_category_bits(zz[i])
+        let ac_sym = (zrun << 4u64) | ac_cat.to_u64()
+        bw_put_bits(mut bw, ac_huff.codes[ac_sym].to_u32(), ac_huff.lens[ac_sym].to_u32())
+        bw_put_bits(mut bw, ac_bits, ac_cat)
+        i = i + 1u64
+    }
+    if last_nz < 63u64 {
+        bw_put_bits(mut bw, ac_huff.codes[0u64].to_u32(), ac_huff.lens[0u64].to_u32())
+    }
+
+    dc
+}
+
+priv fn push_dht(mut out: std.bytes.Bytes, tc_th: u8, bits: [u8], vals: [u8]) {
+    let seg_len = (2u64 + 1u64 + 16u64 + vals.len()).to_u16()
+    out.push_byte(255u8)
+    out.push_byte(196u8)
+    out.push_u16_be(seg_len)
+    out.push_byte(tc_th)
+    out.push_bytes(bits)
+    out.push_bytes(vals)
+}
+
+priv fn pixel_rgb(img: ffmpeg_blood.image_sheet.Image, x: u64, y: u64) -> (f64, f64, f64) {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let cx = if x < w { x } else { w - 1u64 }
+    let cy = if y < h { y } else { h - 1u64 }
+    let ch: u64 = if img.has_alpha { 4u64 } else { 3u64 }
+    let off = (cy * w + cx) * ch
+    let r = img.pixels[off].to_f64()
+    let g = img.pixels[off + 1u64].to_f64()
+    let b = img.pixels[off + 2u64].to_f64()
+    if img.has_alpha {
+        let a = img.pixels[off + 3u64].to_f64() / 255.0
+        (r * a, g * a, b * a)
+    } else {
+        (r, g, b)
+    }
+}
+
+priv fn scale_qtable(base: [u32], quality: u8) -> (Vec<u8>, Vec<f64>) {
+    let q = if quality < 1u8 { 1u32 } else if quality > 100u8 { 100u32 } else { quality.to_u32() }
+    let scale = if q < 50u32 { 5000u32 / q } else { 200u32 - q * 2u32 }
+    let q_nat: Vec<u8> = Vec.with_capacity(64u64)
+    let fdtbl: Vec<f64> = Vec.with_capacity(64u64)
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let c: u64 = 0u64
+        while c < 8u64 {
+            let idx = r * 8u64 + c
+            let raw = (base[idx] * scale + 50u32) / 100u32
+            let qv: u32 = if raw < 1u32 { 1u32 } else if raw > 255u32 { 255u32 } else { raw }
+            q_nat.push(qv.to_u8())
+            fdtbl.push(1.0 / (8.0 * AAN_SCALE[r] * AAN_SCALE[c] * qv.to_f64()))
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    (q_nat, fdtbl)
+}
+
+/// Encode an `Image` as a baseline JFIF JPEG (`use_420=true` -> 4:2:0 `yuvj420p`,
+/// `use_420=false` -> 4:4:4 `yuvj444p`) with IJG `quality` in `1..=100`.
+pub fn encode_jpeg_subsampling(
+    img: ffmpeg_blood.image_sheet.Image,
+    quality: u8,
+    use_420: bool,
+) -> Option<Vec<u8>> {
+    if img.width == 0u32 || img.height == 0u32
+        || img.width > ffmpeg_blood.image_sheet.MAX_IMAGE_DIM
+        || img.height > ffmpeg_blood.image_sheet.MAX_IMAGE_DIM {
+        return .None
+    }
+    let ch: u64 = if img.has_alpha { 4u64 } else { 3u64 }
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if img.pixels.len() != w * h * ch {
+        return .None
+    }
+
+    let luma_base: Vec<u32> = Vec.with_capacity(64u64)
+    let chroma_base: Vec<u32> = Vec.with_capacity(64u64)
+    let qi: u64 = 0u64
+    while qi < 64u64 {
+        luma_base.push(STD_LUMA_Q[qi])
+        chroma_base.push(STD_CHROMA_Q[qi])
+        qi = qi + 1u64
+    }
+    let (luma_q, luma_fdtbl) = scale_qtable(luma_base.view_of(), quality)
+    let (chroma_q, chroma_fdtbl) = scale_qtable(chroma_base.view_of(), quality)
+
+    let dc_l_bits: Vec<u8> = Vec.with_capacity(16u64)
+    let dc_c_bits: Vec<u8> = Vec.with_capacity(16u64)
+    let ac_l_bits: Vec<u8> = Vec.with_capacity(16u64)
+    let ac_c_bits: Vec<u8> = Vec.with_capacity(16u64)
+    let bi: u64 = 0u64
+    while bi < 16u64 {
+        dc_l_bits.push(STD_DC_LUMA_BITS[bi])
+        dc_c_bits.push(STD_DC_CHROMA_BITS[bi])
+        ac_l_bits.push(STD_AC_LUMA_BITS[bi])
+        ac_c_bits.push(STD_AC_CHROMA_BITS[bi])
+        bi = bi + 1u64
+    }
+    let dc_l_vals: Vec<u8> = Vec.with_capacity(12u64)
+    let dc_c_vals: Vec<u8> = Vec.with_capacity(12u64)
+    let dvi: u64 = 0u64
+    while dvi < 12u64 {
+        dc_l_vals.push(STD_DC_LUMA_VALS[dvi])
+        dc_c_vals.push(STD_DC_CHROMA_VALS[dvi])
+        dvi = dvi + 1u64
+    }
+    let ac_l_vals: Vec<u8> = Vec.with_capacity(162u64)
+    let ac_c_vals: Vec<u8> = Vec.with_capacity(162u64)
+    let avi: u64 = 0u64
+    while avi < 162u64 {
+        ac_l_vals.push(STD_AC_LUMA_VALS[avi])
+        ac_c_vals.push(STD_AC_CHROMA_VALS[avi])
+        avi = avi + 1u64
+    }
+
+    let h_dc_l = build_enc_huff(dc_l_bits.view_of(), dc_l_vals.view_of())
+    let h_dc_c = build_enc_huff(dc_c_bits.view_of(), dc_c_vals.view_of())
+    let h_ac_l = build_enc_huff(ac_l_bits.view_of(), ac_l_vals.view_of())
+    let h_ac_c = build_enc_huff(ac_c_bits.view_of(), ac_c_vals.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(1024u64 + (w * h) / 2u64)
+
+    // SOI
+    out.push_byte(255u8)
+    out.push_byte(216u8)
+
+    // APP0 JFIF 1.01
+    out.push_byte(255u8)
+    out.push_byte(224u8)
+    out.push_u16_be(16u16)
+    out.push_str("JFIF")
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+
+    // DQT 0 (luma) & DQT 1 (chroma) in zigzag order
+    out.push_byte(255u8)
+    out.push_byte(219u8)
+    out.push_u16_be(67u16)
+    out.push_byte(0u8)
+    let zk: u64 = 0u64
+    while zk < 64u64 {
+        out.push_byte(luma_q[ZIGZAG[zk]])
+        zk = zk + 1u64
+    }
+
+    out.push_byte(255u8)
+    out.push_byte(219u8)
+    out.push_u16_be(67u16)
+    out.push_byte(1u8)
+    let zk2: u64 = 0u64
+    while zk2 < 64u64 {
+        out.push_byte(chroma_q[ZIGZAG[zk2]])
+        zk2 = zk2 + 1u64
+    }
+
+    // SOF0 Baseline DCT
+    out.push_byte(255u8)
+    out.push_byte(192u8)
+    out.push_u16_be(17u16)
+    out.push_byte(8u8)
+    out.push_u16_be(img.height.to_u16())
+    out.push_u16_be(img.width.to_u16())
+    out.push_byte(3u8)
+    out.push_byte(1u8)
+    out.push_byte(if use_420 { 0x22u8 } else { 0x11u8 })
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(0x11u8)
+    out.push_byte(1u8)
+    out.push_byte(3u8)
+    out.push_byte(0x11u8)
+    out.push_byte(1u8)
+
+    // DHT segments
+    push_dht(mut out, 0x00u8, dc_l_bits.view_of(), dc_l_vals.view_of())
+    push_dht(mut out, 0x10u8, ac_l_bits.view_of(), ac_l_vals.view_of())
+    push_dht(mut out, 0x01u8, dc_c_bits.view_of(), dc_c_vals.view_of())
+    push_dht(mut out, 0x11u8, ac_c_bits.view_of(), ac_c_vals.view_of())
+
+    // SOS
+    out.push_byte(255u8)
+    out.push_byte(218u8)
+    out.push_u16_be(12u16)
+    out.push_byte(3u8)
+    out.push_byte(1u8); out.push_byte(0x00u8)
+    out.push_byte(2u8); out.push_byte(0x11u8)
+    out.push_byte(3u8); out.push_byte(0x11u8)
+    out.push_byte(0u8)
+    out.push_byte(63u8)
+    out.push_byte(0u8)
+
+    let bw = BitWriter { out, bit_buf: 0u64, bit_cnt: 0u32 }
+    let prev_dc_y: i32 = 0i32
+    let prev_dc_cb: i32 = 0i32
+    let prev_dc_cr: i32 = 0i32
+
+    let y_blk: Vec<f64> = Vec.with_capacity(64u64)
+    let cb_blk: Vec<f64> = Vec.with_capacity(64u64)
+    let cr_blk: Vec<f64> = Vec.with_capacity(64u64)
+    let zi: u64 = 0u64
+    while zi < 64u64 {
+        y_blk.push(0.0)
+        cb_blk.push(0.0)
+        cr_blk.push(0.0)
+        zi = zi + 1u64
+    }
+
+    if use_420 {
+        let mcu_y: u64 = 0u64
+        while mcu_y < h {
+            let mcu_x: u64 = 0u64
+            while mcu_x < w {
+                // 4 Y blocks in 2x2 order
+                let by: u64 = 0u64
+                while by < 2u64 {
+                    let bx: u64 = 0u64
+                    while bx < 2u64 {
+                        let py0 = mcu_y + by * 8u64
+                        let px0 = mcu_x + bx * 8u64
+                        let r: u64 = 0u64
+                        while r < 8u64 {
+                            let c: u64 = 0u64
+                            while c < 8u64 {
+                                let (rv, gv, bv) = pixel_rgb(img, px0 + c, py0 + r)
+                                y_blk[r * 8u64 + c] = 0.299 * rv + 0.587 * gv + 0.114 * bv - 128.0
+                                c = c + 1u64
+                            }
+                            r = r + 1u64
+                        }
+                        prev_dc_y = encode_block(mut bw, mut y_blk, luma_fdtbl, h_dc_l, h_ac_l, prev_dc_y)
+                        bx = bx + 1u64
+                    }
+                    by = by + 1u64
+                }
+
+                // 2x2 box-averaged Cb and Cr blocks
+                let cr_r: u64 = 0u64
+                while cr_r < 8u64 {
+                    let cr_c: u64 = 0u64
+                    while cr_c < 8u64 {
+                        let sx = mcu_x + cr_c * 2u64
+                        let sy = mcu_y + cr_r * 2u64
+                        let (r00, g00, b00) = pixel_rgb(img, sx, sy)
+                        let (r10, g10, b10) = pixel_rgb(img, sx + 1u64, sy)
+                        let (r01, g01, b01) = pixel_rgb(img, sx, sy + 1u64)
+                        let (r11, g11, b11) = pixel_rgb(img, sx + 1u64, sy + 1u64)
+                        let rm = (r00 + r10 + r01 + r11) * 0.25
+                        let gm = (g00 + g10 + g01 + g11) * 0.25
+                        let bm = (b00 + b10 + b01 + b11) * 0.25
+                        let idx = cr_r * 8u64 + cr_c
+                        cb_blk[idx] = -0.168735892 * rm - 0.331264108 * gm + 0.5 * bm
+                        cr_blk[idx] = 0.5 * rm - 0.418687589 * gm - 0.081312411 * bm
+                        cr_c = cr_c + 1u64
+                    }
+                    cr_r = cr_r + 1u64
+                }
+                prev_dc_cb = encode_block(mut bw, mut cb_blk, chroma_fdtbl, h_dc_c, h_ac_c, prev_dc_cb)
+                prev_dc_cr = encode_block(mut bw, mut cr_blk, chroma_fdtbl, h_dc_c, h_ac_c, prev_dc_cr)
+
+                mcu_x = mcu_x + 16u64
+            }
+            mcu_y = mcu_y + 16u64
+        }
+    } else {
+        let mcu_y: u64 = 0u64
+        while mcu_y < h {
+            let mcu_x: u64 = 0u64
+            while mcu_x < w {
+                let r: u64 = 0u64
+                while r < 8u64 {
+                    let c: u64 = 0u64
+                    while c < 8u64 {
+                        let (rv, gv, bv) = pixel_rgb(img, mcu_x + c, mcu_y + r)
+                        let idx = r * 8u64 + c
+                        y_blk[idx] = 0.299 * rv + 0.587 * gv + 0.114 * bv - 128.0
+                        cb_blk[idx] = -0.168735892 * rv - 0.331264108 * gv + 0.5 * bv
+                        cr_blk[idx] = 0.5 * rv - 0.418687589 * gv - 0.081312411 * bv
+                        c = c + 1u64
+                    }
+                    r = r + 1u64
+                }
+                prev_dc_y = encode_block(mut bw, mut y_blk, luma_fdtbl, h_dc_l, h_ac_l, prev_dc_y)
+                prev_dc_cb = encode_block(mut bw, mut cb_blk, chroma_fdtbl, h_dc_c, h_ac_c, prev_dc_cb)
+                prev_dc_cr = encode_block(mut bw, mut cr_blk, chroma_fdtbl, h_dc_c, h_ac_c, prev_dc_cr)
+                mcu_x = mcu_x + 8u64
+            }
+            mcu_y = mcu_y + 8u64
+        }
+    }
+
+    bw_flush(mut bw)
+    // EOI
+    bw.out.push_byte(255u8)
+    bw.out.push_byte(217u8)
+
+    .Some(std.bytes.Bytes.into_vec(move bw.out))
+}
+
+/// Encode an `Image` as a baseline JFIF 4:2:0 JPEG using optional ffmpeg `-q:v` (1..31).
+pub fn encode_jpeg(img: ffmpeg_blood.image_sheet.Image, qv_opt: Option<u8>) -> Option<Vec<u8>> {
+    encode_jpeg_subsampling(img, qv_to_quality(qv_opt), true)
+}

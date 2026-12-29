@@ -1518,7 +1518,7 @@ priv fn must_scale_spec(opt: Option<ffmpeg_blood.image_sheet.ScaleSpec>) -> ffmp
         .Some(v) => v,
         .None => {
             assert false
-            ffmpeg_blood.image_sheet.ScaleSpec { width: 1i32, height: 1i32, nearest: false }
+            ffmpeg_blood.image_sheet.ScaleSpec { width: 1i32, height: 1i32, nearest: false, aspect_mode: 0u8, div_by: 1u32 }
         }
     }
 }
@@ -1533,16 +1533,18 @@ priv fn must_vf_chain(move opt: Option<Vec<ffmpeg_blood.image_sheet.ImgFilter>>)
     }
 }
 
-priv fn must_complex(move opt: Option<ffmpeg_blood.image_sheet.ParsedComplex>) -> ffmpeg_blood.image_sheet.ParsedComplex {
+priv fn must_graph(move opt: Option<ffmpeg_blood.image_sheet.ComplexGraph>) -> ffmpeg_blood.image_sheet.ComplexGraph {
     match opt {
         .Some(v) => v,
         .None => {
             assert false
-            ffmpeg_blood.image_sheet.ParsedComplex {
-                input_order: [],
-                input_scales: [],
-                layout: ffmpeg_blood.image_sheet.StackLayout.HStack,
+            ffmpeg_blood.image_sheet.ComplexGraph {
+                num_inputs: 0u64,
+                num_slots: 0u64,
+                steps: [],
+                out_slot: 0u64,
                 out_label: .None,
+                kind_label: "",
             }
         }
     }
@@ -1593,49 +1595,51 @@ test "image_sheet scale, crop, hstack, vstack, xstack, tile, and -n guard" {
 
         // File filter chain: scale=8:4,crop=4:2 (centered)
         let ops = must_vf_chain(ffmpeg_blood.image_sheet.parse_vf_chain("scale=8:4,crop=4:2"))
-        assert ffmpeg_blood.image_sheet.run_filter_chain(pr, pscale, ops, true)
+        assert ffmpeg_blood.image_sheet.run_filter_chain(pr, pscale, ops, true, .None)
         let sb = std.sys.Fs.read(pscale)?
         let sdec = must_image(ffmpeg_blood.image_sheet.decode_png(sb.view_of()))
         assert sdec.width == 4u32 && sdec.height == 2u32
         assert sdec.pixels[0u64] == 255u8 && sdec.pixels[1u64] == 0u8 && sdec.pixels[2u64] == 0u8
 
         // -n no-overwrite guard on existing output
-        assert !ffmpeg_blood.image_sheet.run_filter_chain(pr, pscale, ops, false)
+        assert !ffmpeg_blood.image_sheet.run_filter_chain(pr, pscale, ops, false, .None)
 
         // Explicit crop=2:1:1:1
         let cops = must_vf_chain(ffmpeg_blood.image_sheet.parse_vf_chain("crop=2:1:1:1"))
-        assert ffmpeg_blood.image_sheet.run_filter_chain(pr, pcrop, cops, true)
+        assert ffmpeg_blood.image_sheet.run_filter_chain(pr, pcrop, cops, true, .None)
         let cb = std.sys.Fs.read(pcrop)?
         let cdec = must_image(ffmpeg_blood.image_sheet.decode_png(cb.view_of()))
         assert cdec.width == 2u32 && cdec.height == 1u32
 
         // hstack mixing RGB + RGBA promotes to RGBA 8x2
-        let none_scales: Vec<Option<ffmpeg_blood.image_sheet.ScaleSpec>> = [.None, .None]
-        assert ffmpeg_blood.image_sheet.run_stack([pr.clone(), pg.clone()], none_scales, ph, ffmpeg_blood.image_sheet.StackLayout.HStack, true)
+        let hg = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph("[0:v][1:v]hstack=inputs=2", 2u64))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([pr.clone(), pg.clone()], hg, ph, true, .None)
         let hb = std.sys.Fs.read(ph)?
         let hdec = must_image(ffmpeg_blood.image_sheet.decode_png(hb.view_of()))
         assert hdec.width == 8u32 && hdec.height == 2u32 && hdec.has_alpha
         assert hdec.pixels[0u64] == 255u8 && hdec.pixels[3u64] == 255u8
         assert hdec.pixels[16u64] == 0u8 && hdec.pixels[17u64] == 200u8 && hdec.pixels[19u64] == 128u8
-        // -n guard on run_stack
-        assert !ffmpeg_blood.image_sheet.run_stack([pr.clone(), pg.clone()], none_scales, ph, ffmpeg_blood.image_sheet.StackLayout.HStack, false)
+        // -n guard on run_complex_graph
+        let hg2 = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph("[0:v][1:v]hstack=inputs=2", 2u64))
+        assert !ffmpeg_blood.image_sheet.run_complex_graph([pr.clone(), pg.clone()], hg2, ph, false, .None)
 
         // vstack 4x4
-        assert ffmpeg_blood.image_sheet.run_stack([pr.clone(), pg.clone()], none_scales, pv, ffmpeg_blood.image_sheet.StackLayout.VStack, true)
+        let vg = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph("[0:v][1:v]vstack=inputs=2", 2u64))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([pr.clone(), pg.clone()], vg, pv, true, .None)
         let vb = std.sys.Fs.read(pv)?
         let vdec = must_image(ffmpeg_blood.image_sheet.decode_png(vb.view_of()))
         assert vdec.width == 4u32 && vdec.height == 4u32 && vdec.has_alpha
 
         // xstack 2x1 via parser
-        let pxp = must_complex(ffmpeg_blood.image_sheet.parse_stack_filter_complex("[0:v][1:v]xstack=inputs=2:layout=0_0|w0_0[v]", 2u64))
-        assert ffmpeg_blood.image_sheet.run_stack([pr.clone(), pr.clone()], pxp.input_scales, px, pxp.layout, true)
+        let pxg = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph("[0:v][1:v]xstack=inputs=2:layout=0_0|w0_0[v]", 2u64))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([pr.clone(), pr.clone()], pxg, px, true, .None)
         let xb = std.sys.Fs.read(px)?
         let xdec = must_image(ffmpeg_blood.image_sheet.decode_png(xb.view_of()))
         assert xdec.width == 8u32 && xdec.height == 2u32
 
         // concat+tile 2x1 with padding=2, margin=1
-        let ptp = must_complex(ffmpeg_blood.image_sheet.parse_stack_filter_complex("[0:v][1:v]concat=n=2:v=1:a=0[c];[c]tile=2x1:padding=2:margin=1:color=white[v]", 2u64))
-        assert ffmpeg_blood.image_sheet.run_stack([pr.clone(), pr.clone()], ptp.input_scales, pt, ptp.layout, true)
+        let ptg = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph("[0:v][1:v]concat=n=2:v=1:a=0[c];[c]tile=2x1:padding=2:margin=1:color=white[v]", 2u64))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([pr.clone(), pr.clone()], ptg, pt, true, .None)
         let tb = std.sys.Fs.read(pt)?
         let tdec = must_image(ffmpeg_blood.image_sheet.decode_png(tb.view_of()))
         // width = 2*1 + 2*4 + 1*2 = 12, height = 2*1 + 1*2 = 4
@@ -1670,13 +1674,26 @@ test "planner detects image_op and safely declines unsupported expressions" {
     )
     assert p_tile.image_op.is_some()
 
+    // JPEG & newly supported image fast-path forms
+    assert ffmpeg_blood.planner.detect_image_op(["-v", "error", "-i", "in.jpg", "-vf", "scale=640:-2", "out.jpg"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-v", "error", "-y", "-i", "in.jpg", "-vf", "scale=640:-2", "-q:v", "2", "out.jpg"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-v", "error", "-y", "-i", "in.png", "-vf", "scale=320:180:force_original_aspect_ratio=decrease", "-frames:v", "1", "-update", "1", "-q:v", "3", "out.jpg"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-loglevel", "error", "-y", "-i", "in.png", "-vf", "crop=iw/2:ih/2:0:0", "out.png"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-loglevel", "error", "-y", "-i", "in.png", "-vf", "crop=w=100:h=80:x=10:y=20,scale=50:40", "out.png"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-q:v", "2", "out.jpg"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-v", "error", "-y", "-i", "a.jpg", "-i", "b.jpg", "-filter_complex", "[0:v]crop=200:200:0:0,scale=100:100[a];[1:v]crop=200:200:0:0,scale=100:100[b];[a][b]hstack=inputs=2,scale=160:-2", "-frames:v", "1", "out.png"]).is_some()
+    assert ffmpeg_blood.planner.detect_image_op(["-v", "error", "-y", "-i", "a.jpg", "-i", "b.jpg", "-i", "c.jpg", "-i", "d.jpg", "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,scale=320:-2,tile=2x2", "-frames:v", "1", "-q:v", "2", "sheet.jpg"]).is_some()
+
     // Unsafe/unsupported -> must decline (.None)
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-vf", "scale=iw/2:ih/2", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-vf", "eq=brightness=0.1", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "a.png", "-i", "b.png", "-filter_complex", "hstack=inputs=2:shortest=1", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "a.png", "-i", "b.png", "-filter_complex", "[0:v][1:v]overlay=10:10", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "frame_%03d.png", "-vf", "scale=100:100", "out.png"]).is_none()
-    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.jpg", "-vf", "scale=100:100", "out.png"]).is_none()
+    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.webp", "-vf", "scale=100:100", "out.png"]).is_none()
+    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-vf", "scale=100:100", "out.bmp"]).is_none()
+    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-c:v", "mjpeg", "out.png"]).is_none()
+    assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-q:v", "99", "out.jpg"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "a.png", "-i", "b.png", "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]", "-map", "[other]", "out.png"]).is_none()
     assert ffmpeg_blood.planner.detect_image_op(["-y", "-i", "in.png", "-vf", "scale=100:100", "-pix_fmt", "gray", "out.png"]).is_none()
 }
@@ -1855,4 +1872,232 @@ test "planner routes explicit HW encoder commands to hw_pool with empty fallback
     assert p_vaapi.fallback_reason == ""
     assert !p_vaapi.rewritten
     assert !p_vaapi.can_fallback
+}
+
+priv fn make_gradient_rgb_image(w: u32, h: u32) -> ffmpeg_blood.image_sheet.Image {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r = ((x * 255u32) / (if w > 1u32 { w - 1u32 } else { 1u32 })).to_u8()
+            let g = ((y * 255u32) / (if h > 1u32 { h - 1u32 } else { 1u32 })).to_u8()
+            let b = (((x + y) * 127u32) / (if w + h > 2u32 { w + h - 2u32 } else { 1u32 })).to_u8()
+            px.push(r)
+            px.push(g)
+            px.push(b)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: false, pixels: px }
+}
+
+priv fn image_mse(a: ffmpeg_blood.image_sheet.Image, b: ffmpeg_blood.image_sheet.Image) -> f64 {
+    assert a.width == b.width && a.height == b.height
+    assert !a.has_alpha && !b.has_alpha
+    let n = a.pixels.len()
+    let sum = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let d = (a.pixels[i].to_f64()) - (b.pixels[i].to_f64())
+        sum = sum + d * d
+        i = i + 1u64
+    }
+    sum / (n.to_f64())
+}
+
+test "jpeg encode-decode roundtrip 4:2:0 and 4:4:4 with odd dims and quality scaling" {
+    // Odd non-MCU-aligned dimensions (37x29) test edge replication & cropping
+    let src = make_gradient_rgb_image(37u32, 29u32)
+
+    let jpg_hq = must_bytes(ffmpeg_blood.jpeg.encode_jpeg(src, .Some(2u8)))
+    let jpg_lq = must_bytes(ffmpeg_blood.jpeg.encode_jpeg(src, .Some(20u8)))
+    let jpg_444 = must_bytes(ffmpeg_blood.jpeg.encode_jpeg_subsampling(src, 95u8, false))
+
+    // Valid JFIF SOI and EOI
+    assert jpg_hq[0u64] == 255u8 && jpg_hq[1u64] == 216u8
+    assert jpg_hq[jpg_hq.len() - 2u64] == 255u8 && jpg_hq[jpg_hq.len() - 1u64] == 217u8
+    // Higher quality (-q:v 2) should be larger than lower quality (-q:v 20)
+    assert jpg_hq.len() > jpg_lq.len()
+
+    let dec_hq = must_image(ffmpeg_blood.jpeg.decode_jpeg(jpg_hq.view_of()))
+    let dec_lq = must_image(ffmpeg_blood.jpeg.decode_jpeg(jpg_lq.view_of()))
+    let dec_444 = must_image(ffmpeg_blood.jpeg.decode_jpeg(jpg_444.view_of()))
+
+    assert dec_hq.width == 37u32 && dec_hq.height == 29u32 && !dec_hq.has_alpha
+    assert dec_444.width == 37u32 && dec_444.height == 29u32 && !dec_444.has_alpha
+
+    let mse_hq = image_mse(src, dec_hq)
+    let mse_lq = image_mse(src, dec_lq)
+    let mse_444 = image_mse(src, dec_444)
+    // Smooth gradient at -q:v 2 must have very high PSNR (MSE < 10.0 => PSNR > 38 dB)
+    assert mse_hq < 10.0
+    assert mse_444 < 5.0
+    assert mse_hq < mse_lq
+
+    // Verify native ffprobe inspects our generated JPEGs cleanly
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_jpg_rt_")?
+        defer dir.close()?
+        let p420 = std.path.join(dir.path(), "out420.jpg")
+        let p444 = std.path.join(dir.path(), "out444.jpg")
+        std.sys.Fs.write(p420, jpg_hq)?
+        std.sys.Fs.write(p444, jpg_444)?
+
+        let .Some(i420) = ffmpeg_blood.probe_native.inspect_file(p420) else { assert false; return }
+        assert i420.streams[0u64].codec_name == "mjpeg"
+        assert i420.streams[0u64].width == 37u64 && i420.streams[0u64].height == 29u64
+        assert i420.streams[0u64].pix_fmt == "yuvj420p"
+
+        let .Some(i444) = ffmpeg_blood.probe_native.inspect_file(p444) else { assert false; return }
+        assert i444.streams[0u64].codec_name == "mjpeg"
+        assert i444.streams[0u64].width == 37u64 && i444.streams[0u64].height == 29u64
+        assert i444.streams[0u64].pix_fmt == "yuvj444p"
+    }
+}
+
+test "jpeg decoder handles grayscale + DRI/RST and safely rejects progressive, CMYK, Adobe RGB, and corrupt inputs" {
+    // 1. Minimal valid 16x8 grayscale JPEG with DRI=1 (2 MCUs separated by RST0) and default MJPEG Huffman tables
+    let gjpg = std.bytes.Bytes.new()
+    gjpg.push_byte(255u8); gjpg.push_byte(216u8) // SOI
+    // DQT 0: all 1s
+    gjpg.push_byte(255u8); gjpg.push_byte(219u8); gjpg.push_u16_be(67u16); gjpg.push_byte(0u8)
+    let qi: u64 = 0u64
+    while qi < 64u64 {
+        gjpg.push_byte(1u8)
+        qi = qi + 1u64
+    }
+    // DRI = 1
+    gjpg.push_byte(255u8); gjpg.push_byte(221u8); gjpg.push_u16_be(4u16); gjpg.push_u16_be(1u16)
+    // SOF0 16x8, 1 component (grayscale)
+    gjpg.push_byte(255u8); gjpg.push_byte(192u8); gjpg.push_u16_be(11u16)
+    gjpg.push_byte(8u8); gjpg.push_u16_be(8u16); gjpg.push_u16_be(16u16)
+    gjpg.push_byte(1u8); gjpg.push_byte(1u8); gjpg.push_byte(0x11u8); gjpg.push_byte(0u8)
+    // SOS 1 component using default Annex K DC0/AC0 tables
+    gjpg.push_byte(255u8); gjpg.push_byte(218u8); gjpg.push_u16_be(8u16)
+    gjpg.push_byte(1u8); gjpg.push_byte(1u8); gjpg.push_byte(0x00u8)
+    gjpg.push_byte(0u8); gjpg.push_byte(63u8); gjpg.push_byte(0u8)
+    // MCU 0: DC diff=0 (Annex K DC0 code for 0 is '00', 2 bits), AC EOB ('1010', 4 bits), pad '11' -> 0b00101011 = 0x2B
+    gjpg.push_byte(0x2Bu8)
+    // RST0 (FF D0)
+    gjpg.push_byte(255u8); gjpg.push_byte(208u8)
+    // MCU 1: DC diff=0 ('00'), AC EOB ('1010'), pad '11' -> 0x2B
+    gjpg.push_byte(0x2Bu8)
+    // EOI
+    gjpg.push_byte(255u8); gjpg.push_byte(217u8)
+    let gbytes = std.bytes.Bytes.into_vec(move gjpg)
+    let gdec = must_image(ffmpeg_blood.jpeg.decode_jpeg(gbytes.view_of()))
+    assert gdec.width == 16u32 && gdec.height == 8u32 && !gdec.has_alpha
+    // DC=0 -> level shifted to 128 across all grayscale pixels
+    assert gdec.pixels[0u64] == 128u8 && gdec.pixels[1u64] == 128u8 && gdec.pixels[2u64] == 128u8
+    assert gdec.pixels[45u64] == 128u8
+
+    // 2. Progressive JPEG (SOF2 = 0xFF 0xC2) -> must return .None
+    let prog: Vec<u8> = [255u8, 216u8, 255u8, 194u8, 0u8, 11u8, 8u8, 0u8, 8u8, 0u8, 8u8, 1u8, 1u8, 17u8, 0u8, 255u8, 217u8]
+    assert ffmpeg_blood.jpeg.decode_jpeg(prog.view_of()).is_none()
+
+    // 3. Arithmetic coding (SOF9 = 0xFF 0xC9) -> must return .None
+    let arith: Vec<u8> = [255u8, 216u8, 255u8, 201u8, 0u8, 11u8, 8u8, 0u8, 8u8, 0u8, 8u8, 1u8, 1u8, 17u8, 0u8, 255u8, 217u8]
+    assert ffmpeg_blood.jpeg.decode_jpeg(arith.view_of()).is_none()
+
+    // 4. 4-component CMYK SOF0 -> must return .None
+    let cmyk: Vec<u8> = [
+        255u8, 216u8, 255u8, 192u8, 0u8, 20u8, 8u8, 0u8, 8u8, 0u8, 8u8, 4u8,
+        1u8, 17u8, 0u8, 2u8, 17u8, 0u8, 3u8, 17u8, 0u8, 4u8, 17u8, 0u8, 255u8, 217u8,
+    ]
+    assert ffmpeg_blood.jpeg.decode_jpeg(cmyk.view_of()).is_none()
+
+    // 5. Adobe APP14 RGB (transform=0) -> must return .None
+    let adobe_rgb = std.bytes.Bytes.new()
+    adobe_rgb.push_byte(255u8); adobe_rgb.push_byte(216u8)
+    adobe_rgb.push_byte(255u8); adobe_rgb.push_byte(238u8); adobe_rgb.push_u16_be(14u16)
+    adobe_rgb.push_str("Adobe")
+    adobe_rgb.push_u16_be(100u16); adobe_rgb.push_u16_be(0u16); adobe_rgb.push_u16_be(0u16)
+    adobe_rgb.push_byte(0u8) // transform = 0 (RGB)
+    adobe_rgb.push_byte(255u8); adobe_rgb.push_byte(192u8); adobe_rgb.push_u16_be(17u16)
+    adobe_rgb.push_byte(8u8); adobe_rgb.push_u16_be(8u16); adobe_rgb.push_u16_be(8u16); adobe_rgb.push_byte(3u8)
+    adobe_rgb.push_byte(1u8); adobe_rgb.push_byte(17u8); adobe_rgb.push_byte(0u8)
+    adobe_rgb.push_byte(2u8); adobe_rgb.push_byte(17u8); adobe_rgb.push_byte(0u8)
+    adobe_rgb.push_byte(3u8); adobe_rgb.push_byte(17u8); adobe_rgb.push_byte(0u8)
+    adobe_rgb.push_byte(255u8); adobe_rgb.push_byte(217u8)
+    let ab = std.bytes.Bytes.into_vec(move adobe_rgb)
+    assert ffmpeg_blood.jpeg.decode_jpeg(ab.view_of()).is_none()
+
+    // 6. Truncated / corrupt JPEG -> must return .None
+    let valid = must_bytes(ffmpeg_blood.jpeg.encode_jpeg(make_gradient_rgb_image(16u32, 16u32), .Some(3u8)))
+    assert ffmpeg_blood.jpeg.decode_jpeg(valid.view_of()[0u64..(valid.len() - 4u64)]).is_none()
+    let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+    assert ffmpeg_blood.jpeg.decode_jpeg(garbage.view_of()).is_none()
+}
+
+test "image_sheet JPEG & complex DAG fast-paths: crop exprs, aspect scale, hstack+scale, concat+scale+tile, and -n" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_jpg_ops_")?
+        defer dir.close()?
+
+        let img1 = make_gradient_rgb_image(32u32, 24u32)
+        // Solid blue 32x24 PNG
+        let bpx: Vec<u8> = Vec.with_capacity(32u64 * 24u64 * 3u64)
+        let k: u64 = 0u64
+        while k < 32u64 * 24u64 {
+            bpx.push(20u8); bpx.push(60u8); bpx.push(220u8)
+            k = k + 1u64
+        }
+        let img2 = ffmpeg_blood.image_sheet.Image { width: 32u32, height: 24u32, has_alpha: false, pixels: bpx }
+
+        let p_png = std.path.join(dir.path(), "in1.png")
+        let p_jpg = std.path.join(dir.path(), "in2.jpg")
+        std.sys.Fs.write(p_png, must_bytes(ffmpeg_blood.image_sheet.encode_png(img1)))?
+        std.sys.Fs.write(p_jpg, must_bytes(ffmpeg_blood.jpeg.encode_jpeg(img2, .Some(2u8))))?
+
+        // 1. PNG -> JPG with crop expression (iw/2:ih/2:0:0) + scale force_original_aspect_ratio=decrease
+        let out_crop_jpg = std.path.join(dir.path(), "crop_scaled.jpg")
+        let ops1 = must_vf_chain(ffmpeg_blood.image_sheet.parse_vf_chain("crop=iw/2:ih/2:0:0,scale=10:10:force_original_aspect_ratio=decrease"))
+        assert ffmpeg_blood.image_sheet.run_filter_chain(p_png, out_crop_jpg, ops1, true, .Some(2u8))
+        let d1 = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_crop_jpg)?.view_of()))
+        // 16x12 fit inside 10x10 -> 10x8
+        assert d1.width == 10u32 && d1.height == 8u32
+        // -n guard blocks overwrite on existing .jpg
+        assert !ffmpeg_blood.image_sheet.run_filter_chain(p_png, out_crop_jpg, ops1, false, .Some(2u8))
+
+        // 2. Named crop params on PNG (-loglevel error -y -i in.png -vf crop=w=16:h=12:x=(iw-ow)/2:y=(ih-oh)/2 out.png)
+        let out_named_png = std.path.join(dir.path(), "named_crop.png")
+        let ops2 = must_vf_chain(ffmpeg_blood.image_sheet.parse_vf_chain("crop=w=16:h=12:x=(iw-ow)/2:y=(ih-oh)/2,setsar=1"))
+        assert ffmpeg_blood.image_sheet.run_filter_chain(p_png, out_named_png, ops2, true, .None)
+        let d2 = must_image(ffmpeg_blood.image_sheet.decode_png(std.sys.Fs.read(out_named_png)?.view_of()))
+        assert d2.width == 16u32 && d2.height == 12u32
+
+        // 3. Multi-input mixed PNG + JPG: per-input crop,scale -> hstack -> post-stack scale -> .jpg
+        let out_hs = std.path.join(dir.path(), "hs_scaled.jpg")
+        let g_hs = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph(
+            "[0:v]crop=16:16:0:0,scale=12:12[a];[1:v]crop=16:16:0:0,scale=12:12[b];[a][b]hstack=inputs=2,scale=20:-2[v]",
+            2u64,
+        ))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([p_png.clone(), p_jpg.clone()], g_hs, out_hs, true, .Some(3u8))
+        let d_hs = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_hs)?.view_of()))
+        // 24x12 scaled to 20:-2 -> 20x10
+        assert d_hs.width == 20u32 && d_hs.height == 10u32
+
+        // 4. 4-input 2x2 grid via nested hstack+hstack+vstack -> .jpg
+        let out_2x2 = std.path.join(dir.path(), "grid2x2.jpg")
+        let g_2x2 = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph(
+            "[0:v][1:v]hstack[t];[2:v][3:v]hstack[b];[t][b]vstack[v]",
+            4u64,
+        ))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([p_png.clone(), p_jpg.clone(), p_jpg.clone(), p_png.clone()], g_2x2, out_2x2, true, .Some(2u8))
+        let d_2x2 = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_2x2)?.view_of()))
+        assert d_2x2.width == 64u32 && d_2x2.height == 48u32
+
+        // 5. concat,scale,tile contact sheet -> .jpg
+        let out_sheet = std.path.join(dir.path(), "sheet.jpg")
+        let g_sheet = must_graph(ffmpeg_blood.image_sheet.parse_complex_graph(
+            "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,scale=16:12,tile=2x2:padding=2:margin=1:color=white",
+            4u64,
+        ))
+        assert ffmpeg_blood.image_sheet.run_complex_graph([p_png.clone(), p_jpg.clone(), p_png.clone(), p_jpg.clone()], g_sheet, out_sheet, true, .Some(2u8))
+        let d_sheet = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_sheet)?.view_of()))
+        // width = 2*1 + 2*16 + 2 = 36, height = 2*1 + 2*12 + 2 = 28
+        assert d_sheet.width == 36u32 && d_sheet.height == 28u32
+    }
 }

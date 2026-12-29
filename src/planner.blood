@@ -127,11 +127,12 @@ pub fn is_wav_like_path(path: str) -> bool {
     to_ascii_lower(path).ends_with(".wav")
 }
 
-pub fn is_png_like_path(path: str) -> bool {
+pub fn is_native_image_path(path: str) -> bool {
     if path == "-" || path.starts_with("pipe:") || path.contains("%") {
         return false
     }
-    to_ascii_lower(path).ends_with(".png")
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
 }
 
 pub fn is_hw_decodable_format(fmt: Option<str>) -> bool {
@@ -390,13 +391,14 @@ pub enum ImageOp {
         output: str,
         ops: Vec<ffmpeg_blood.image_sheet.ImgFilter>,
         overwrite: bool,
+        jpeg_qv: Option<u8>,
     },
-    Stack {
+    Complex {
         inputs: Vec<str>,
-        input_scales: Vec<Option<ffmpeg_blood.image_sheet.ScaleSpec>>,
+        graph: ffmpeg_blood.image_sheet.ComplexGraph,
         output: str,
-        layout: ffmpeg_blood.image_sheet.StackLayout,
         overwrite: bool,
+        jpeg_qv: Option<u8>,
     },
 }
 
@@ -1036,9 +1038,40 @@ pub fn detect_wav_op(orig: Vec<str>) -> Option<WavOp> {
     })
 }
 
-/// Detect pure-Blood PNG fast-paths:
-///   - Single-input: `[-y|-n] -i in.png -vf <scale|crop,...> out.png`
-///   - Multi-input:  `[-y|-n] -i a.png -i b.png [...] -filter_complex <hstack|vstack|xstack|concat+tile> [-map [out]] out.png`
+priv fn parse_jpeg_qv(s: str) -> Option<u8> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let dot_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 46u8 {
+            dot_count = dot_count + 1u64
+            if dot_count > 1u64 { return .None }
+        } else if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let fv: Option<f64> = try {
+        Option.Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(v) = fv else { return .None }
+    if v < 1.0 || v > 31.0 {
+        return .None
+    }
+    let r = (v + 0.5).to_u32()
+    let clamped = if r < 1u32 { 1u32 } else if r > 31u32 { 31u32 } else { r }
+    .Some(clamped.to_u8())
+}
+
+/// Detect pure-Blood PNG/JPEG fast-paths:
+///   - Single-input: `[-y|-n] -i in.(png|jpg|jpeg) [-vf <scale|crop|setsar,...>] [-frames:v 1] [-update 1] [-q:v N] out.(png|jpg|jpeg)`
+///   - Multi-input:  `[-y|-n] -i a.(png|jpg) -i b.(png|jpg) [...] -filter_complex <graph> [-map [out]] [-frames:v 1] [-update 1] [-q:v N] out.(png|jpg|jpeg)`
 pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
     let inputs: Vec<str> = []
     let output: Option<str> = .None
@@ -1046,6 +1079,8 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
     let vf_spec: Option<str> = .None
     let fc_spec: Option<str> = .None
     let map_spec: Option<str> = .None
+    let jpeg_qv: Option<u8> = .None
+    let vcodec_spec: Option<str> = .None
 
     let i: u64 = 0u64
     while i < orig.len() {
@@ -1056,21 +1091,40 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
         } else if a == "-n" {
             overwrite = false
             i = i + 1u64
-        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" {
+        } else if a == "-hide_banner" || a == "-nostdin" || a == "-nostats" || a == "-an" || a == "-sn" || a == "-dn" {
             i = i + 1u64
         } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
             i = i + 2u64
-        } else if (a == "-frames:v" || a == "-vframes") && i + 1u64 < orig.len() {
+        } else if (a == "-threads" || a == "-filter_threads" || a == "-filter_complex_threads") && i + 1u64 < orig.len() {
+            let .Some(_) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            i = i + 2u64
+        } else if (a == "-frames:v" || a == "-vframes" || a == "-frames") && i + 1u64 < orig.len() {
             if orig[i + 1u64] != "1" {
                 return .None
             }
+            i = i + 2u64
+        } else if a == "-update" && i + 1u64 < orig.len() {
+            let uv = to_ascii_lower(orig[i + 1u64])
+            if uv != "1" && uv != "true" {
+                return .None
+            }
+            i = i + 2u64
+        } else if (a == "-q:v" || a == "-qscale:v" || a == "-q") && i + 1u64 < orig.len() {
+            let .Some(qv) = parse_jpeg_qv(orig[i + 1u64]) else { return .None }
+            jpeg_qv = .Some(qv)
+            i = i + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            if vcodec_spec.is_some() {
+                return .None
+            }
+            vcodec_spec = .Some(to_ascii_lower(orig[i + 1u64]))
             i = i + 2u64
         } else if a == "-i" && i + 1u64 < orig.len() {
             if output.is_some() {
                 return .None
             }
             let p = orig[i + 1u64]
-            if !is_png_like_path(p) {
+            if !is_native_image_path(p) {
                 return .None
             }
             inputs.push(p.clone())
@@ -1096,7 +1150,7 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
         } else if a.starts_with("-") {
             return .None
         } else {
-            if output.is_some() || !is_png_like_path(a) {
+            if output.is_some() || !is_native_image_path(a) {
                 return .None
             }
             output = .Some(a.clone())
@@ -1113,6 +1167,14 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
             return .None
         }
     }
+    if vcodec_spec is .Some(vc) {
+        let out_l = to_ascii_lower(outp)
+        let ok_vc = (vc == "mjpeg" && (out_l.ends_with(".jpg") || out_l.ends_with(".jpeg")))
+            || (vc == "png" && out_l.ends_with(".png"))
+        if !ok_vc {
+            return .None
+        }
+    }
 
     if vf_spec is .Some(vf) {
         if inputs.len() != 1u64 || map_spec.is_some() {
@@ -1124,15 +1186,16 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
             output: outp,
             ops,
             overwrite,
+            jpeg_qv,
         })
     }
 
     if fc_spec is .Some(fc) {
-        let .Some(parsed) = ffmpeg_blood.image_sheet.parse_stack_filter_complex(fc, inputs.len()) else {
+        let .Some(graph) = ffmpeg_blood.image_sheet.parse_complex_graph(fc, inputs.len()) else {
             return .None
         }
         if map_spec is .Some(ms) {
-            let .Some(out_lbl) = parsed.out_label else { return .None }
+            let .Some(out_lbl) = graph.out_label else { return .None }
             let trimmed = ms.trim()
             if trimmed.len() < 3u64 || !trimmed.starts_with("[") || !trimmed.ends_with("]") {
                 return .None
@@ -1142,19 +1205,23 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
                 return .None
             }
         }
-        let ordered_inputs: Vec<str> = Vec.with_capacity(parsed.input_order.len())
-        for idx in parsed.input_order {
-            if idx >= inputs.len() {
-                return .None
-            }
-            ordered_inputs.push(inputs[idx].clone())
-        }
-        return .Some(ImageOp.Stack {
-            inputs: ordered_inputs,
-            input_scales: parsed.input_scales,
+        return .Some(ImageOp.Complex {
+            inputs,
+            graph,
             output: outp,
-            layout: parsed.layout,
             overwrite,
+            jpeg_qv,
+        })
+    }
+
+    // Direct single-image conversion (e.g. PNG <-> JPEG with optional `-q:v`)
+    if inputs.len() == 1u64 && map_spec.is_none() {
+        return .Some(ImageOp.FilterChain {
+            input: inputs[0u64].clone(),
+            output: outp,
+            ops: [],
+            overwrite,
+            jpeg_qv,
         })
     }
 
