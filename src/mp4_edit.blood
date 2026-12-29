@@ -363,6 +363,9 @@ priv struct ParsedTrack {
     has_ctts: bool,
     ctts_v1: bool,
     has_stss: bool,
+    has_elst: bool,
+    elst_ok: bool,
+    elst_media_time: i64,
     const_sample_size: u64,
     total_duration: u64,
     samples: Vec<SampleSpan>,
@@ -687,6 +690,10 @@ priv fn parse_trak(
     let stsc_entries: Vec<StscEntry> = []
     let has_stsc = false
 
+    let has_elst = false
+    let elst_ok = true
+    let elst_media_time: i64 = 0i64
+
     let stsz_const: u64 = 0u64
     let stsz_count: u64 = 0u64
     let stsz_sizes: Vec<u64> = []
@@ -706,6 +713,53 @@ priv fn parse_trak(
             let b = std.bytes.Bytes.with_capacity(bsize)
             b.push_bytes(d[pos..bend])
             tkhd_box = .Some(b)
+        } else if tag_is(d, pos + 4u64, 101u8, 100u8, 116u8, 115u8) { // edts
+            let ep = pos + bhdr
+            while ep < bend {
+                let .Some(ehi) = read_box_hdr(d, ep, bend) else {
+                    elst_ok = false
+                    break
+                }
+                let eend = ep + ehi.0
+                if tag_is(d, ep + 4u64, 101u8, 108u8, 115u8, 116u8) { // elst
+                    let eb = ep + ehi.1
+                    if eb + 8u64 > eend {
+                        elst_ok = false
+                    } else {
+                        let ever = d[eb]
+                        let ecnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 4u64).to_u64()
+                        if ecnt == 0u64 {
+                            // empty edit list = no shift
+                        } else if ecnt == 1u64 {
+                            if ever == 0u8 && eb + 20u64 <= eend {
+                                let raw_mt = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 12u64)
+                                let rate_i = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 16u64)
+                                // rate_i holds media_rate_integer(i16) << 16 | media_rate_fraction(i16)
+                                if rate_i == 65536u32 && raw_mt < 2147483648u32 {
+                                    has_elst = true
+                                    elst_media_time = raw_mt.to_i64()
+                                } else {
+                                    elst_ok = false
+                                }
+                            } else if ever == 1u8 && eb + 28u64 <= eend {
+                                let raw_mt = ffmpeg_blood.mp4_faststart.read_u64_be(d, eb + 16u64)
+                                let rate_i = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 24u64)
+                                if rate_i == 65536u32 && raw_mt < 9223372036854775808u64 {
+                                    has_elst = true
+                                    elst_media_time = raw_mt.to_i64()
+                                } else {
+                                    elst_ok = false
+                                }
+                            } else {
+                                elst_ok = false
+                            }
+                        } else {
+                            elst_ok = false
+                        }
+                    }
+                }
+                ep = eend
+            }
         } else if tag_is(d, pos + 4u64, 109u8, 100u8, 105u8, 97u8) { // mdia
             let mp = pos + bhdr
             while mp < bend {
@@ -984,6 +1038,9 @@ priv fn parse_trak(
         has_ctts,
         ctts_v1,
         has_stss,
+        has_elst,
+        elst_ok,
+        elst_media_time,
         const_sample_size: stsz_const,
         total_duration: total_dur,
         samples,
@@ -1839,6 +1896,9 @@ pub fn run_trim(
             has_ctts: tr.has_ctts,
             ctts_v1: tr.ctts_v1,
             has_stss: tr.has_stss,
+            has_elst: tr.has_elst,
+            elst_ok: tr.elst_ok,
+            elst_media_time: tr.elst_media_time,
             const_sample_size: tr.const_sample_size,
             total_duration: new_dur,
             samples: sliced,
@@ -1942,4 +2002,148 @@ pub fn run_concat(
         first.mvhd_timescale,
         merged,
     )
+}
+
+@derive(Copy)
+pub struct VideoDecodeSample {
+    pub offset: u64,
+    pub size: u64,
+    pub delta: u32,
+    pub cts_off: u32,
+    pub is_sync: bool,
+}
+
+pub struct VideoDecodeTrack {
+    pub codec_id: i32, // 1 = H.264 (avcC), 2 = HEVC (hvcC)
+    pub width: u32,
+    pub height: u32,
+    pub extradata: Vec<u8>,
+    pub timescale: u64,
+    pub total_duration: u64,
+    pub has_elst: bool,
+    pub elst_media_time: i64,
+    pub has_ctts: bool,
+    pub ctts_v1: bool,
+    pub samples: Vec<VideoDecodeSample>,
+}
+
+priv fn tkhd_matrix_is_unrotated(box_bytes: [u8]) -> bool {
+    let .Some(hi) = read_box_hdr(box_bytes, 0u64, box_bytes.len()) else { return false }
+    let hdr = hi.1
+    if hdr + 4u64 > box_bytes.len() {
+        return false
+    }
+    let ver = box_bytes[hdr]
+    let m_off: u64 = if ver == 0u8 {
+        hdr + 40u64
+    } else if ver == 1u8 {
+        hdr + 52u64
+    } else {
+        return false
+    }
+    if m_off + 36u64 > box_bytes.len() {
+        return false
+    }
+    let a = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, m_off)
+    let b = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, m_off + 4u64)
+    let c = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, m_off + 12u64)
+    let d = ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, m_off + 16u64)
+    // Require unrotated identity upper-left 2x2 matrix (1.0, 0.0, 0.0, 1.0 in 16.16 fixed-point).
+    a == 65536u32 && b == 0u32 && c == 0u32 && d == 65536u32
+}
+
+priv fn extract_video_codec_config(stsd: [u8]) -> Option<(i32, u32, u32, Vec<u8>)> {
+    // stsd: hdr(8) + ver/flags(4) + entry_count(4) + VisualSampleEntry(>=86)
+    if stsd.len() < 102u64 {
+        return .None
+    }
+    if ffmpeg_blood.mp4_faststart.read_u32_be(stsd, 12u64) != 1u32 {
+        return .None
+    }
+    let entry_start: u64 = 16u64
+    let .Some(ehi) = read_box_hdr(stsd, entry_start, stsd.len()) else { return .None }
+    let entry_end = entry_start + ehi.0
+    if entry_start + 86u64 > entry_end {
+        return .None
+    }
+    let is_h264 = tag_is(stsd, entry_start + 4u64, 97u8, 118u8, 99u8, 49u8) // avc1
+        || tag_is(stsd, entry_start + 4u64, 97u8, 118u8, 99u8, 51u8) // avc3
+    let is_hevc = tag_is(stsd, entry_start + 4u64, 104u8, 118u8, 99u8, 49u8) // hvc1
+        || tag_is(stsd, entry_start + 4u64, 104u8, 101u8, 118u8, 49u8) // hev1
+    if !is_h264 && !is_hevc {
+        return .None
+    }
+    let codec_id: i32 = if is_h264 { 1i32 } else { 2i32 }
+    // VisualSampleEntry: 8B hdr + 6B reserved + 2B data_ref_idx + 16B predef/reserved = 32 -> u16 width, u16 height
+    let w = ((stsd[entry_start + 32u64].to_u32()) << 8u32) | stsd[entry_start + 33u64].to_u32()
+    let h = ((stsd[entry_start + 34u64].to_u32()) << 8u32) | stsd[entry_start + 35u64].to_u32()
+    if w == 0u32 || h == 0u32 || w > 16384u32 || h > 16384u32 {
+        return .None
+    }
+    let cp = entry_start + 86u64
+    while cp < entry_end {
+        let .Some(chi) = read_box_hdr(stsd, cp, entry_end) else { return .None }
+        let cend = cp + chi.0
+        let match_avcc = is_h264 && tag_is(stsd, cp + 4u64, 97u8, 118u8, 99u8, 67u8) // avcC
+        let match_hvcc = is_hevc && tag_is(stsd, cp + 4u64, 104u8, 118u8, 99u8, 67u8) // hvcC
+        if match_avcc || match_hvcc {
+            let body_start = cp + chi.1
+            if body_start >= cend || cend - body_start > 1048576u64 {
+                return .None
+            }
+            let extra: Vec<u8> = Vec.with_capacity(cend - body_start)
+            let bi = body_start
+            while bi < cend {
+                extra.push(stsd[bi])
+                bi = bi + 1u64
+            }
+            return .Some((codec_id, w, h, extra))
+        }
+        cp = cend
+    }
+    .None
+}
+
+/// Parse the primary H.264 (`avcC`) or HEVC (`hvcC`) video track sample table for
+/// native hardware frame extraction. Returns `.None` for fragmented MP4s, rotated
+/// tracks, complex edit lists, or non-H.264/HEVC codecs.
+pub fn load_video_decode_track(path: str) -> Option<VideoDecodeTrack> needs { std.sys.Fs } {
+    let .Some(mp4) = parse_mp4_file(path, 0u64, true) else { return .None }
+    if mp4.tracks.is_empty() {
+        return .None
+    }
+    let tr = mp4.tracks[0u64]
+    if !tr.is_video || !tr.elst_ok || tr.timescale == 0u64 || tr.samples.is_empty() {
+        return .None
+    }
+    if !tkhd_matrix_is_unrotated(tr.tkhd_box.view_of()) {
+        return .None
+    }
+    let .Some(cfg) = extract_video_codec_config(tr.stsd_box.view_of()) else { return .None }
+    let out_samples: Vec<VideoDecodeSample> = Vec.with_capacity(tr.samples.len())
+    let i: u64 = 0u64
+    while i < tr.samples.len() {
+        let s = tr.samples[i]
+        out_samples.push(VideoDecodeSample {
+            offset: s.offset,
+            size: s.size,
+            delta: s.delta,
+            cts_off: s.cts_off,
+            is_sync: s.is_sync,
+        })
+        i = i + 1u64
+    }
+    .Some(VideoDecodeTrack {
+        codec_id: cfg.0,
+        width: cfg.1,
+        height: cfg.2,
+        extradata: cfg.3,
+        timescale: tr.timescale,
+        total_duration: tr.total_duration,
+        has_elst: tr.has_elst,
+        elst_media_time: tr.elst_media_time,
+        has_ctts: tr.has_ctts,
+        ctts_v1: tr.ctts_v1,
+        samples: out_samples,
+    })
 }
