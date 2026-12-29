@@ -570,7 +570,7 @@ test "probe_native supports JPEG, WebP, GIF, FLAC, MP3, OGG and exact fallback r
     assert r_empty.query.is_none() && r_empty.fallback_reason == "empty_args"
 
     let r_entry = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
-        ["-v", "error", "-show_entries", "frame=pts", "a.mp4"],
+        ["-v", "error", "-show_entries", "frame=pict_type", "a.mp4"],
     )
     assert r_entry.query.is_none() && r_entry.fallback_reason == "unsupported_entry"
 
@@ -580,7 +580,7 @@ test "probe_native supports JPEG, WebP, GIF, FLAC, MP3, OGG and exact fallback r
     assert r_of.query.is_none() && r_of.fallback_reason == "unsupported_of"
 
     let r_flag = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
-        ["-v", "error", "-count_frames", "-show_streams", "a.mp4"],
+        ["-v", "error", "-skip_frame", "nokey", "-show_frames", "a.mp4"],
     )
     assert r_flag.query.is_none() && r_flag.fallback_reason == "unsupported_flag"
 
@@ -2243,8 +2243,16 @@ test "planner detects video_frame_op and declines unsupported filters, patterns,
     assert ffmpeg_blood.planner.detect_video_frame_op(
         ["-y", "-ss", "1.0", "-i", "clip.mp4", "-vf", "drawtext=text='hi':x=10:y=10", "-frames:v", "1", "out.png"],
     ).is_none()
+    // Multi-file `select=` without `-fps_mode vfr`/`-vsync 0` must fall back (CFR duplication semantics)
     assert ffmpeg_blood.planner.detect_video_frame_op(
-        ["-y", "-i", "clip.mp4", "-vf", "fps=2", "out_%03d.png"],
+        ["-y", "-i", "clip.mp4", "-vf", "select='eq(n,0)+eq(n,2)'", "out_%03d.png"],
+    ).is_none()
+    // Unsupported printf specifier or double specifier must fall back
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "clip.mp4", "-vf", "fps=2", "out_%03x.png"],
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "clip.mp4", "-vf", "fps=2", "out_%03d_%03d.png"],
     ).is_none()
     assert ffmpeg_blood.planner.detect_video_frame_op(
         ["-y", "-i", "a.mp4", "-i", "b.mp4", "-frames:v", "1", "out.png"],
@@ -2601,7 +2609,7 @@ test "video_metrics end-to-end file runners handle PNG/JPG and fall back on mism
         assert !ffmpeg_blood.video_metrics.run_ffmpeg_psnr(pa, pc, false)
         assert !ffmpeg_blood.video_metrics.run_ffmpeg_ssim(pa, pc, false)
         // Grayscale PNG framemd5 returns false so upstream handles gray8 hash
-        assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(pgray)
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(pgray, false)
         // Direct PNG vs JPEG comparison via `compare_images` works seamlessly
         let img_a = must_image(ffmpeg_blood.image_sheet.read_image_file(pa))
         let img_j = must_image(ffmpeg_blood.image_sheet.read_image_file(pjpg))
@@ -3028,4 +3036,340 @@ test "video_frames run_video_frame_op_with_reason distinguishes failure sub-reas
         ) else { assert false; return }
         assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op_eof) == "vt_select_failed"
     }
+}
+
+priv fn make_test_esds_aac_lc() -> std.bytes.Bytes {
+    // esds FullBox with ES_Descriptor(0x03, len=22) -> DecoderConfigDescriptor(0x04, len=17, oti=0x40) -> AudioSpecificConfig(0x05, len=2, 0x11 0x90 = AAC-LC)
+    let body: [u8; 24] = [
+        0x03u8, 0x16u8, 0x00u8, 0x01u8, 0x00u8,
+        0x04u8, 0x11u8, 0x40u8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xf4u8, 0x00u8, 0x00u8, 0x01u8, 0xf4u8, 0x00u8,
+        0x05u8, 0x02u8, 0x11u8, 0x90u8,
+    ]
+    make_full_box("esds", 0u8, 0u32, body)
+}
+
+priv fn make_test_hevc_aac_mp4() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("isom"); ftyp_body.push_u32_be(512u32)
+    ftyp_body.push_str("isom"); ftyp_body.push_str("mp41")
+    out.push_bytes(make_box("ftyp", ftyp_body.view_of()).view_of())
+
+    // Minimal 23-byte hvcC: ver=1, profile_idc=1 (Main), level_idc=60, chroma=1 (4:2:0), luma_bd=0 (8-bit)
+    let hvcc_body: [u8; 23] = [
+        1u8, 1u8, 0x60u8, 0u8, 0u8, 0u8, 0x90u8, 0u8, 0u8, 0u8, 0u8, 0u8, 60u8,
+        0xf0u8, 0u8, 0xfcu8, 0xfdu8, 0xf8u8, 0xf8u8, 0u8, 0u8, 0x0fu8, 0u8,
+    ]
+    let hvcc = make_box("hvcC", hvcc_body)
+    let v_stsd = make_test_visual_stsd("hvc1", 320u16, 180u16, hvcc.view_of(), false)
+
+    // 4 video samples with B-frame ctts reordering: decode pts = [1000, 3000, 0, 2000] -> sorted [0, 1000, 2000, 3000]
+    let v_stts_b = std.bytes.Bytes.new()
+    v_stts_b.push_u32_be(1u32); v_stts_b.push_u32_be(4u32); v_stts_b.push_u32_be(1000u32)
+    let v_stts = make_full_box("stts", 0u8, 0u32, v_stts_b.view_of())
+
+    let v_ctts_b = std.bytes.Bytes.new()
+    v_ctts_b.push_u32_be(4u32)
+    v_ctts_b.push_u32_be(1u32); v_ctts_b.push_u32_be(1000u32) // dts 0 -> pts 1000
+    v_ctts_b.push_u32_be(1u32); v_ctts_b.push_u32_be(2000u32) // dts 1000 -> pts 3000
+    v_ctts_b.push_u32_be(1u32); v_ctts_b.push_u32_be(0u32)    // dts 2000 -> pts 2000
+    v_ctts_b.push_u32_be(1u32); v_ctts_b.push_u32_be(0u32)    // dts 3000 -> pts 3000? Wait: use elst=1000 below
+    let _ = v_ctts_b
+    // Clean ctts v1: dts [0, 1000, 2000, 3000] + cts [1000, 2000, -1000, -1000] - elst(1000) -> pts [0, 2000, 0? no: 1000, 2000]
+    // Even cleaner: no elst, ctts v1 = [0, 2000, 0, -1000] -> pts = [0, 3000, 2000, 2000]? Let's use exact [0, 2000, -1000, -1000]:
+    // dts 0 + 0 = 0 (key); dts 1000 + 2000 = 3000; dts 2000 - 1000 = 1000; dts 3000 - 1000 = 2000!
+    // Presentation order: 0 (key), 1000, 2000, 3000!
+    let ctts1_b = std.bytes.Bytes.new()
+    ctts1_b.push_u32_be(4u32)
+    ctts1_b.push_u32_be(1u32); ctts1_b.push_u32_be(0u32)
+    ctts1_b.push_u32_be(1u32); ctts1_b.push_u32_be(2000u32)
+    ctts1_b.push_u32_be(1u32); ctts1_b.push_u32_be(4294966296u32) // -1000i32
+    ctts1_b.push_u32_be(1u32); ctts1_b.push_u32_be(4294966296u32) // -1000i32
+    let v_ctts = make_full_box("ctts", 1u8, 0u32, ctts1_b.view_of())
+
+    let v_stss_b = std.bytes.Bytes.new()
+    v_stss_b.push_u32_be(2u32); v_stss_b.push_u32_be(1u32); v_stss_b.push_u32_be(3u32)
+    let v_stss = make_full_box("stss", 0u8, 0u32, v_stss_b.view_of())
+
+    let v_stsc_b = std.bytes.Bytes.new()
+    v_stsc_b.push_u32_be(1u32); v_stsc_b.push_u32_be(1u32); v_stsc_b.push_u32_be(4u32); v_stsc_b.push_u32_be(1u32)
+    let v_stsc = make_full_box("stsc", 0u8, 0u32, v_stsc_b.view_of())
+
+    let v_stsz_b = std.bytes.Bytes.new()
+    v_stsz_b.push_u32_be(4u32); v_stsz_b.push_u32_be(4u32)
+    let v_stsz = make_full_box("stsz", 0u8, 0u32, v_stsz_b.view_of())
+
+    let v_stco_b = std.bytes.Bytes.new()
+    v_stco_b.push_u32_be(1u32); v_stco_b.push_u32_be(0u32)
+    let v_stco = make_full_box("stco", 0u8, 0u32, v_stco_b.view_of())
+
+    let v_stbl_b = std.bytes.Bytes.new()
+    v_stbl_b.push_bytes(v_stsd.view_of())
+    v_stbl_b.push_bytes(v_stts.view_of())
+    v_stbl_b.push_bytes(v_ctts.view_of())
+    v_stbl_b.push_bytes(v_stss.view_of())
+    v_stbl_b.push_bytes(v_stsc.view_of())
+    v_stbl_b.push_bytes(v_stsz.view_of())
+    v_stbl_b.push_bytes(v_stco.view_of())
+    let v_trak = make_test_trak(
+        make_test_tkhd(1u32, 4000u32, 320u32, 180u32).view_of(),
+        make_test_mdhd(1000u32, 4000u32).view_of(),
+        make_test_hdlr("vide").view_of(),
+        make_box("stbl", v_stbl_b.view_of()).view_of(),
+    )
+
+    // Audio track: mp4a with esds (AAC-LC), 5 samples of 1024 ticks, elst media_time=1024 (1 priming discard -> nb_read_frames=4)
+    let esds = make_test_esds_aac_lc()
+    let mp4a_b = std.bytes.Bytes.new()
+    let z: u64 = 0u64
+    while z < 6u64 { mp4a_b.push_byte(0u8); z = z + 1u64 }
+    mp4a_b.push_u16_be(1u16) // data_ref_index
+    mp4a_b.push_u16_be(0u16) // version 0
+    mp4a_b.push_u16_be(0u16); mp4a_b.push_u32_be(0u32)
+    mp4a_b.push_u16_be(2u16) // channels
+    mp4a_b.push_u16_be(16u16) // sample_size
+    mp4a_b.push_u32_be(0u32)
+    mp4a_b.push_u32_be(48000u32 << 16u32)
+    mp4a_b.push_bytes(esds.view_of())
+    let a_stsd_b = std.bytes.Bytes.new()
+    a_stsd_b.push_u32_be(1u32)
+    a_stsd_b.push_bytes(make_box("mp4a", mp4a_b.view_of()).view_of())
+    let a_stsd = make_full_box("stsd", 0u8, 0u32, a_stsd_b.view_of())
+
+    let a_stts_b = std.bytes.Bytes.new()
+    a_stts_b.push_u32_be(1u32); a_stts_b.push_u32_be(5u32); a_stts_b.push_u32_be(1024u32)
+    let a_stts = make_full_box("stts", 0u8, 0u32, a_stts_b.view_of())
+    let a_stsc_b = std.bytes.Bytes.new()
+    a_stsc_b.push_u32_be(1u32); a_stsc_b.push_u32_be(1u32); a_stsc_b.push_u32_be(5u32); a_stsc_b.push_u32_be(1u32)
+    let a_stsc = make_full_box("stsc", 0u8, 0u32, a_stsc_b.view_of())
+    let a_stsz_b = std.bytes.Bytes.new()
+    a_stsz_b.push_u32_be(4u32); a_stsz_b.push_u32_be(5u32)
+    let a_stsz = make_full_box("stsz", 0u8, 0u32, a_stsz_b.view_of())
+    let a_stco_b = std.bytes.Bytes.new()
+    a_stco_b.push_u32_be(1u32); a_stco_b.push_u32_be(0u32)
+    let a_stco = make_full_box("stco", 0u8, 0u32, a_stco_b.view_of())
+
+    let a_stbl_b = std.bytes.Bytes.new()
+    a_stbl_b.push_bytes(a_stsd.view_of())
+    a_stbl_b.push_bytes(a_stts.view_of())
+    a_stbl_b.push_bytes(a_stsc.view_of())
+    a_stbl_b.push_bytes(a_stsz.view_of())
+    a_stbl_b.push_bytes(a_stco.view_of())
+
+    // edts/elst v0: entry_count=1, seg_dur=100 (movie_ts=1000 -> ~4800 ticks), media_time=1024, media_rate=1
+    let elst_b = std.bytes.Bytes.new()
+    elst_b.push_u32_be(1u32)
+    elst_b.push_u32_be(100u32)
+    elst_b.push_u32_be(1024u32)
+    elst_b.push_u16_be(1u16); elst_b.push_u16_be(0u16)
+    let edts = make_box("edts", make_full_box("elst", 0u8, 0u32, elst_b.view_of()).view_of())
+
+    let a_minf = make_box("minf", make_box("stbl", a_stbl_b.view_of()).view_of())
+    let a_mdia_b = std.bytes.Bytes.new()
+    a_mdia_b.push_bytes(make_test_mdhd(48000u32, 5120u32).view_of())
+    a_mdia_b.push_bytes(make_test_hdlr("soun").view_of())
+    a_mdia_b.push_bytes(a_minf.view_of())
+    let a_trak_b = std.bytes.Bytes.new()
+    a_trak_b.push_bytes(make_test_tkhd(2u32, 100u32, 0u32, 0u32).view_of())
+    a_trak_b.push_bytes(edts.view_of())
+    a_trak_b.push_bytes(make_box("mdia", a_mdia_b.view_of()).view_of())
+    let a_trak = make_box("trak", a_trak_b.view_of())
+
+    let moov_b = std.bytes.Bytes.new()
+    moov_b.push_bytes(make_test_mvhd(1000u32, 4000u32).view_of())
+    moov_b.push_bytes(v_trak.view_of())
+    moov_b.push_bytes(a_trak.view_of())
+    out.push_bytes(make_box("moov", moov_b.view_of()).view_of())
+
+    // 36 bytes of mdat payload (>= 20 bytes)
+    let mdat_pay: [u8; 36] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    out.push_bytes(make_box("mdat", mdat_pay).view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "probe_native supports frame-table queries, -count_frames, HEVC hvcC, and AAC esds profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_frames_cnt_")?
+        defer dir.close()?
+        let mp4_path = std.path.join(dir.path(), "hevc_aac.mp4")
+        std.sys.Fs.write(mp4_path, make_test_hevc_aac_mp4())?
+
+        // 1. default=nw=1 with profile & level across video (HEVC hvcC) + audio (AAC esds) -> NO missing_video_config!
+        let .Some(q_prof) = ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error",
+            "-show_entries", "stream=codec_name,profile,level,width,height,r_frame_rate,nb_frames,duration,bit_rate",
+            "-of", "default=nw=1",
+            mp4_path.clone(),
+        ]) else { assert false; return }
+        let .Some(info) = ffmpeg_blood.probe_native.inspect_file(mp4_path) else { assert false; return }
+        assert !ffmpeg_blood.probe_native.needs_video_config(info, q_prof)
+        let out_prof = ffmpeg_blood.probe_native.format_probe_output(info, q_prof).to_str()?
+        assert out_prof.contains("codec_name=hevc\nprofile=Main\nwidth=320\nheight=180\nlevel=60\n")
+        assert out_prof.contains("codec_name=aac\nprofile=LC\n")
+
+        // 2. -count_frames with stream=nb_read_frames (video=4, AAC=5-1 priming=4)
+        let .Some(q_cnt_v) = ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error", "-count_frames", "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", mp4_path.clone(),
+        ]) else { assert false; return }
+        assert q_cnt_v.count_frames
+        assert !ffmpeg_blood.probe_native.needs_count_frames_fallback(info, q_cnt_v)
+        assert ffmpeg_blood.probe_native.format_probe_output(info, q_cnt_v).to_str()? == "4\n"
+
+        let .Some(q_cnt_all) = ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error", "-count_frames",
+            "-show_entries", "stream=index,codec_name,nb_read_frames", "-of", "json", mp4_path.clone(),
+        ]) else { assert false; return }
+        assert !ffmpeg_blood.probe_native.needs_count_frames_fallback(info, q_cnt_all)
+        let out_cnt_json = ffmpeg_blood.probe_native.format_probe_output(info, q_cnt_all).to_str()?
+        assert out_cnt_json.contains("\"codec_name\": \"hevc\"")
+        assert out_cnt_json.contains("\"codec_name\": \"aac\"")
+        assert out_cnt_json.contains("\"nb_read_frames\": \"4\"")
+
+        // 3. Presentation-order frame-table queries (CSV, default, JSON) with B-frame ctts reordering
+        let .Some(q_fr) = ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "frame=pts_time,key_frame", "-of", "csv=p=0", mp4_path.clone(),
+        ]) else { assert false; return }
+        assert q_fr.show_frames
+        let fr_res = ffmpeg_blood.probe_native.inspect_mp4_frames_with_reason(mp4_path, q_fr.select_stream)
+        assert fr_res.1.is_empty()
+        let .Some(pair) = fr_res.0 else { assert false; return }
+        let fr_csv = ffmpeg_blood.probe_native.format_probe_output_with_packets(pair.0, q_fr, pair.1).to_str()?
+        // Sorted by pts: 0 (key=1), 1000 (sample 3, key=1), 2000 (key=0), 3000 (key=0)
+        assert fr_csv == "1,0.000000\n1,1.000000\n0,2.000000\n0,3.000000\n"
+
+        let .Some(q_be) = ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error", "-select_streams", "v:0", "-show_frames",
+            "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0", mp4_path.clone(),
+        ]) else { assert false; return }
+        let be_csv = ffmpeg_blood.probe_native.format_probe_output_with_packets(pair.0, q_be, pair.1).to_str()?
+        assert be_csv == "0.000000\n1.000000\n2.000000\n3.000000\n"
+
+        // 4. Bare -show_frames and frame=pict_type must still fall back cleanly
+        assert ffmpeg_blood.probe_native.parse_ffprobe_args(["-v", "error", "-show_frames", mp4_path.clone()]).is_none()
+        assert ffmpeg_blood.probe_native.parse_ffprobe_args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=key_frame,pict_type", "-of", "csv=p=0", mp4_path,
+        ]).is_none()
+    }
+}
+
+test "video_frames multi-frame %0Nd.png pattern extraction E2E and planner flags" {
+    // Pattern parser & formatter unit tests
+    let .Some(p3) = ffmpeg_blood.video_frames.parse_output_pattern("/tmp/out_%03d.png") else { assert false; return }
+    assert ffmpeg_blood.video_frames.format_output_pattern(p3, 0i64) == "/tmp/out_000.png"
+    assert ffmpeg_blood.video_frames.format_output_pattern(p3, 7i64) == "/tmp/out_007.png"
+    assert ffmpeg_blood.video_frames.format_output_pattern(p3, 1234i64) == "/tmp/out_1234.png"
+    let .Some(p0) = ffmpeg_blood.video_frames.parse_output_pattern("a%%b_%d.jpg") else { assert false; return }
+    assert ffmpeg_blood.video_frames.format_output_pattern(p0, 5i64) == "a%b_5.jpg"
+    assert ffmpeg_blood.video_frames.parse_output_pattern("plain.png").is_none()
+    assert ffmpeg_blood.video_frames.parse_output_pattern("bad_%03x.png").is_none()
+    assert ffmpeg_blood.video_frames.parse_output_pattern("bad_%03d_%03d.png").is_none()
+
+    // Planner detection for real overnight patterns
+    assert ffmpeg_blood.planner.detect_video_frame_op([
+        "-v", "error", "-y", "-i", "in.mp4",
+        "-vf", "select='eq(n,0)+eq(n,3)+eq(n,5)'",
+        "-fps_mode", "vfr", "-start_number", "0", "out_%03d.png",
+    ]).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op([
+        "-v", "error", "-y", "-i", "in.mp4",
+        "-vf", "select='eq(n,1)+eq(n,4)'",
+        "-vsync", "0", "-frame_pts", "1", "-compression_level", "1", "out_%03d.png",
+    ]).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op([
+        "-v", "error", "-y", "-i", "in.mp4", "-vf", "fps=2,scale=32:32", "out_%03d.png",
+    ]).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op([
+        "-loglevel", "error", "-y", "-i", "in.mp4",
+        "-vf", "select='eq(n,2)'", "-frames:v", "1", "-fps_mode", "vfr", "single.png",
+    ]).is_some()
+
+    // E2E VideoToolbox multi-frame extraction on bundled 6-frame H.264 clip
+    provide { std.sys.Host, ffmpeg_blood.video_frames.VtDecode } {
+        if !ffmpeg_blood.video_frames.is_available() {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("fb_vt_multi_")?
+        defer dir.close()?
+        let mp4_path = std.path.join(dir.path(), "clip.mp4")
+        std.sys.Fs.write(mp4_path, sample_h264_64x64_6f_mp4())?
+
+        // 1. select + -fps_mode vfr + -start_number 0 -> out_000.png, out_001.png, out_002.png
+        let pat1 = std.path.join(dir.path(), "sel_%03d.png")
+        let .Some(op1) = ffmpeg_blood.planner.detect_video_frame_op([
+            "-v", "error", "-y", "-i", mp4_path.clone(),
+            "-vf", "select='eq(n,0)+eq(n,3)+eq(n,5)'",
+            "-fps_mode", "vfr", "-start_number", "0", pat1,
+        ]) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op1) == ""
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "sel_000.png"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "sel_001.png"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "sel_002.png"))?
+        assert !(std.sys.Fs.exists(std.path.join(dir.path(), "sel_003.png"))?)
+
+        // 2. select + -fps_mode vfr + -frame_pts 1 -> pts_000.png, pts_003.png, pts_005.png
+        let pat2 = std.path.join(dir.path(), "pts_%03d.png")
+        let .Some(op2) = ffmpeg_blood.planner.detect_video_frame_op([
+            "-v", "error", "-y", "-i", mp4_path.clone(),
+            "-vf", "select='eq(n,0)+eq(n,3)+eq(n,5)'",
+            "-fps_mode", "vfr", "-frame_pts", "1", pat2,
+        ]) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op2) == ""
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "pts_000.png"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "pts_003.png"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "pts_005.png"))?
+
+        // 3. -n guard blocks when any target pattern file already exists
+        let pat_n = std.path.join(dir.path(), "sel_%03d.png")
+        let .Some(op_n) = ffmpeg_blood.planner.detect_video_frame_op([
+            "-n", "-i", mp4_path,
+            "-vf", "select='eq(n,0)+eq(n,3)'",
+            "-fps_mode", "vfr", "-start_number", "0", pat_n,
+        ]) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op_n) == "vt_dst_blocked"
+    }
+}
+
+test "planner distinguishes 10bit from non_420_pix_fmt and metric framemd5 handles pix_fmt safely" {
+    let p_rgb = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-pix_fmt", "rgb24", "-c:v", "rawvideo", "-f", "image2", "out_%03d.rgb"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_rgb.fallback_reason == "non_420_pix_fmt"
+
+    let p_gray = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-pix_fmt", "gray", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_gray.fallback_reason == "non_420_pix_fmt"
+
+    let p_10 = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_10.fallback_reason == "10bit"
+
+    let p_p010 = ffmpeg_blood.planner.build_plan(
+        ["-y", "-i", "in.mp4", "-pix_fmt", "p010le", "-c:v", "libx265", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.VideoToolbox,
+    )
+    assert p_p010.fallback_reason == "10bit"
+
+    // MP4 framemd5 accepts -y, -v error, -map 0:v:0, -an, and -pix_fmt yuv420p
+    assert ffmpeg_blood.planner.detect_metric_op([
+        "-v", "error", "-y", "-i", "in.mp4", "-map", "0:v:0", "-an", "-pix_fmt", "yuv420p", "-f", "framemd5", "-",
+    ]).is_some()
+    // MP4 framemd5 with -pix_fmt rgb24 falls back cleanly (preserving libswscale MD5 parity)
+    assert ffmpeg_blood.planner.detect_metric_op([
+        "-v", "error", "-y", "-i", "in.mp4", "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "framemd5", "-",
+    ]).is_none()
+    // PNG framemd5 accepts -pix_fmt rgb24 (bit-exact for 24-bit RGB PNG)
+    assert ffmpeg_blood.planner.detect_metric_op([
+        "-v", "error", "-y", "-i", "frame.png", "-pix_fmt", "rgb24", "-f", "framemd5", "-",
+    ]).is_some()
 }

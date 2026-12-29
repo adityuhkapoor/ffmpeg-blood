@@ -415,6 +415,7 @@ pub enum MetricOp {
     },
     FrameMd5 {
         input: str,
+        require_rgb24: bool,
     },
     PsnrMp4 {
         input_a: str,
@@ -1259,20 +1260,32 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
     .None
 }
 
-/// Detect single-input MP4/MOV -> PNG/JPEG frame extraction & contact-sheet invocations
-/// eligible for the native VideoToolbox hardware decode fast-path:
-///   `[-y|-n] [-ss T] -i in.(mp4|mov|m4v) [-vf <fps|select|crop|scale|setsar|tile>] [-frames:v 1] [-update 1] [-q:v N] out.(png|jpg|jpeg)`
+/// Detect single-input MP4/MOV -> PNG/JPEG frame extraction (single-file, contact-sheet `tile=`,
+/// or multi-frame `%d` / `%0Nd` pattern) eligible for the native VideoToolbox hardware decode fast-path:
+///   `[-y|-n] [-ss T] -i in.(mp4|mov|m4v) [-map 0:v:0] [-vf <fps|select|crop|scale|setsar|tile>]`
+///   `[-fps_mode vfr|passthrough|0 | -vsync 0|vfr] [-start_number N] [-frame_pts 1] [-enc_time_base demux]`
+///   `[-frames:v N] [-update 1] [-q:v Q] [-compression_level L] out.(png|jpg|jpeg)`
 pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames.VideoFrameOp> {
     let input: Option<str> = .None
     let output: Option<str> = .None
+    let output_pattern: Option<ffmpeg_blood.video_frames.OutputPattern> = .None
     let overwrite = false
     let start_us: u64 = 0u64
     let saw_ss = false
     let vf_spec: Option<str> = .None
     let jpeg_qv: Option<u8> = .None
     let vcodec_spec: Option<str> = .None
-    let has_frames_1 = false
+    let max_frames: Option<u64> = .None
     let has_update_1 = false
+    let is_vfr = false
+    let saw_fps_mode = false
+    let start_number: i64 = 1i64
+    let saw_start_number = false
+    let frame_pts = false
+    let enc_time_base = ffmpeg_blood.video_frames.EncTimeBase.Default
+    let saw_enc_time_base = false
+    let saw_compression_level = false
+    let has_map = false
 
     let i: u64 = 0u64
     while i < orig.len() {
@@ -1305,10 +1318,14 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
             saw_ss = true
             i = i + 2u64
         } else if (a == "-frames:v" || a == "-vframes" || a == "-frames") && i + 1u64 < orig.len() {
-            if orig[i + 1u64] != "1" {
+            if max_frames.is_some() {
                 return .None
             }
-            has_frames_1 = true
+            let .Some(n) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            if n == 0u64 {
+                return .None
+            }
+            max_frames = .Some(n)
             i = i + 2u64
         } else if a == "-update" && i + 1u64 < orig.len() {
             let uv = to_ascii_lower(orig[i + 1u64])
@@ -1316,6 +1333,84 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
                 return .None
             }
             has_update_1 = true
+            i = i + 2u64
+        } else if a == "-fps_mode" && i + 1u64 < orig.len() {
+            if saw_fps_mode {
+                return .None
+            }
+            let fm = to_ascii_lower(orig[i + 1u64].trim())
+            if fm == "vfr" || fm == "passthrough" || fm == "0" {
+                is_vfr = true
+            } else if fm == "cfr" || fm == "1" || fm == "auto" || fm == "-1" {
+                is_vfr = false
+            } else {
+                return .None
+            }
+            saw_fps_mode = true
+            i = i + 2u64
+        } else if a == "-vsync" && i + 1u64 < orig.len() {
+            if saw_fps_mode {
+                return .None
+            }
+            let vs = to_ascii_lower(orig[i + 1u64].trim())
+            if vs == "0" || vs == "vfr" || vs == "2" || vs == "passthrough" {
+                is_vfr = true
+            } else if vs == "1" || vs == "cfr" || vs == "auto" || vs == "-1" {
+                is_vfr = false
+            } else {
+                return .None
+            }
+            saw_fps_mode = true
+            i = i + 2u64
+        } else if a == "-start_number" && i + 1u64 < orig.len() {
+            if saw_start_number {
+                return .None
+            }
+            let .Some(sn) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            if sn > 1000000000u64 {
+                return .None
+            }
+            start_number = sn.to_i64()
+            saw_start_number = true
+            i = i + 2u64
+        } else if a == "-frame_pts" && i + 1u64 < orig.len() {
+            let fp = to_ascii_lower(orig[i + 1u64].trim())
+            if fp == "1" || fp == "true" {
+                frame_pts = true
+            } else if fp == "0" || fp == "false" {
+                frame_pts = false
+            } else {
+                return .None
+            }
+            i = i + 2u64
+        } else if a == "-enc_time_base" && i + 1u64 < orig.len() {
+            if saw_enc_time_base {
+                return .None
+            }
+            let etb = to_ascii_lower(orig[i + 1u64].trim())
+            if etb == "demux" || etb == "0" {
+                enc_time_base = ffmpeg_blood.video_frames.EncTimeBase.Demux
+            } else {
+                return .None
+            }
+            saw_enc_time_base = true
+            i = i + 2u64
+        } else if a == "-compression_level" && i + 1u64 < orig.len() {
+            let .Some(cl) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            if cl > 100u64 {
+                return .None
+            }
+            saw_compression_level = true
+            i = i + 2u64
+        } else if a == "-map" && i + 1u64 < orig.len() {
+            if has_map {
+                return .None
+            }
+            let m = to_ascii_lower(orig[i + 1u64].trim())
+            if m != "0:v:0" && m != "0:v" && m != "0:0" && m != "0" {
+                return .None
+            }
+            has_map = true
             i = i + 2u64
         } else if (a == "-q:v" || a == "-qscale:v" || a == "-q") && i + 1u64 < orig.len() {
             let .Some(qv) = parse_jpeg_qv(orig[i + 1u64]) else { return .None }
@@ -1346,10 +1441,17 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
         } else if a.starts_with("-") {
             return .None
         } else {
-            if output.is_some() || !is_native_image_path(a) {
+            if output.is_some() {
                 return .None
             }
-            output = .Some(a.clone())
+            if is_native_image_path(a) {
+                output = .Some(a.clone())
+            } else if ffmpeg_blood.video_frames.parse_output_pattern(a) is .Some(pat) {
+                output = .Some(a.clone())
+                output_pattern = .Some(pat)
+            } else {
+                return .None
+            }
             i = i + 1u64
         }
     }
@@ -1359,8 +1461,11 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
     if inp == outp {
         return .None
     }
+    let out_l = to_ascii_lower(outp)
+    if saw_compression_level && !out_l.ends_with(".png") {
+        return .None
+    }
     if vcodec_spec is .Some(vc) {
-        let out_l = to_ascii_lower(outp)
         let ok_vc = (vc == "mjpeg" && (out_l.ends_with(".jpg") || out_l.ends_with(".jpeg")))
             || (vc == "png" && out_l.ends_with(".png"))
         if !ok_vc {
@@ -1380,14 +1485,46 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
         post_ops = parsed.3
     }
 
-    // Require single-output intent (`-frames:v 1`, `-update 1`, or `tile=`).
-    if !has_frames_1 && !has_update_1 && tile_opt.is_none() {
-        return .None
+    let is_frames_1 = match max_frames {
+        .Some(n) => n == 1u64,
+        .None => false,
+    }
+
+    if output_pattern.is_some() {
+        // Multi-file `%d` / `%0Nd` pattern output.
+        if tile_opt.is_some() || has_update_1 {
+            return .None
+        }
+        match select {
+            ffmpeg_blood.video_frames.FrameSelect.Indices(_) => {
+                // Without `-fps_mode vfr`/`passthrough`/`0` (or `-vsync 0`/`vfr`),
+                // upstream ffmpeg duplicates selected frames to CFR; require VFR or `-frames:v 1`.
+                if !is_vfr && !is_frames_1 {
+                    return .None
+                }
+            }
+            ffmpeg_blood.video_frames.FrameSelect.SingleAtStart => {
+                select = ffmpeg_blood.video_frames.FrameSelect.AllFromStart
+            }
+            _ => {}
+        }
+    } else {
+        // Single-file output: require single-output intent (`-frames:v 1`, `-update 1`, or `tile=`).
+        if !is_frames_1 && !has_update_1 && tile_opt.is_none() {
+            return .None
+        }
+        if max_frames.is_some() && !is_frames_1 {
+            return .None
+        }
+        if frame_pts || saw_start_number || saw_enc_time_base {
+            return .None
+        }
     }
 
     .Some(ffmpeg_blood.video_frames.VideoFrameOp {
         input: inp,
         output: outp,
+        output_pattern,
         start_us,
         select,
         pre_ops,
@@ -1395,6 +1532,10 @@ pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames
         post_ops,
         overwrite,
         jpeg_qv,
+        start_number,
+        frame_pts,
+        enc_time_base,
+        max_frames,
     })
 }
 
@@ -1422,6 +1563,7 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
     let output: Option<str> = .None
     let out_fmt: Option<str> = .None
     let fc_spec: Option<str> = .None
+    let pix_fmt: Option<str> = .None
     let emit_info = true
     let has_frames_1 = false
     let has_map = false
@@ -1450,6 +1592,12 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
                 return .None
             }
             has_map = true
+            i = i + 2u64
+        } else if a == "-pix_fmt" && i + 1u64 < orig.len() {
+            if pix_fmt.is_some() {
+                return .None
+            }
+            pix_fmt = .Some(to_ascii_lower(orig[i + 1u64].trim()))
             i = i + 2u64
         } else if a == "-i" && i + 1u64 < orig.len() {
             if output.is_some() {
@@ -1503,16 +1651,27 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
         let inp = inputs[0u64]
         let low = to_ascii_lower(inp)
         if low.ends_with(".png") {
-            return .Some(MetricOp.FrameMd5 { input: inp.clone() })
+            let req_rgb24 = match pix_fmt {
+                .None => false,
+                .Some(pf) => if pf == "rgb24" { true } else { return .None },
+            }
+            return .Some(MetricOp.FrameMd5 { input: inp.clone(), require_rgb24: req_rgb24 })
         }
         if is_mp4_like_path(inp) && !has_frames_1 {
+            // Only native yuv420p matches upstream libswscale MD5 bit-for-bit;
+            // explicit `-pix_fmt rgb24` falls back cleanly to preserve exact MD5 parity.
+            if pix_fmt is .Some(pf) {
+                if pf != "yuv420p" {
+                    return .None
+                }
+            }
             return .Some(MetricOp.FrameMd5Mp4 { input: inp.clone() })
         }
         return .None
     }
 
     if fmt == "null" {
-        if inputs.len() != 2u64 || !is_null_sink_path(outp) || has_map {
+        if inputs.len() != 2u64 || !is_null_sink_path(outp) || has_map || pix_fmt.is_some() {
             return .None
         }
         let .Some(fc) = fc_spec else { return .None }
@@ -1540,6 +1699,28 @@ pub fn detect_metric_op(orig: Vec<str>) -> Option<MetricOp> {
     }
 
     .None
+}
+
+priv fn is_high_bitdepth_pix_fmt(pf: str) -> bool {
+    let l = to_ascii_lower(pf)
+    l.contains("10le")
+        || l.contains("10be")
+        || l.contains("12le")
+        || l.contains("12be")
+        || l.contains("14le")
+        || l.contains("14be")
+        || l.contains("16le")
+        || l.contains("16be")
+        || l.contains("p010")
+        || l.contains("p016")
+        || l.contains("p210")
+        || l.contains("p410")
+        || l.contains("rgb48")
+        || l.contains("rgba64")
+        || l.contains("bgr48")
+        || l.contains("bgra64")
+        || l.contains("f32")
+        || l.contains("f16")
 }
 
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
@@ -1648,6 +1829,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let out_forbid_hw_enc = false
     let has_x264_params = false
     let has_lossless = false
+    let has_high_bitdepth_pix_fmt = false
     let has_non_420_pix_fmt = false
     let out_forbid_aac_at = false
     let out_is_stdout = false
@@ -1689,7 +1871,11 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             let pf = orig[j + 1u64].clone()
             if pf != "yuv420p" && pf != "nv12" {
                 out_forbid_hw_enc = true
-                has_non_420_pix_fmt = true
+                if is_high_bitdepth_pix_fmt(pf) {
+                    has_high_bitdepth_pix_fmt = true
+                } else {
+                    has_non_420_pix_fmt = true
+                }
             }
             out_pix_fmt = .Some(pf)
             j = j + 2u64
@@ -2096,8 +2282,10 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         "x264_params"
     } else if has_lossless {
         "lossless"
-    } else if has_non_420_pix_fmt {
+    } else if has_high_bitdepth_pix_fmt {
         "10bit"
+    } else if has_non_420_pix_fmt {
+        "non_420_pix_fmt"
     } else if is_image_output {
         "image_output"
     } else if out_forbid_hw_enc {

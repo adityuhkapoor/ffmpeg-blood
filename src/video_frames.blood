@@ -54,8 +54,22 @@ pub struct TileSpec {
     pub bg_a: u8,
 }
 
+pub struct OutputPattern {
+    pub prefix: str,
+    pub suffix: str,
+    pub width: u64,
+    pub zero_pad: bool,
+}
+
+@derive(Copy, Eq)
+pub enum EncTimeBase {
+    Default,
+    Demux,
+}
+
 pub enum FrameSelect {
     SingleAtStart,
+    AllFromStart,
     Fps { num: f64, den: f64 },
     Indices(Vec<u64>),
 }
@@ -63,6 +77,7 @@ pub enum FrameSelect {
 pub struct VideoFrameOp {
     pub input: str,
     pub output: str,
+    pub output_pattern: Option<OutputPattern>,
     pub start_us: u64,
     pub select: FrameSelect,
     pub pre_ops: Vec<ffmpeg_blood.image_sheet.ImgFilter>,
@@ -70,6 +85,127 @@ pub struct VideoFrameOp {
     pub post_ops: Vec<ffmpeg_blood.image_sheet.ImgFilter>,
     pub overwrite: bool,
     pub jpeg_qv: Option<u8>,
+    pub start_number: i64,
+    pub frame_pts: bool,
+    pub enc_time_base: EncTimeBase,
+    pub max_frames: Option<u64>,
+}
+
+/// Parse a printf-style image sequence output pattern such as `out_%03d.png`, `frame_%d.jpg`,
+/// or `img_%04d.jpeg` (supporting `%%` literal escapes).
+/// Returns `.None` if the path has zero `%d` specifiers, more than one, unsupported specifiers,
+/// or a non-PNG/JPEG extension.
+pub fn parse_output_pattern(path: str) -> Option<OutputPattern> {
+    if path.is_empty() || path == "-" || path.starts_with("pipe:") {
+        return .None
+    }
+    let lower = ffmpeg_blood.planner.to_ascii_lower(path)
+    if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") {
+        return .None
+    }
+
+    let prefix_b = std.bytes.Bytes.with_capacity(path.len())
+    let suffix_b = std.bytes.Bytes.with_capacity(path.len())
+    let found = false
+    let width: u64 = 0u64
+    let zero_pad = false
+
+    let i: u64 = 0u64
+    let n = path.len()
+    while i < n {
+        let b = path.byte(i)
+        if b == 37u8 { // '%'
+            if i + 1u64 >= n {
+                return .None
+            }
+            let next = path.byte(i + 1u64)
+            if next == 37u8 { // '%%'
+                if found { suffix_b.push_byte(37u8) } else { prefix_b.push_byte(37u8) }
+                i = i + 2u64
+                continue
+            }
+            if found {
+                return .None
+            }
+            let j = i + 1u64
+            let zp = false
+            if j < n && path.byte(j) == 48u8 { // '0'
+                zp = true
+                j = j + 1u64
+            }
+            let w: u64 = 0u64
+            let digits: u64 = 0u64
+            while j < n {
+                let db = path.byte(j)
+                if db >= 48u8 && db <= 57u8 {
+                    w = w * 10u64 + (db - 48u8).to_u64()
+                    digits = digits + 1u64
+                    if digits > 2u64 || w > 16u64 {
+                        return .None
+                    }
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            if j >= n || path.byte(j) != 100u8 { // 'd'
+                return .None
+            }
+            found = true
+            width = w
+            zero_pad = zp && w > 0u64
+            i = j + 1u64
+        } else {
+            if found { suffix_b.push_byte(b) } else { prefix_b.push_byte(b) }
+            i = i + 1u64
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    let prefix = try { prefix_b.to_str()? } catch { std.Malformed { .. } => { return .None } }
+    let suffix = try { suffix_b.to_str()? } catch { std.Malformed { .. } => { return .None } }
+    .Some(OutputPattern { prefix, suffix, width, zero_pad })
+}
+
+/// Format an integer sequence index using an `OutputPattern` (matching C `printf("%0Nd", val)`).
+pub fn format_output_pattern(pat: OutputPattern, val: i64) -> str {
+    let neg = val < 0i64
+    let abs_v: u64 = if neg {
+        (0i64 - val).to_u64()
+    } else {
+        val.to_u64()
+    }
+    let digits = "$abs_v"
+    let raw_len = digits.len() + if neg { 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(pat.prefix.len() + pat.suffix.len() + 24u64)
+    out.push_str(pat.prefix)
+    if pat.width > raw_len {
+        let pad = pat.width - raw_len
+        if pat.zero_pad {
+            if neg { out.push_byte(45u8) }
+            let k: u64 = 0u64
+            while k < pad {
+                out.push_byte(48u8)
+                k = k + 1u64
+            }
+            out.push_str(digits)
+        } else {
+            let k: u64 = 0u64
+            while k < pad {
+                out.push_byte(32u8)
+                k = k + 1u64
+            }
+            if neg { out.push_byte(45u8) }
+            out.push_str(digits)
+        }
+    } else {
+        if neg { out.push_byte(45u8) }
+        out.push_str(digits)
+    }
+    out.push_str(pat.suffix)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn is_available() -> bool needs { VtDecode } {
@@ -205,7 +341,7 @@ priv fn parse_select_eq_n(raw_expr: str) -> Option<Vec<u64>> {
     if out.is_empty() {
         return .None
     }
-    // Sort ascending to match ffmpeg select output order.
+    // Sort ascending and deduplicate to match ffmpeg select output order.
     let i: u64 = 1u64
     while i < out.len() {
         let key = out[i]
@@ -217,7 +353,13 @@ priv fn parse_select_eq_n(raw_expr: str) -> Option<Vec<u64>> {
         out[j] = key
         i = i + 1u64
     }
-    .Some(out)
+    let uniq: Vec<u64> = Vec.with_capacity(out.len())
+    for v in out {
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != v {
+            uniq.push(v)
+        }
+    }
+    .Some(uniq)
 }
 
 /// Split a `-vf` string on unquoted, unescaped commas.
@@ -415,6 +557,7 @@ priv fn clone_image(img: ffmpeg_blood.image_sheet.Image) -> ffmpeg_blood.image_s
 }
 
 pub struct Timeline {
+    pub pts_ticks: Vec<i64>,
     pub pts_us: Vec<i64>,
     pub dts_us: Vec<i64>,
     pub dur_us: Vec<i64>,
@@ -455,12 +598,15 @@ pub fn build_timeline(track: ffmpeg_blood.mp4_edit.VideoDecodeTrack) -> Timeline
         mn
     }
 
+    let pts_ticks: Vec<i64> = Vec.with_capacity(n)
     let pts_us: Vec<i64> = Vec.with_capacity(n)
     let dts_us: Vec<i64> = Vec.with_capacity(n)
     let pres_order: Vec<u64> = Vec.with_capacity(n)
     let j: u64 = 0u64
     while j < n {
-        pts_us.push(signed_ticks_to_us(raw_pts_ticks[j] - base_pts, track.timescale))
+        let rel_pts = raw_pts_ticks[j] - base_pts
+        pts_ticks.push(rel_pts)
+        pts_us.push(signed_ticks_to_us(rel_pts, track.timescale))
         dts_us.push(signed_ticks_to_us(dts_ticks[j].to_i64() - base_pts, track.timescale))
         pres_order.push(j)
         j = j + 1u64
@@ -482,7 +628,7 @@ pub fn build_timeline(track: ffmpeg_blood.mp4_edit.VideoDecodeTrack) -> Timeline
 
     let last_idx = pres_order[n - 1u64]
     let end_us = pts_us[last_idx] + dur_us[last_idx]
-    Timeline { pts_us, dts_us, dur_us, pres_order, end_us }
+    Timeline { pts_ticks, pts_us, dts_us, dur_us, pres_order, end_us }
 }
 
 priv fn first_pres_pos_at_or_after(tl: Timeline, target_us: i64) -> Option<u64> {
@@ -516,6 +662,26 @@ priv fn nearest_pres_sample(tl: Timeline, target_us: i64) -> u64 {
     tl.pres_order[n - 1u64]
 }
 
+const MAX_MULTI_OUT_FRAMES: u64 = 256u64
+
+priv fn track_cfr_delta(track: ffmpeg_blood.mp4_edit.VideoDecodeTrack) -> Option<u64> {
+    if track.samples.is_empty() {
+        return .None
+    }
+    let d0 = track.samples[0u64].delta.to_u64()
+    if d0 == 0u64 {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < track.samples.len() {
+        if track.samples[i].delta.to_u64() != d0 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(d0)
+}
+
 priv fn select_sample_indices(op: VideoFrameOp, tl: Timeline) -> Option<Vec<u64>> {
     let n = tl.pres_order.len()
     if n == 0u64 {
@@ -526,17 +692,40 @@ priv fn select_sample_indices(op: VideoFrameOp, tl: Timeline) -> Option<Vec<u64>
         return .None
     }
 
+    let default_cap: u64 = match op.tile {
+        .Some(ts) => ts.cols.to_u64() * ts.rows.to_u64(),
+        .None => if op.output_pattern.is_some() { MAX_MULTI_OUT_FRAMES } else { 1u64 },
+    }
+    let cap: u64 = match op.max_frames {
+        .Some(mf) => if mf < default_cap { mf } else { default_cap },
+        .None => default_cap,
+    }
+    if cap == 0u64 {
+        return .None
+    }
+
     match op.select {
         FrameSelect.SingleAtStart => {
             let .Some(pos) = first_pres_pos_at_or_after(tl, start_i64) else { return .None }
             .Some([tl.pres_order[pos]])
         }
+        FrameSelect.AllFromStart => {
+            let .Some(base_pos) = first_pres_pos_at_or_after(tl, start_i64) else { return .None }
+            let avail = n - base_pos
+            if op.max_frames.is_none() && avail > MAX_MULTI_OUT_FRAMES {
+                return .None
+            }
+            let take = if avail < cap { avail } else { cap }
+            let out: Vec<u64> = Vec.with_capacity(take)
+            let k: u64 = 0u64
+            while k < take {
+                out.push(tl.pres_order[base_pos + k])
+                k = k + 1u64
+            }
+            if out.is_empty() { .None } else { .Some(out) }
+        }
         FrameSelect.Indices(idxs) => {
             let .Some(base_pos) = first_pres_pos_at_or_after(tl, start_i64) else { return .None }
-            let cap: u64 = match op.tile {
-                .Some(ts) => ts.cols.to_u64() * ts.rows.to_u64(),
-                .None => 1u64,
-            }
             let out: Vec<u64> = []
             for k in idxs {
                 let p = base_pos + k
@@ -555,10 +744,6 @@ priv fn select_sample_indices(op: VideoFrameOp, tl: Timeline) -> Option<Vec<u64>
             if period_us < 1000.0 {
                 return .None
             }
-            let cap: u64 = match op.tile {
-                .Some(ts) => ts.cols.to_u64() * ts.rows.to_u64(),
-                .None => 1u64,
-            }
             let out: Vec<u64> = []
             let k: u64 = 0u64
             while k < cap {
@@ -573,7 +758,77 @@ priv fn select_sample_indices(op: VideoFrameOp, tl: Timeline) -> Option<Vec<u64>
                 out.push(nearest_pres_sample(tl, target_us))
                 k = k + 1u64
             }
+            // If unbounded multi-file `fps=` hit MAX_MULTI_OUT_FRAMES with remaining video, fall back.
+            if op.tile.is_none() && op.output_pattern.is_some() && op.max_frames.is_none() && out.len() >= MAX_MULTI_OUT_FRAMES {
+                let next_bin = start_i64.to_f64() + (out.len().to_f64() * period_us)
+                if next_bin < tl.end_us.to_f64() {
+                    return .None
+                }
+            }
             if out.is_empty() { .None } else { .Some(out) }
+        }
+    }
+}
+
+priv fn compute_output_numbers(
+    op: VideoFrameOp,
+    track: ffmpeg_blood.mp4_edit.VideoDecodeTrack,
+    tl: Timeline,
+    requested: Vec<u64>,
+) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.with_capacity(requested.len())
+    if !op.frame_pts {
+        let i: u64 = 0u64
+        while i < requested.len() {
+            out.push(op.start_number + i.to_i64())
+            i = i + 1u64
+        }
+        return .Some(out)
+    }
+
+    if op.enc_time_base == EncTimeBase.Demux {
+        let is_fps = match op.select {
+            FrameSelect.Fps { .. } => true,
+            _ => false,
+        }
+        if is_fps || op.start_us > 0u64 {
+            return .None
+        }
+        for si in requested {
+            out.push(tl.pts_ticks[si])
+        }
+        return .Some(out)
+    }
+
+    // Default encoder timebase for `-frame_pts 1`:
+    //   - `vf_fps` emits 0-based output frame indices (timebase = 1/fps).
+    //   - CFR tracks without `-ss` emit `pts_ticks / frame_delta` (timebase = 1/r_frame_rate).
+    match op.select {
+        FrameSelect.Fps { .. } => {
+            if op.start_us > 0u64 {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < requested.len() {
+                out.push(i.to_i64())
+                i = i + 1u64
+            }
+            .Some(out)
+        }
+        _ => {
+            if op.start_us > 0u64 {
+                return .None
+            }
+            let .Some(delta) = track_cfr_delta(track) else { return .None }
+            let d_i64 = delta.to_i64()
+            for si in requested {
+                let pt = tl.pts_ticks[si]
+                if pt < 0i64 || (pt % d_i64) != 0i64 {
+                    return .None
+                }
+                out.push(pt / d_i64)
+            }
+            .Some(out)
         }
     }
 }
@@ -614,6 +869,98 @@ priv fn lookup_decoded(tags: Vec<u64>, target: u64) -> Option<u64> {
     .None
 }
 
+priv fn decode_unique_batch(
+    handle: u64,
+    fd: std.os.Fd,
+    track: ffmpeg_blood.mp4_edit.VideoDecodeTrack,
+    tl: Timeline,
+    unique: Vec<u64>,
+    mut sample_buf: std.bytes.Bytes,
+) -> Option<Vec<ffmpeg_blood.image_sheet.Image>> needs { std.sys.Fs, VtDecode } {
+    if VtDecode.reset_targets(handle) == 0i32 {
+        return .None
+    }
+    for ut in unique {
+        if VtDecode.add_target(handle, ut.to_i64()) == 0i32 {
+            return .None
+        }
+    }
+
+    // Group ascending unique targets by their nearest preceding sync sample (`stss`),
+    // feeding each minimal GOP prefix back-to-back before draining once.
+    let ui: u64 = 0u64
+    while ui < unique.len() {
+        let gop_start = find_gop_start(track.samples, unique[ui])
+        let max_idx = unique[ui]
+        let uj = ui + 1u64
+        while uj < unique.len() {
+            if find_gop_start(track.samples, unique[uj]) == gop_start {
+                max_idx = unique[uj]
+                uj = uj + 1u64
+            } else {
+                break
+            }
+        }
+
+        let si = gop_start
+        while si <= max_idx {
+            let samp = track.samples[si]
+            sample_buf.clear()
+            if samp.size > 0u64 {
+                let got = try {
+                    std.sys.Fs.read_at(fd, samp.offset, samp.size, mut sample_buf)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if got != samp.size {
+                    return .None
+                }
+            }
+            let keep: i32 = if contains_u64(unique, si) { 1i32 } else { 0i32 }
+            if VtDecode.decode_sample(
+                handle,
+                sample_buf.view_of(),
+                tl.pts_us[si],
+                tl.dts_us[si],
+                tl.dur_us[si],
+                si.to_i64(),
+                keep,
+            ) == 0i32 {
+                return .None
+            }
+            si = si + 1u64
+        }
+        ui = uj
+    }
+
+    if VtDecode.flush(handle) == 0i32 {
+        return .None
+    }
+
+    let decoded_imgs: Vec<ffmpeg_blood.image_sheet.Image> = Vec.with_capacity(unique.len())
+    let slot: u64 = 0u64
+    while slot < unique.len() {
+        let fw: i32 = 0i32
+        let fh: i32 = 0i32
+        if VtDecode.get_frame_info(handle, slot, mut fw, mut fh) == 0i32 || fw <= 0i32 || fh <= 0i32 {
+            return .None
+        }
+        let byte_len = fw.to_u64() * fh.to_u64() * 3u64
+        let rgb = std.bytes.Bytes.zeroed(byte_len)
+        if VtDecode.copy_frame(handle, slot, mut rgb.slice_mut(0u64, byte_len)) == 0i32 {
+            return .None
+        }
+        decoded_imgs.push(ffmpeg_blood.image_sheet.Image {
+            width: fw.to_u32(),
+            height: fh.to_u32(),
+            has_alpha: false,
+            pixels: std.bytes.Bytes.into_vec(move rgb),
+        })
+        slot = slot + 1u64
+    }
+    .Some(decoded_imgs)
+}
+
 priv fn decode_selected_frames(
     path: str,
     track: ffmpeg_blood.mp4_edit.VideoDecodeTrack,
@@ -644,115 +991,107 @@ priv fn decode_selected_frames(
         return .None
     }
 
-    let decoded_tags: Vec<u64> = Vec.with_capacity(unique.len())
-    let decoded_imgs: Vec<ffmpeg_blood.image_sheet.Image> = Vec.with_capacity(unique.len())
     let sample_buf = std.bytes.Bytes.new()
-    let ok = true
+    let imgs_opt = decode_unique_batch(handle, fd, track, tl, unique, mut sample_buf)
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+    VtDecode.close(handle)
+    let .Some(decoded_imgs) = imgs_opt else { return .None }
 
-    // Register all unique target frame tags up front so multiple GOP prefixes
-    // pipeline concurrently on the VideoToolbox Media Engine with a single flush.
-    if VtDecode.reset_targets(handle) == 0i32 {
-        ok = false
-    } else {
-        for ut in unique {
-            if VtDecode.add_target(handle, ut.to_i64()) == 0i32 {
-                ok = false
-                break
-            }
+    let ordered: Vec<ffmpeg_blood.image_sheet.Image> = Vec.with_capacity(requested.len())
+    for req in requested {
+        let .Some(di) = lookup_decoded(unique, req) else { return .None }
+        ordered.push(clone_image(decoded_imgs[di]))
+    }
+    .Some(ordered)
+}
+
+priv fn run_multi_frame_output(
+    op: VideoFrameOp,
+    pat: OutputPattern,
+    track: ffmpeg_blood.mp4_edit.VideoDecodeTrack,
+    tl: Timeline,
+    requested: Vec<u64>,
+) -> str needs { std.sys.Fs, VtDecode } {
+    let .Some(out_nums) = compute_output_numbers(op, track, tl, requested) else {
+        return "vt_select_failed"
+    }
+    let out_paths: Vec<str> = Vec.with_capacity(out_nums.len())
+    for num in out_nums {
+        let p = format_output_pattern(pat, num)
+        if ffmpeg_blood.image_sheet.dst_blocked(p, op.overwrite) {
+            return "vt_dst_blocked"
         }
+        out_paths.push(p)
     }
 
-    // Group ascending unique targets by their nearest preceding sync sample (`stss`),
-    // feeding each minimal GOP prefix back-to-back before draining once.
-    let ui: u64 = 0u64
-    while ui < unique.len() && ok {
-        let gop_start = find_gop_start(track.samples, unique[ui])
-        let max_idx = unique[ui]
-        let uj = ui + 1u64
-        while uj < unique.len() {
-            if find_gop_start(track.samples, unique[uj]) == gop_start {
-                max_idx = unique[uj]
-                uj = uj + 1u64
-            } else {
-                break
-            }
-        }
-
-        let si = gop_start
-        while si <= max_idx && ok {
-            let samp = track.samples[si]
-            sample_buf.clear()
-            if samp.size > 0u64 {
-                let got = try {
-                    std.sys.Fs.read_at(fd, samp.offset, samp.size, mut sample_buf)?
-                } catch {
-                    std.sys.IoError { .. } => 0u64
-                }
-                if got != samp.size {
-                    ok = false
-                    break
-                }
-            }
-            let keep: i32 = if contains_u64(unique, si) { 1i32 } else { 0i32 }
-            if VtDecode.decode_sample(
-                handle,
-                sample_buf.view_of(),
-                tl.pts_us[si],
-                tl.dts_us[si],
-                tl.dur_us[si],
-                si.to_i64(),
-                keep,
-            ) == 0i32 {
-                ok = false
-                break
-            }
-            si = si + 1u64
-        }
-        ui = uj
+    let handle = VtDecode.open(
+        track.codec_id,
+        track.extradata.view_of(),
+        track.width.to_i32(),
+        track.height.to_i32(),
+    )
+    if handle == 0u64 {
+        return "vt_decode_failed"
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(op.input, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else {
+        VtDecode.close(handle)
+        return "vt_decode_failed"
     }
 
-    if ok && VtDecode.flush(handle) == 0i32 {
-        ok = false
-    }
-
-    if ok {
-        let slot: u64 = 0u64
-        while slot < unique.len() {
-            let fw: i32 = 0i32
-            let fh: i32 = 0i32
-            if VtDecode.get_frame_info(handle, slot, mut fw, mut fh) == 0i32 || fw <= 0i32 || fh <= 0i32 {
-                ok = false
-                break
-            }
-            let byte_len = fw.to_u64() * fh.to_u64() * 3u64
-            let rgb = std.bytes.Bytes.zeroed(byte_len)
-            if VtDecode.copy_frame(handle, slot, mut rgb.slice_mut(0u64, byte_len)) == 0i32 {
-                ok = false
-                break
-            }
-            decoded_tags.push(unique[slot])
-            decoded_imgs.push(ffmpeg_blood.image_sheet.Image {
-                width: fw.to_u32(),
-                height: fh.to_u32(),
-                has_alpha: false,
-                pixels: std.bytes.Bytes.into_vec(move rgb),
-            })
-            slot = slot + 1u64
+    let sample_buf = std.bytes.Bytes.new()
+    let err = ""
+    let chunk_size: u64 = 16u64
+    let start_i: u64 = 0u64
+    while start_i < requested.len() && err.is_empty() {
+        let end_i = start_i + chunk_size
+        if end_i > requested.len() {
+            end_i = requested.len()
         }
+        let chunk_req: Vec<u64> = Vec.with_capacity(end_i - start_i)
+        let ci = start_i
+        while ci < end_i {
+            chunk_req.push(requested[ci])
+            ci = ci + 1u64
+        }
+        let chunk_unique = sort_unique_u64(chunk_req)
+        let batch_opt = decode_unique_batch(handle, fd, track, tl, chunk_unique, mut sample_buf)
+        let .Some(batch_imgs) = batch_opt else {
+            err = "vt_decode_failed"
+            break
+        }
+
+        let k: u64 = 0u64
+        while k < chunk_req.len() {
+            let .Some(di) = lookup_decoded(chunk_unique, chunk_req[k]) else {
+                err = "vt_decode_failed"
+                break
+            }
+            let fr = clone_image(batch_imgs[di])
+            let .Some(pre_img) = ffmpeg_blood.image_sheet.apply_filter_chain(fr, op.pre_ops) else {
+                err = "vt_filter_failed"
+                break
+            }
+            let .Some(final_img) = ffmpeg_blood.image_sheet.apply_filter_chain(pre_img, op.post_ops) else {
+                err = "vt_filter_failed"
+                break
+            }
+            if !ffmpeg_blood.image_sheet.write_image_file(out_paths[start_i + k], final_img, op.overwrite, op.jpeg_qv) {
+                err = "vt_write_failed"
+                break
+            }
+            k = k + 1u64
+        }
+        start_i = end_i
     }
 
     let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
     VtDecode.close(handle)
-    if !ok {
-        return .None
-    }
-
-    let ordered: Vec<ffmpeg_blood.image_sheet.Image> = Vec.with_capacity(requested.len())
-    for req in requested {
-        let .Some(di) = lookup_decoded(decoded_tags, req) else { return .None }
-        ordered.push(clone_image(decoded_imgs[di]))
-    }
-    .Some(ordered)
+    err
 }
 
 /// Execute a native VideoToolbox MP4 frame-extraction or contact-sheet job,
@@ -763,7 +1102,7 @@ pub fn run_video_frame_op_with_reason(op: VideoFrameOp) -> str needs { std.sys.F
     if !is_available() {
         return "vt_unavailable"
     }
-    if ffmpeg_blood.image_sheet.dst_blocked(op.output, op.overwrite) {
+    if op.output_pattern.is_none() && ffmpeg_blood.image_sheet.dst_blocked(op.output, op.overwrite) {
         return "vt_dst_blocked"
     }
     let .Some(track) = ffmpeg_blood.mp4_edit.load_video_decode_track(op.input) else {
@@ -773,6 +1112,13 @@ pub fn run_video_frame_op_with_reason(op: VideoFrameOp) -> str needs { std.sys.F
     let .Some(requested) = select_sample_indices(op, tl) else {
         return "vt_select_failed"
     }
+    if op.output_pattern is .Some(pat) {
+        if op.tile.is_some() {
+            return "vt_select_failed"
+        }
+        return run_multi_frame_output(op, pat, track, tl, requested)
+    }
+
     let .Some(raw_frames) = decode_selected_frames(op.input, track, tl, requested) else {
         return "vt_decode_failed"
     }
