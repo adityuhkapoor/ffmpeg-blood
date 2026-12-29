@@ -2660,3 +2660,372 @@ test "video_metrics VideoToolbox MP4 streaming compare, psnr, ssim, framemd5, an
         assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5_mp4(bad_mp4)
     }
 }
+
+priv fn make_box(tag: str, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    b
+}
+
+priv fn make_full_box(tag: str, ver: u8, flags: u32, body: [u8]) -> std.bytes.Bytes {
+    let inner = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    inner.push_byte(ver)
+    inner.push_byte(((flags >> 16u32) & 255u32).to_u8())
+    inner.push_byte(((flags >> 8u32) & 255u32).to_u8())
+    inner.push_byte((flags & 255u32).to_u8())
+    inner.push_bytes(body)
+    make_box(tag, inner.view_of())
+}
+
+priv fn make_test_tkhd(track_id: u32, dur: u32, w: u32, h: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32) // creation
+    body.push_u32_be(0u32) // mod
+    body.push_u32_be(track_id)
+    body.push_u32_be(0u32) // reserved
+    body.push_u32_be(dur)
+    body.push_u32_be(0u32) // reserved[0]
+    body.push_u32_be(0u32) // reserved[1]
+    body.push_u32_be(0u32) // layer + alternate_group
+    body.push_u32_be(0u32) // volume + reserved
+    // Identity 3x3 matrix (16.16 fixed-point, last 2.30)
+    body.push_u32_be(65536u32); body.push_u32_be(0u32); body.push_u32_be(0u32)
+    body.push_u32_be(0u32); body.push_u32_be(65536u32); body.push_u32_be(0u32)
+    body.push_u32_be(0u32); body.push_u32_be(0u32); body.push_u32_be(1073741824u32)
+    body.push_u32_be(w << 16u32)
+    body.push_u32_be(h << 16u32)
+    make_full_box("tkhd", 0u8, 3u32, body.view_of())
+}
+
+priv fn make_test_mdhd(timescale: u32, dur: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32)
+    body.push_u32_be(0u32)
+    body.push_u32_be(timescale)
+    body.push_u32_be(dur)
+    body.push_u32_be(0u32) // lang + pre_defined
+    make_full_box("mdhd", 0u8, 0u32, body.view_of())
+}
+
+priv fn make_test_hdlr(handler_type: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32) // pre_defined
+    body.push_str(handler_type)
+    body.push_u32_be(0u32); body.push_u32_be(0u32); body.push_u32_be(0u32)
+    body.push_byte(0u8)
+    make_full_box("hdlr", 0u8, 0u32, body.view_of())
+}
+
+priv fn make_test_visual_stsd(fourcc: str, w: u16, h: u16, child_box: [u8], include_colr: bool) -> std.bytes.Bytes {
+    let entry_body = std.bytes.Bytes.new()
+    let z: u64 = 0u64
+    while z < 6u64 { entry_body.push_byte(0u8); z = z + 1u64 } // reserved
+    entry_body.push_u16_be(1u16) // data_ref_index
+    let z2: u64 = 0u64
+    while z2 < 16u64 { entry_body.push_byte(0u8); z2 = z2 + 1u64 } // predef/reserved
+    entry_body.push_u16_be(w)
+    entry_body.push_u16_be(h)
+    entry_body.push_u32_be(4718592u32) // hres 72.0
+    entry_body.push_u32_be(4718592u32) // vres 72.0
+    entry_body.push_u32_be(0u32) // reserved
+    entry_body.push_u16_be(1u16) // frame_count
+    let z3: u64 = 0u64
+    while z3 < 32u64 { entry_body.push_byte(0u8); z3 = z3 + 1u64 } // compressorname
+    entry_body.push_u16_be(24u16) // depth
+    entry_body.push_u16_be(65535u16) // pre_defined = -1
+    entry_body.push_bytes(child_box)
+    if include_colr {
+        let colr_body = std.bytes.Bytes.new()
+        colr_body.push_str("nclx")
+        colr_body.push_u16_be(1u16) // bt709 primaries
+        colr_body.push_u16_be(1u16) // bt709 transfer
+        colr_body.push_u16_be(1u16) // bt709 matrix
+        colr_body.push_byte(0u8) // tv range
+        entry_body.push_bytes(make_box("colr", colr_body.view_of()).view_of())
+    }
+    let entry = make_box(fourcc, entry_body.view_of())
+    let stsd_body = std.bytes.Bytes.new()
+    stsd_body.push_u32_be(1u32)
+    stsd_body.push_bytes(entry.view_of())
+    make_full_box("stsd", 0u8, 0u32, stsd_body.view_of())
+}
+
+priv fn make_test_empty_stbl(stsd: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(stsd)
+    let z4 = [0u8, 0u8, 0u8, 0u8]
+    let z8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    body.push_bytes(make_full_box("stts", 0u8, 0u32, z4).view_of())
+    body.push_bytes(make_full_box("stsc", 0u8, 0u32, z4).view_of())
+    body.push_bytes(make_full_box("stsz", 0u8, 0u32, z8).view_of())
+    body.push_bytes(make_full_box("stco", 0u8, 0u32, z4).view_of())
+    make_box("stbl", body.view_of())
+}
+
+priv fn make_test_simple_stbl(stsd: [u8], delta: u32, sz: u32, chunk_off: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(stsd)
+    let stts = std.bytes.Bytes.new(); stts.push_u32_be(1u32); stts.push_u32_be(1u32); stts.push_u32_be(delta)
+    body.push_bytes(make_full_box("stts", 0u8, 0u32, stts.view_of()).view_of())
+    let stsc = std.bytes.Bytes.new(); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32)
+    body.push_bytes(make_full_box("stsc", 0u8, 0u32, stsc.view_of()).view_of())
+    let stsz = std.bytes.Bytes.new(); stsz.push_u32_be(sz); stsz.push_u32_be(1u32)
+    body.push_bytes(make_full_box("stsz", 0u8, 0u32, stsz.view_of()).view_of())
+    let stco = std.bytes.Bytes.new(); stco.push_u32_be(1u32); stco.push_u32_be(chunk_off)
+    body.push_bytes(make_full_box("stco", 0u8, 0u32, stco.view_of()).view_of())
+    make_box("stbl", body.view_of())
+}
+
+priv fn make_test_trak(tkhd: [u8], mdhd: [u8], hdlr: [u8], stbl: [u8]) -> std.bytes.Bytes {
+    let minf = make_box("minf", stbl)
+    let mdia_body = std.bytes.Bytes.new()
+    mdia_body.push_bytes(mdhd)
+    mdia_body.push_bytes(hdlr)
+    mdia_body.push_bytes(minf.view_of())
+    let mdia = make_box("mdia", mdia_body.view_of())
+    let trak_body = std.bytes.Bytes.new()
+    trak_body.push_bytes(tkhd)
+    trak_body.push_bytes(mdia.view_of())
+    make_box("trak", trak_body.view_of())
+}
+
+priv fn make_test_mvhd(timescale: u32, dur: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32); body.push_u32_be(0u32)
+    body.push_u32_be(timescale); body.push_u32_be(dur)
+    body.push_u32_be(65536u32) // rate 1.0
+    body.push_u16_be(256u16); body.push_u16_be(0u16) // volume + reserved
+    body.push_u32_be(0u32); body.push_u32_be(0u32) // reserved
+    body.push_u32_be(65536u32); body.push_u32_be(0u32); body.push_u32_be(0u32)
+    body.push_u32_be(0u32); body.push_u32_be(65536u32); body.push_u32_be(0u32)
+    body.push_u32_be(0u32); body.push_u32_be(0u32); body.push_u32_be(1073741824u32)
+    let i: u64 = 0u64
+    while i < 6u64 { body.push_u32_be(0u32); i = i + 1u64 } // pre_defined
+    body.push_u32_be(3u32) // next_track_id
+    make_full_box("mvhd", 0u8, 0u32, body.view_of())
+}
+
+priv fn make_test_frag_av1_multitrack_mp4(num_frags: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // ftyp: dash / iso6 av01 mp41
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("dash"); ftyp_body.push_u32_be(0u32)
+    ftyp_body.push_str("iso6"); ftyp_body.push_str("av01"); ftyp_body.push_str("mp41")
+    out.push_bytes(make_box("ftyp", ftyp_body.view_of()).view_of())
+
+    // Track 1: audio (must be skipped by load_video_decode_track)
+    let audio_entry = std.bytes.Bytes.new()
+    let z: u64 = 0u64
+    while z < 6u64 { audio_entry.push_byte(0u8); z = z + 1u64 }
+    audio_entry.push_u16_be(1u16)
+    audio_entry.push_u32_be(0u32); audio_entry.push_u32_be(0u32)
+    audio_entry.push_u16_be(2u16); audio_entry.push_u16_be(16u16)
+    audio_entry.push_u32_be(0u32); audio_entry.push_u32_be(48000u32 << 16u32)
+    let astsd_body = std.bytes.Bytes.new()
+    astsd_body.push_u32_be(1u32)
+    astsd_body.push_bytes(make_box("mp4a", audio_entry.view_of()).view_of())
+    let astsd = make_full_box("stsd", 0u8, 0u32, astsd_body.view_of())
+    let atrak = make_test_trak(
+        make_test_tkhd(1u32, 60000u32, 0u32, 0u32).view_of(),
+        make_test_mdhd(48000u32, 48000u32).view_of(),
+        make_test_hdlr("soun").view_of(),
+        make_test_empty_stbl(astsd.view_of()).view_of(),
+    )
+
+    // Track 2: AV1 video (av01 + av1C Main level 8 yuv420p + colr bt709 tv)
+    let av1c_body: [u8; 4] = [0x81u8, 0x08u8, 0x0cu8, 0x00u8]
+    let av1c = make_box("av1C", av1c_body)
+    let vstsd = make_test_visual_stsd("av01", 1280u16, 720u16, av1c.view_of(), true)
+    let vtrak = make_test_trak(
+        make_test_tkhd(2u32, 60000u32, 1280u32, 720u32).view_of(),
+        make_test_mdhd(60000u32, 60000u32).view_of(),
+        make_test_hdlr("vide").view_of(),
+        make_test_empty_stbl(vstsd.view_of()).view_of(),
+    )
+
+    // mvex/trex for track 2
+    let trex_body = std.bytes.Bytes.new()
+    trex_body.push_u32_be(2u32) // track_id = 2
+    trex_body.push_u32_be(1u32) // default_sample_description_index
+    trex_body.push_u32_be(1000u32) // default_sample_duration
+    trex_body.push_u32_be(0u32) // default_sample_size
+    trex_body.push_u32_be(0x00010000u32) // default_sample_flags (non-sync)
+    let mvex = make_box("mvex", make_full_box("trex", 0u8, 0u32, trex_body.view_of()).view_of())
+
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(make_test_mvhd(60000u32, 60000u32).view_of())
+    moov_body.push_bytes(mvex.view_of())
+    moov_body.push_bytes(atrak.view_of())
+    moov_body.push_bytes(vtrak.view_of())
+    out.push_bytes(make_box("moov", moov_body.view_of()).view_of())
+
+    // Emit num_frags (>256 tests streaming box scanner!) of moof+mdat with 2 samples each.
+    let fi: u64 = 0u64
+    while fi < num_frags {
+        let mfhd_body = std.bytes.Bytes.new()
+        mfhd_body.push_u32_be((fi + 1u64).to_u32())
+        let mfhd = make_full_box("mfhd", 0u8, 0u32, mfhd_body.view_of())
+
+        // tfhd: flags = 0x20000 (default_base_is_moof), track_id = 2
+        let tfhd_body = std.bytes.Bytes.new()
+        tfhd_body.push_u32_be(2u32)
+        let tfhd = make_full_box("tfhd", 0u8, 0x020000u32, tfhd_body.view_of())
+
+        // tfdt v0
+        let tfdt_body = std.bytes.Bytes.new()
+        tfdt_body.push_u32_be((fi * 2000u64).to_u32())
+        let tfdt = make_full_box("tfdt", 0u8, 0u32, tfdt_body.view_of())
+
+        // trun v0: flags = 0x601 (data_offset | sample_size | sample_flags), count = 2
+        let trun_body = std.bytes.Bytes.new()
+        trun_body.push_u32_be(2u32)
+        // moof(8) + mfhd(16) + traf(8 + 16 + 16 + 36 = 76) = 100 bytes; + mdat hdr(8) = 108
+        trun_body.push_u32_be(108u32)
+        trun_body.push_u32_be(4u32); trun_body.push_u32_be(0x00000000u32) // sync sample
+        trun_body.push_u32_be(4u32); trun_body.push_u32_be(0x00010000u32) // non-sync sample
+        let trun = make_full_box("trun", 0u8, 0x000601u32, trun_body.view_of())
+
+        let traf_body = std.bytes.Bytes.new()
+        traf_body.push_bytes(tfhd.view_of())
+        traf_body.push_bytes(tfdt.view_of())
+        traf_body.push_bytes(trun.view_of())
+        let traf = make_box("traf", traf_body.view_of())
+
+        let moof_body = std.bytes.Bytes.new()
+        moof_body.push_bytes(mfhd.view_of())
+        moof_body.push_bytes(traf.view_of())
+        out.push_bytes(make_box("moof", moof_body.view_of()).view_of())
+
+        let mdat_body: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+        out.push_bytes(make_box("mdat", mdat_body).view_of())
+        fi = fi + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "av01 av1C fragmented multi-track MP4: probe_native >256 boxes and load_video_decode_track" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_av1_fmp4_")?
+        defer dir.close()?
+
+        let fmp4_path = std.path.join(dir.path(), "frag_av1.mp4")
+        std.sys.Fs.write(fmp4_path, make_test_frag_av1_multitrack_mp4(270u64))?
+
+        // 1. probe_native handles fragmented MP4 with >256 top-level boxes and parses av1C + colr
+        let res = ffmpeg_blood.probe_native.inspect_file_with_reason(fmp4_path)
+        assert res.1.is_empty()
+        let .Some(info) = res.0 else { assert false; return }
+        assert info.duration_us == 1000000u64
+        assert info.streams.len() == 2u64
+        let vs = info.streams[1u64]
+        assert vs.codec_name == "av1"
+        assert vs.codec_type == "video"
+        assert vs.width == 1280u64 && vs.height == 720u64
+        assert vs.pix_fmt == "yuv420p"
+        let .Some(vc) = vs.video_config else { assert false; return }
+        assert vc.profile == "Main"
+        assert vc.level == 8u64
+        assert vc.color_range == "tv"
+        assert vc.color_space == "bt709"
+        assert vc.color_transfer == "bt709"
+        assert vc.color_primaries == "bt709"
+
+        // 2. load_video_decode_track skips audio track 1 and parses all 540 AV1 samples across 270 moof boxes
+        let .Some(trk) = ffmpeg_blood.mp4_edit.load_video_decode_track(fmp4_path) else { assert false; return }
+        assert trk.codec_id == 3i32
+        assert trk.width == 1280u32 && trk.height == 720u32
+        assert trk.extradata.len() == 4u64
+        assert trk.extradata[0u64] == 0x81u8 && trk.extradata[1u64] == 0x08u8
+        assert trk.samples.len() == 540u64
+        assert trk.samples[0u64].is_sync
+        assert !trk.samples[1u64].is_sync
+        assert trk.samples[0u64].size == 4u64 && trk.samples[0u64].delta == 1000u32
+        assert trk.samples[1u64].offset == trk.samples[0u64].offset + 4u64
+    }
+}
+
+test "load_video_decode_track skips unsupported video track and selects valid later track" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_multitrack_")?
+        defer dir.close()?
+
+        let out = std.bytes.Bytes.new()
+        let ftyp_body = std.bytes.Bytes.new()
+        ftyp_body.push_str("isom"); ftyp_body.push_u32_be(512u32)
+        ftyp_body.push_str("isom"); ftyp_body.push_str("mp41")
+        out.push_bytes(make_box("ftyp", ftyp_body.view_of()).view_of())
+
+        // Track 1: unsupported vp09 video
+        let vp9_stsd = make_test_visual_stsd("vp09", 64u16, 64u16, [0u8, 0u8, 0u8, 8u8, 118u8, 112u8, 99u8, 67u8], false)
+        let t1 = make_test_trak(
+            make_test_tkhd(1u32, 1000u32, 64u32, 64u32).view_of(),
+            make_test_mdhd(1000u32, 1000u32).view_of(),
+            make_test_hdlr("vide").view_of(),
+            make_test_simple_stbl(vp9_stsd.view_of(), 1000u32, 4u32, 0u32).view_of(),
+        )
+
+        // Track 2: valid av01 + av1C video
+        let av1c = make_box("av1C", [0x81u8, 0x08u8, 0x0cu8, 0x00u8])
+        let av1_stsd = make_test_visual_stsd("av01", 320u16, 180u16, av1c.view_of(), false)
+        let t2 = make_test_trak(
+            make_test_tkhd(2u32, 1000u32, 320u32, 180u32).view_of(),
+            make_test_mdhd(1000u32, 1000u32).view_of(),
+            make_test_hdlr("vide").view_of(),
+            make_test_simple_stbl(av1_stsd.view_of(), 1000u32, 4u32, 0u32).view_of(),
+        )
+
+        let moov_body = std.bytes.Bytes.new()
+        moov_body.push_bytes(make_test_mvhd(1000u32, 1000u32).view_of())
+        moov_body.push_bytes(t1.view_of())
+        moov_body.push_bytes(t2.view_of())
+        out.push_bytes(make_box("moov", moov_body.view_of()).view_of())
+        out.push_bytes(make_box("mdat", [1u8, 2u8, 3u8, 4u8]).view_of())
+
+        let p = std.path.join(dir.path(), "multi_vid.mp4")
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move out))?
+
+        let .Some(trk) = ffmpeg_blood.mp4_edit.load_video_decode_track(p) else { assert false; return }
+        assert trk.codec_id == 3i32
+        assert trk.width == 320u32 && trk.height == 180u32
+        assert trk.samples.len() == 1u64
+    }
+}
+
+test "video_frames run_video_frame_op_with_reason distinguishes failure sub-reasons" {
+    provide { std.sys.Host, ffmpeg_blood.video_frames.VtDecode } {
+        if !ffmpeg_blood.video_frames.is_available() {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("fb_vt_reasons_")?
+        defer dir.close()?
+
+        let mp4_path = std.path.join(dir.path(), "clip.mp4")
+        std.sys.Fs.write(mp4_path, sample_h264_64x64_6f_mp4())?
+
+        // 1. Existing output with -n -> vt_dst_blocked
+        let existing_out = std.path.join(dir.path(), "exists.png")
+        std.sys.Fs.write(existing_out, [1u8, 2u8, 3u8])?
+        let .Some(op_blk) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-n", "-ss", "0", "-i", mp4_path.clone(), "-frames:v", "1", existing_out],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op_blk) == "vt_dst_blocked"
+
+        // 2. Corrupt/unsupported file -> vt_unsupported_track
+        let bad_mp4 = std.path.join(dir.path(), "bad.mp4")
+        std.sys.Fs.write(bad_mp4, [0u8, 0u8, 0u8, 12u8, 109u8, 111u8, 111u8, 102u8, 0u8, 0u8, 0u8, 0u8])?
+        let out_bad = std.path.join(dir.path(), "bad.png")
+        let .Some(op_bad) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "0", "-i", bad_mp4, "-frames:v", "1", out_bad],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op_bad) == "vt_unsupported_track"
+
+        // 3. Seek past end of clip -> vt_select_failed
+        let out_eof = std.path.join(dir.path(), "eof.png")
+        let .Some(op_eof) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "999", "-i", mp4_path, "-frames:v", "1", out_eof],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op_with_reason(op_eof) == "vt_select_failed"
+    }
+}

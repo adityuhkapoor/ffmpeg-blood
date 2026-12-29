@@ -2014,7 +2014,7 @@ pub struct VideoDecodeSample {
 }
 
 pub struct VideoDecodeTrack {
-    pub codec_id: i32, // 1 = H.264 (avcC), 2 = HEVC (hvcC)
+    pub codec_id: i32, // 1 = H.264 (avcC), 2 = HEVC (hvcC), 3 = AV1 (av1C)
     pub width: u32,
     pub height: u32,
     pub extradata: Vec<u8>,
@@ -2052,6 +2052,26 @@ priv fn tkhd_matrix_is_unrotated(box_bytes: [u8]) -> bool {
     a == 65536u32 && b == 0u32 && c == 0u32 && d == 65536u32
 }
 
+priv fn tkhd_track_id(box_bytes: [u8]) -> Option<u32> {
+    let .Some(hi) = read_box_hdr(box_bytes, 0u64, box_bytes.len()) else { return .None }
+    let hdr = hi.1
+    if hdr + 4u64 > box_bytes.len() {
+        return .None
+    }
+    let ver = box_bytes[hdr]
+    let id_off: u64 = if ver == 0u8 {
+        hdr + 12u64
+    } else if ver == 1u8 {
+        hdr + 20u64
+    } else {
+        return .None
+    }
+    if id_off + 4u64 > box_bytes.len() {
+        return .None
+    }
+    .Some(ffmpeg_blood.mp4_faststart.read_u32_be(box_bytes, id_off))
+}
+
 priv fn extract_video_codec_config(stsd: [u8]) -> Option<(i32, u32, u32, Vec<u8>)> {
     // stsd: hdr(8) + ver/flags(4) + entry_count(4) + VisualSampleEntry(>=86)
     if stsd.len() < 102u64 {
@@ -2070,10 +2090,11 @@ priv fn extract_video_codec_config(stsd: [u8]) -> Option<(i32, u32, u32, Vec<u8>
         || tag_is(stsd, entry_start + 4u64, 97u8, 118u8, 99u8, 51u8) // avc3
     let is_hevc = tag_is(stsd, entry_start + 4u64, 104u8, 118u8, 99u8, 49u8) // hvc1
         || tag_is(stsd, entry_start + 4u64, 104u8, 101u8, 118u8, 49u8) // hev1
-    if !is_h264 && !is_hevc {
+    let is_av1 = tag_is(stsd, entry_start + 4u64, 97u8, 118u8, 48u8, 49u8) // av01
+    if !is_h264 && !is_hevc && !is_av1 {
         return .None
     }
-    let codec_id: i32 = if is_h264 { 1i32 } else { 2i32 }
+    let codec_id: i32 = if is_h264 { 1i32 } else if is_hevc { 2i32 } else { 3i32 }
     // VisualSampleEntry: 8B hdr + 6B reserved + 2B data_ref_idx + 16B predef/reserved = 32 -> u16 width, u16 height
     let w = ((stsd[entry_start + 32u64].to_u32()) << 8u32) | stsd[entry_start + 33u64].to_u32()
     let h = ((stsd[entry_start + 34u64].to_u32()) << 8u32) | stsd[entry_start + 35u64].to_u32()
@@ -2086,7 +2107,8 @@ priv fn extract_video_codec_config(stsd: [u8]) -> Option<(i32, u32, u32, Vec<u8>
         let cend = cp + chi.0
         let match_avcc = is_h264 && tag_is(stsd, cp + 4u64, 97u8, 118u8, 99u8, 67u8) // avcC
         let match_hvcc = is_hevc && tag_is(stsd, cp + 4u64, 104u8, 118u8, 99u8, 67u8) // hvcC
-        if match_avcc || match_hvcc {
+        let match_av1c = is_av1 && tag_is(stsd, cp + 4u64, 97u8, 118u8, 49u8, 67u8) // av1C
+        if match_avcc || match_hvcc || match_av1c {
             let body_start = cp + chi.1
             if body_start >= cend || cend - body_start > 1048576u64 {
                 return .None
@@ -2104,46 +2126,592 @@ priv fn extract_video_codec_config(stsd: [u8]) -> Option<(i32, u32, u32, Vec<u8>
     .None
 }
 
-/// Parse the primary H.264 (`avcC`) or HEVC (`hvcC`) video track sample table for
-/// native hardware frame extraction. Returns `.None` for fragmented MP4s, rotated
-/// tracks, complex edit lists, or non-H.264/HEVC codecs.
-pub fn load_video_decode_track(path: str) -> Option<VideoDecodeTrack> needs { std.sys.Fs } {
-    let .Some(mp4) = parse_mp4_file(path, 0u64, true) else { return .None }
-    if mp4.tracks.is_empty() {
+@derive(Copy)
+priv struct TrexDefaults {
+    track_id: u32,
+    default_dur: u32,
+    default_size: u32,
+    default_flags: u32,
+}
+
+priv struct FragTrakHeader {
+    track_id: u32,
+    codec_id: i32,
+    width: u32,
+    height: u32,
+    extradata: Vec<u8>,
+    timescale: u64,
+    has_elst: bool,
+    elst_media_time: i64,
+}
+
+priv fn parse_frag_video_trak_header(d: [u8], trak_start: u64, trak_end: u64) -> Option<FragTrakHeader> {
+    let track_id: u32 = 0u32
+    let has_tkhd = false
+    let unrotated = false
+    let is_video = false
+    let timescale: u64 = 0u64
+    let stsd_bytes: Option<std.bytes.Bytes> = .None
+    let has_elst = false
+    let elst_ok = true
+    let elst_media_time: i64 = 0i64
+
+    let pos = trak_start
+    while pos < trak_end {
+        let .Some(hi) = read_box_hdr(d, pos, trak_end) else { return .None }
+        let bsize = hi.0
+        let bhdr = hi.1
+        let bend = pos + bsize
+        if tag_is(d, pos + 4u64, 116u8, 107u8, 104u8, 100u8) { // tkhd
+            let b = d[pos..bend]
+            let .Some(tid) = tkhd_track_id(b) else { return .None }
+            track_id = tid
+            unrotated = tkhd_matrix_is_unrotated(b)
+            has_tkhd = true
+        } else if tag_is(d, pos + 4u64, 101u8, 100u8, 116u8, 115u8) { // edts
+            let ep = pos + bhdr
+            while ep < bend {
+                let .Some(ehi) = read_box_hdr(d, ep, bend) else {
+                    elst_ok = false
+                    break
+                }
+                let eend = ep + ehi.0
+                if tag_is(d, ep + 4u64, 101u8, 108u8, 115u8, 116u8) { // elst
+                    let eb = ep + ehi.1
+                    if eb + 8u64 > eend {
+                        elst_ok = false
+                    } else {
+                        let ever = d[eb]
+                        let ecnt = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 4u64).to_u64()
+                        if ecnt == 0u64 {
+                            // no shift
+                        } else if ecnt == 1u64 {
+                            if ever == 0u8 && eb + 20u64 <= eend {
+                                let raw_mt = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 12u64)
+                                let rate_i = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 16u64)
+                                if rate_i == 65536u32 && raw_mt < 2147483648u32 {
+                                    has_elst = true
+                                    elst_media_time = raw_mt.to_i64()
+                                } else {
+                                    elst_ok = false
+                                }
+                            } else if ever == 1u8 && eb + 28u64 <= eend {
+                                let raw_mt = ffmpeg_blood.mp4_faststart.read_u64_be(d, eb + 16u64)
+                                let rate_i = ffmpeg_blood.mp4_faststart.read_u32_be(d, eb + 24u64)
+                                if rate_i == 65536u32 && raw_mt < 9223372036854775808u64 {
+                                    has_elst = true
+                                    elst_media_time = raw_mt.to_i64()
+                                } else {
+                                    elst_ok = false
+                                }
+                            } else {
+                                elst_ok = false
+                            }
+                        } else {
+                            elst_ok = false
+                        }
+                    }
+                }
+                ep = eend
+            }
+        } else if tag_is(d, pos + 4u64, 109u8, 100u8, 105u8, 97u8) { // mdia
+            let mp = pos + bhdr
+            while mp < bend {
+                let .Some(mhi) = read_box_hdr(d, mp, bend) else { return .None }
+                let msize = mhi.0
+                let mhdr = mhi.1
+                let mend = mp + msize
+                if tag_is(d, mp + 4u64, 109u8, 100u8, 104u8, 100u8) { // mdhd
+                    let .Some(ts) = parse_mdhd_timescale(d[mp..mend], mhdr) else { return .None }
+                    timescale = ts
+                } else if tag_is(d, mp + 4u64, 104u8, 100u8, 108u8, 114u8) { // hdlr
+                    let hb = mp + mhdr
+                    if hb + 12u64 <= mend && tag_is(d, hb + 8u64, 118u8, 105u8, 100u8, 101u8) { // vide
+                        is_video = true
+                    }
+                } else if tag_is(d, mp + 4u64, 109u8, 105u8, 110u8, 102u8) { // minf
+                    let np = mp + mhdr
+                    while np < mend {
+                        let .Some(nhi) = read_box_hdr(d, np, mend) else { return .None }
+                        let nend = np + nhi.0
+                        if tag_is(d, np + 4u64, 115u8, 116u8, 98u8, 108u8) { // stbl
+                            let sp = np + nhi.1
+                            while sp < nend {
+                                let .Some(shi) = read_box_hdr(d, sp, nend) else { return .None }
+                                let send = sp + shi.0
+                                if tag_is(d, sp + 4u64, 115u8, 116u8, 115u8, 100u8) { // stsd
+                                    let sb = std.bytes.Bytes.with_capacity(shi.0)
+                                    sb.push_bytes(d[sp..send])
+                                    stsd_bytes = .Some(sb)
+                                }
+                                sp = send
+                            }
+                        }
+                        np = nend
+                    }
+                }
+                mp = mend
+            }
+        }
+        pos = bend
+    }
+
+    if !has_tkhd || !unrotated || !is_video || !elst_ok || timescale == 0u64 {
         return .None
     }
-    let tr = mp4.tracks[0u64]
-    if !tr.is_video || !tr.elst_ok || tr.timescale == 0u64 || tr.samples.is_empty() {
-        return .None
-    }
-    if !tkhd_matrix_is_unrotated(tr.tkhd_box.view_of()) {
-        return .None
-    }
-    let .Some(cfg) = extract_video_codec_config(tr.stsd_box.view_of()) else { return .None }
-    let out_samples: Vec<VideoDecodeSample> = Vec.with_capacity(tr.samples.len())
-    let i: u64 = 0u64
-    while i < tr.samples.len() {
-        let s = tr.samples[i]
-        out_samples.push(VideoDecodeSample {
-            offset: s.offset,
-            size: s.size,
-            delta: s.delta,
-            cts_off: s.cts_off,
-            is_sync: s.is_sync,
-        })
-        i = i + 1u64
-    }
-    .Some(VideoDecodeTrack {
+    let .Some(sb) = stsd_bytes else { return .None }
+    let .Some(cfg) = extract_video_codec_config(sb.view_of()) else { return .None }
+    .Some(FragTrakHeader {
+        track_id,
         codec_id: cfg.0,
         width: cfg.1,
         height: cfg.2,
         extradata: cfg.3,
-        timescale: tr.timescale,
-        total_duration: tr.total_duration,
-        has_elst: tr.has_elst,
-        elst_media_time: tr.elst_media_time,
-        has_ctts: tr.has_ctts,
-        ctts_v1: tr.ctts_v1,
-        samples: out_samples,
+        timescale,
+        has_elst,
+        elst_media_time,
     })
+}
+
+priv fn find_trex(trexs: Vec<TrexDefaults>, track_id: u32) -> TrexDefaults {
+    for t in trexs {
+        if t.track_id == track_id {
+            return t
+        }
+    }
+    TrexDefaults { track_id, default_dur: 0u32, default_size: 0u32, default_flags: 0u32 }
+}
+
+priv fn load_fragmented_video_decode_track(path: str) -> Option<VideoDecodeTrack> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+
+    let file_size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if file_size < 16u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    // First streaming pass: find moov and confirm at least one moof exists.
+    let hdr_buf = std.bytes.Bytes.with_capacity(16u64)
+    let pos: u64 = 0u64
+    let moov_off: u64 = 0u64
+    let moov_size: u64 = 0u64
+    let moov_hdr: u64 = 0u64
+    let has_moov = false
+    let has_moof = false
+    let top_count: u64 = 0u64
+
+    while pos + 8u64 <= file_size {
+        hdr_buf.clear()
+        let to_read: u64 = if file_size - pos >= 16u64 { 16u64 } else { file_size - pos }
+        let n = try {
+            std.sys.Fs.read_at(fd, pos, to_read, mut hdr_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n < 8u64 {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let hv = hdr_buf.view_of()
+        let .Some(hi) = read_box_hdr(hv, 0u64, file_size - pos) else {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let bsize = hi.0
+        let bhdr = hi.1
+        if tag_is(hv, 4u64, 109u8, 111u8, 111u8, 118u8) { // moov
+            moov_off = pos
+            moov_size = bsize
+            moov_hdr = bhdr
+            has_moov = true
+        } else if tag_is(hv, 4u64, 109u8, 111u8, 111u8, 102u8) { // moof
+            has_moof = true
+        }
+        pos = pos + bsize
+        top_count = top_count + 1u64
+        if top_count > 65536u64 {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+    }
+
+    if !has_moov || !has_moof || pos != file_size || moov_size > 67108864u64 {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let moov_buf = std.bytes.Bytes.with_capacity(moov_size)
+    let got_moov = try {
+        std.sys.Fs.read_at(fd, moov_off, moov_size, mut moov_buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if got_moov != moov_size {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let md = moov_buf.view_of()
+    let trexs: Vec<TrexDefaults> = []
+    let selected: Option<FragTrakHeader> = .None
+
+    let mp = moov_hdr
+    while mp < moov_size {
+        let .Some(hi) = read_box_hdr(md, mp, moov_size) else {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let bend = mp + hi.0
+        if tag_is(md, mp + 4u64, 109u8, 118u8, 101u8, 120u8) { // mvex
+            let xp = mp + hi.1
+            while xp < bend {
+                let .Some(xhi) = read_box_hdr(md, xp, bend) else { break }
+                let xend = xp + xhi.0
+                let xb = xp + xhi.1
+                if tag_is(md, xp + 4u64, 116u8, 114u8, 101u8, 120u8) && xb + 24u64 <= xend { // trex
+                    trexs.push(TrexDefaults {
+                        track_id: ffmpeg_blood.mp4_faststart.read_u32_be(md, xb + 4u64),
+                        default_dur: ffmpeg_blood.mp4_faststart.read_u32_be(md, xb + 12u64),
+                        default_size: ffmpeg_blood.mp4_faststart.read_u32_be(md, xb + 16u64),
+                        default_flags: ffmpeg_blood.mp4_faststart.read_u32_be(md, xb + 20u64),
+                    })
+                }
+                xp = xend
+            }
+        } else if tag_is(md, mp + 4u64, 116u8, 114u8, 97u8, 107u8) && selected.is_none() { // trak
+            if parse_frag_video_trak_header(md, mp + hi.1, bend) is .Some(hdr) {
+                selected = .Some(move hdr)
+            }
+        }
+        mp = bend
+    }
+
+    let .Some(trk) = selected else {
+        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+        return .None
+    }
+
+    let trex = find_trex(trexs, trk.track_id)
+    let samples: Vec<VideoDecodeSample> = []
+    let total_dur: u64 = 0u64
+    let has_ctts = false
+    let ctts_v1 = false
+    let moof_buf = std.bytes.Bytes.new()
+
+    // Second streaming pass: parse moof/traf/{tfhd,trun} for the selected video track_id.
+    pos = 0u64
+    while pos + 8u64 <= file_size {
+        hdr_buf.clear()
+        let to_read: u64 = if file_size - pos >= 16u64 { 16u64 } else { file_size - pos }
+        let n = try {
+            std.sys.Fs.read_at(fd, pos, to_read, mut hdr_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n < 8u64 {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let hv = hdr_buf.view_of()
+        let .Some(hi) = read_box_hdr(hv, 0u64, file_size - pos) else {
+            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+            return .None
+        }
+        let bsize = hi.0
+        let bhdr = hi.1
+
+        if tag_is(hv, 4u64, 109u8, 111u8, 111u8, 102u8) { // moof
+            if bsize > 16777216u64 {
+                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                return .None
+            }
+            moof_buf.clear()
+            let got = try {
+                std.sys.Fs.read_at(fd, pos, bsize, mut moof_buf)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if got != bsize {
+                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                return .None
+            }
+            let fb = moof_buf.view_of()
+            let fp = bhdr
+            let prev_data_end = pos + bsize
+            while fp < bsize {
+                let .Some(fhi) = read_box_hdr(fb, fp, bsize) else {
+                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                    return .None
+                }
+                let fend = fp + fhi.0
+                if tag_is(fb, fp + 4u64, 116u8, 114u8, 97u8, 102u8) { // traf
+                    let tf_tid: u32 = 0u32
+                    let has_tfhd = false
+                    let base_data_off = pos
+                    let has_base_data_off = false
+                    let default_base_is_moof = false
+                    let def_dur = trex.default_dur
+                    let def_size = trex.default_size
+                    let def_flags = trex.default_flags
+
+                    let tp = fp + fhi.1
+                    while tp < fend {
+                        let .Some(thi) = read_box_hdr(fb, tp, fend) else {
+                            let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                            return .None
+                        }
+                        let tend = tp + thi.0
+                        let tb = tp + thi.1
+                        if tag_is(fb, tp + 4u64, 116u8, 102u8, 104u8, 100u8) { // tfhd
+                            if tb + 8u64 > tend {
+                                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                return .None
+                            }
+                            let flags = ffmpeg_blood.mp4_faststart.read_u32_be(fb, tb) & 16777215u32
+                            tf_tid = ffmpeg_blood.mp4_faststart.read_u32_be(fb, tb + 4u64)
+                            let cursor = tb + 8u64
+                            if (flags & 1u32) != 0u32 { // base_data_offset
+                                if cursor + 8u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                base_data_off = ffmpeg_blood.mp4_faststart.read_u64_be(fb, cursor)
+                                has_base_data_off = true
+                                cursor = cursor + 8u64
+                            }
+                            if (flags & 2u32) != 0u32 { // sample_description_index
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                cursor = cursor + 4u64
+                            }
+                            if (flags & 8u32) != 0u32 { // default_sample_duration
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                def_dur = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                cursor = cursor + 4u64
+                            }
+                            if (flags & 16u32) != 0u32 { // default_sample_size
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                def_size = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                cursor = cursor + 4u64
+                            }
+                            if (flags & 32u32) != 0u32 { // default_sample_flags
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                def_flags = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                cursor = cursor + 4u64
+                            }
+                            default_base_is_moof = (flags & 131072u32) != 0u32 // 0x20000
+                            has_tfhd = true
+                        } else if tag_is(fb, tp + 4u64, 116u8, 114u8, 117u8, 110u8) && has_tfhd && tf_tid == trk.track_id { // trun
+                            if tb + 8u64 > tend {
+                                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                return .None
+                            }
+                            let vf = ffmpeg_blood.mp4_faststart.read_u32_be(fb, tb)
+                            let ver = (vf >> 24u32) & 255u32
+                            let flags = vf & 16777215u32
+                            let scnt = ffmpeg_blood.mp4_faststart.read_u32_be(fb, tb + 4u64).to_u64()
+                            if samples.len() + scnt > 2000000u64 {
+                                let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                return .None
+                            }
+                            let cursor = tb + 8u64
+                            let base_pos = if has_base_data_off {
+                                base_data_off
+                            } else if default_base_is_moof {
+                                pos
+                            } else {
+                                prev_data_end
+                            }
+                            let cur_off = prev_data_end
+                            if (flags & 1u32) != 0u32 { // data_offset (signed i32)
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                let raw_doff = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                let signed_doff: i64 = if raw_doff >= 2147483648u32 {
+                                    raw_doff.to_i64() - 4294967296i64
+                                } else {
+                                    raw_doff.to_i64()
+                                }
+                                let off_i64 = base_pos.to_i64() + signed_doff
+                                if off_i64 < 0i64 || off_i64.to_u64() > file_size {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                cur_off = off_i64.to_u64()
+                                cursor = cursor + 4u64
+                            }
+                            let has_first_flags = (flags & 4u32) != 0u32
+                            let first_flags = def_flags
+                            if has_first_flags {
+                                if cursor + 4u64 > tend {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                first_flags = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                cursor = cursor + 4u64
+                            }
+                            let has_dur = (flags & 256u32) != 0u32
+                            let has_sz = (flags & 512u32) != 0u32
+                            let has_fl = (flags & 1024u32) != 0u32
+                            let has_cts = (flags & 2048u32) != 0u32
+                            if has_cts {
+                                has_ctts = true
+                                if ver == 1u32 {
+                                    ctts_v1 = true
+                                }
+                            }
+                            let si: u64 = 0u64
+                            while si < scnt {
+                                let sdur = def_dur
+                                let ssz = def_size.to_u64()
+                                let sfl = if si == 0u64 && has_first_flags { first_flags } else { def_flags }
+                                let scts: u32 = 0u32
+                                if has_dur {
+                                    if cursor + 4u64 > tend {
+                                        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                        return .None
+                                    }
+                                    sdur = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                    cursor = cursor + 4u64
+                                }
+                                if has_sz {
+                                    if cursor + 4u64 > tend {
+                                        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                        return .None
+                                    }
+                                    ssz = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor).to_u64()
+                                    cursor = cursor + 4u64
+                                }
+                                if has_fl {
+                                    if cursor + 4u64 > tend {
+                                        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                        return .None
+                                    }
+                                    sfl = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                    cursor = cursor + 4u64
+                                }
+                                if has_cts {
+                                    if cursor + 4u64 > tend {
+                                        let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                        return .None
+                                    }
+                                    scts = ffmpeg_blood.mp4_faststart.read_u32_be(fb, cursor)
+                                    cursor = cursor + 4u64
+                                }
+                                if cur_off + ssz > file_size {
+                                    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+                                    return .None
+                                }
+                                // sample_is_non_sync_sample is bit 16 (0x10000).
+                                let is_sync = (sfl & 65536u32) == 0u32
+                                samples.push(VideoDecodeSample {
+                                    offset: cur_off,
+                                    size: ssz,
+                                    delta: sdur,
+                                    cts_off: scts,
+                                    is_sync,
+                                })
+                                cur_off = cur_off + ssz
+                                total_dur = total_dur + sdur.to_u64()
+                                si = si + 1u64
+                            }
+                            prev_data_end = cur_off
+                        }
+                        tp = tend
+                    }
+                }
+                fp = fend
+            }
+        }
+        pos = pos + bsize
+    }
+
+    let _ = ffmpeg_blood.mp4_faststart.close_fd_quiet(move fd)
+    if samples.is_empty() {
+        return .None
+    }
+    .Some(VideoDecodeTrack {
+        codec_id: trk.codec_id,
+        width: trk.width,
+        height: trk.height,
+        extradata: trk.extradata,
+        timescale: trk.timescale,
+        total_duration: total_dur,
+        has_elst: trk.has_elst,
+        elst_media_time: trk.elst_media_time,
+        has_ctts,
+        ctts_v1,
+        samples,
+    })
+}
+
+/// Parse the primary H.264 (`avcC`), HEVC (`hvcC`), or AV1 (`av1C`) video track sample
+/// table for native hardware frame extraction. Supports both standard MP4/MOV and
+/// fragmented DASH/fMP4 (`moof`/`traf`/`trun`) files. Returns `.None` for rotated
+/// tracks, complex edit lists, or unsupported codecs.
+pub fn load_video_decode_track(path: str) -> Option<VideoDecodeTrack> needs { std.sys.Fs } {
+    if parse_mp4_file(path, 0u64, true) is .Some(mp4) {
+        let ti: u64 = 0u64
+        while ti < mp4.tracks.len() {
+            let tr = mp4.tracks[ti]
+            if tr.is_video && tr.elst_ok && tr.timescale > 0u64 && !tr.samples.is_empty() {
+                if tkhd_matrix_is_unrotated(tr.tkhd_box.view_of()) {
+                    if extract_video_codec_config(tr.stsd_box.view_of()) is .Some(cfg) {
+                        let out_samples: Vec<VideoDecodeSample> = Vec.with_capacity(tr.samples.len())
+                        let i: u64 = 0u64
+                        while i < tr.samples.len() {
+                            let s = tr.samples[i]
+                            out_samples.push(VideoDecodeSample {
+                                offset: s.offset,
+                                size: s.size,
+                                delta: s.delta,
+                                cts_off: s.cts_off,
+                                is_sync: s.is_sync,
+                            })
+                            i = i + 1u64
+                        }
+                        return .Some(VideoDecodeTrack {
+                            codec_id: cfg.0,
+                            width: cfg.1,
+                            height: cfg.2,
+                            extradata: cfg.3,
+                            timescale: tr.timescale,
+                            total_duration: tr.total_duration,
+                            has_elst: tr.has_elst,
+                            elst_media_time: tr.elst_media_time,
+                            has_ctts: tr.has_ctts,
+                            ctts_v1: tr.ctts_v1,
+                            samples: out_samples,
+                        })
+                    }
+                }
+            }
+            ti = ti + 1u64
+        }
+        return .None
+    }
+    load_fragmented_video_decode_track(path)
 }

@@ -453,6 +453,9 @@ static uint64_t fb_vt_open_impl(
     } else if (codec_id == 2) {
         codec_type = kCMVideoCodecType_HEVC;
         atom_key = CFSTR("hvcC");
+    } else if (codec_id == 3) {
+        codec_type = (CMVideoCodecType)0x61763031u; /* 'av01' / kCMVideoCodecType_AV1 */
+        atom_key = CFSTR("av1C");
     } else {
         return 0ULL;
     }

@@ -385,6 +385,50 @@ priv fn parse_avcc_pix_fmt(d: [u8], start: u64, end: u64) -> str {
     }
 }
 
+priv fn parse_av1c_info(d: [u8], start: u64, end: u64) -> (str, str, u64) {
+    // av1C: marker(1b)|version(7b), seq_profile(3b)|seq_level_idx_0(5b),
+    //       seq_tier_0(1b)|high_bitdepth(1b)|twelve_bit(1b)|monochrome(1b)|sub_x(1b)|sub_y(1b)|chroma_pos(2b), ...
+    if start + 3u64 > end || (d[start] & 127u8) != 1u8 {
+        return ("yuv420p", "", 0u64)
+    }
+    let b1 = d[start + 1u64]
+    let seq_profile = (b1 >> 5u8) & 7u8
+    let seq_level = (b1 & 31u8).to_u64()
+    let profile = match seq_profile {
+        0u8 => "Main",
+        1u8 => "High",
+        2u8 => "Professional",
+        _ => "",
+    }
+    let b2 = d[start + 2u64]
+    let high_bd = (b2 & 64u8) != 0u8
+    let twelve_b = (b2 & 32u8) != 0u8
+    let mono = (b2 & 16u8) != 0u8
+    let sub_x = (b2 & 8u8) != 0u8
+    let sub_y = (b2 & 4u8) != 0u8
+    let pix_fmt = if mono {
+        if high_bd && twelve_b { "gray12le" } else if high_bd { "gray10le" } else { "gray" }
+    } else if sub_x && sub_y {
+        if high_bd && twelve_b { "yuv420p12le" } else if high_bd { "yuv420p10le" } else { "yuv420p" }
+    } else if sub_x && !sub_y {
+        if high_bd && twelve_b { "yuv422p12le" } else if high_bd { "yuv422p10le" } else { "yuv422p" }
+    } else if !sub_x && !sub_y {
+        if high_bd && twelve_b { "yuv444p12le" } else if high_bd { "yuv444p10le" } else { "yuv444p" }
+    } else {
+        "yuv420p"
+    }
+    (pix_fmt, profile, seq_level)
+}
+
+priv fn ticks_to_us(ticks: u64, timescale: u64) -> u64 {
+    if timescale == 0u64 {
+        return 0u64
+    }
+    let secs = ticks / timescale
+    let rem = ticks % timescale
+    secs * 1000000u64 + (rem * 1000000u64) / timescale
+}
+
 priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_timescale: u64) -> Option<StreamInfo> {
     let tkhd_w: u64 = 0u64
     let tkhd_h: u64 = 0u64
@@ -595,6 +639,11 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                                     cfg.profile = avc_profile(d[cp + 9u64], d[cp + 10u64])
                                                     cfg.level = d[cp + 11u64].to_u64()
                                                 }
+                                            } else if ck == "av1C" {
+                                                let av1 = parse_av1c_info(d, cp + 8u64, cp + csz)
+                                                pix_fmt = av1.0
+                                                cfg.profile = av1.1
+                                                cfg.level = av1.2
                                             } else if ck == "colr" && csz >= 18u64 {
                                                 let kind = tag4(d, cp + 8u64)
                                                 if kind == "nclc" || (kind == "nclx" && csz >= 19u64) {
@@ -658,9 +707,9 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     let height = if stsd_h > 0u64 { stsd_h } else { tkhd_h }
 
     let duration_us: u64 = if mdhd_timescale > 0u64 && mdhd_dur > 0u64 {
-        (mdhd_dur * 1000000u64) / mdhd_timescale
+        ticks_to_us(mdhd_dur, mdhd_timescale)
     } else if movie_timescale > 0u64 && tkhd_dur > 0u64 {
-        (tkhd_dur * 1000000u64) / movie_timescale
+        ticks_to_us(tkhd_dur, movie_timescale)
     } else {
         0u64
     }
@@ -692,7 +741,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
         stts_delta_sum
     }
     let duration_us: u64 = if has_elst && elst_seg_dur > 0u64 && movie_timescale > 0u64 && mdhd_timescale > 0u64 {
-        (duration_ts * 1000000u64) / mdhd_timescale
+        ticks_to_us(duration_ts, mdhd_timescale)
     } else {
         duration_us
     }
@@ -723,42 +772,102 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     })
 }
 
-priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo> needs { std.sys.Fs } {
-    let boxes_opt = ffmpeg_blood.mp4_faststart.scan_top_boxes(fd, file_size)
-    let .Some(boxes) = boxes_opt else { return .None }
+@derive(Copy)
+priv struct IsobmffLayout {
+    moov_offset: u64,
+    moov_size: u64,
+    moov_hdr: u64,
+    has_mdat: bool,
+    first_mdat_offset: u64,
+    has_moof: bool,
+}
 
-    let moov_idx: Option<u64> = .None
-    let mdat_idx: Option<u64> = .None
-    let bi: u64 = 0u64
-    while bi < boxes.len() {
-        let k = boxes[bi].kind
-        // moov
-        if k[0u64] == 109u8 && k[1u64] == 111u8 && k[2u64] == 111u8 && k[3u64] == 118u8 {
-            moov_idx = .Some(bi)
-        } else if k[0u64] == 109u8 && k[1u64] == 100u8 && k[2u64] == 97u8 && k[3u64] == 116u8 {
-            if mdat_idx.is_none() {
-                mdat_idx = .Some(bi)
-            }
-        } else if k[0u64] == 109u8 && k[1u64] == 111u8 && k[2u64] == 111u8 && k[3u64] == 102u8 {
-            // Fragmented MP4: let real ffprobe compute accurate duration across fragments.
+priv fn scan_isobmff_layout(fd: std.os.Fd, file_size: u64) -> Option<IsobmffLayout> needs { std.sys.Fs } {
+    let hdr_buf = std.bytes.Bytes.with_capacity(16u64)
+    let pos: u64 = 0u64
+    let has_moov = false
+    let moov_offset: u64 = 0u64
+    let moov_size: u64 = 0u64
+    let moov_hdr: u64 = 0u64
+    let has_mdat = false
+    let first_mdat_offset: u64 = 0u64
+    let has_moof = false
+    let count: u64 = 0u64
+
+    while pos + 8u64 <= file_size {
+        hdr_buf.clear()
+        let to_read: u64 = if file_size - pos >= 16u64 { 16u64 } else { file_size - pos }
+        let n = try {
+            std.sys.Fs.read_at(fd, pos, to_read, mut hdr_buf)?
+        } catch {
+            std.sys.IoError { .. } => { return .None }
+        }
+        if n < 8u64 {
             return .None
         }
-        bi = bi + 1u64
+        let view = hdr_buf.view_of()
+        let size32 = u32_be(view, 0u64)
+        let kind = tag4(view, 4u64)
+        let hdr_size: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            file_size - pos
+        } else if size32 == 1u64 {
+            if n < 16u64 {
+                return .None
+            }
+            hdr_size = 16u64
+            u64_be(view, 8u64)
+        } else {
+            size32
+        }
+        if box_size < hdr_size || pos + box_size > file_size {
+            return .None
+        }
+        if kind == "moov" {
+            has_moov = true
+            moov_offset = pos
+            moov_size = box_size
+            moov_hdr = hdr_size
+        } else if kind == "mdat" {
+            if !has_mdat {
+                has_mdat = true
+                first_mdat_offset = pos
+            }
+        } else if kind == "moof" {
+            has_moof = true
+        }
+        pos = pos + box_size
+        count = count + 1u64
+        if count > 65536u64 {
+            return .None
+        }
     }
+    if pos != file_size || !has_moov {
+        return .None
+    }
+    .Some(IsobmffLayout {
+        moov_offset,
+        moov_size,
+        moov_hdr,
+        has_mdat,
+        first_mdat_offset,
+        has_moof,
+    })
+}
 
-    let .Some(mi) = moov_idx else { return .None }
-    let moov_box = boxes[mi]
-    if moov_box.size > 33554432u64 {
+priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo> needs { std.sys.Fs } {
+    let .Some(layout) = scan_isobmff_layout(fd, file_size) else { return .None }
+    if layout.moov_size > 33554432u64 {
         return .None
     }
 
-    let moov_buf = std.bytes.Bytes.with_capacity(moov_box.size)
+    let moov_buf = std.bytes.Bytes.with_capacity(layout.moov_size)
     let got = try {
-        std.sys.Fs.read_at(fd, moov_box.offset, moov_box.size, mut moov_buf)?
+        std.sys.Fs.read_at(fd, layout.moov_offset, layout.moov_size, mut moov_buf)?
     } catch {
         std.sys.IoError { .. } => 0u64
     }
-    if got != moov_box.size {
+    if got != layout.moov_size {
         return .None
     }
 
@@ -768,16 +877,16 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
     let streams: Vec<StreamInfo> = []
 
     // First pass: find mvhd
-    let pos = moov_box.header_size
-    while pos + 8u64 <= moov_box.size {
+    let pos = layout.moov_hdr
+    while pos + 8u64 <= layout.moov_size {
         let sz32 = u32_be(d, pos)
         let hdr: u64 = 8u64
-        let sz: u64 = if sz32 == 0u64 { moov_box.size - pos } else if sz32 == 1u64 {
-            if pos + 16u64 > moov_box.size { break }
+        let sz: u64 = if sz32 == 0u64 { layout.moov_size - pos } else if sz32 == 1u64 {
+            if pos + 16u64 > layout.moov_size { break }
             hdr = 16u64
             u64_be(d, pos + 8u64)
         } else { sz32 }
-        if sz < hdr || pos + sz > moov_box.size { break }
+        if sz < hdr || pos + sz > layout.moov_size { break }
         let kind = tag4(d, pos + 4u64)
         let bs = pos + hdr
         let be = pos + sz
@@ -795,16 +904,16 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
     }
 
     // Second pass: parse every trak
-    pos = moov_box.header_size
-    while pos + 8u64 <= moov_box.size {
+    pos = layout.moov_hdr
+    while pos + 8u64 <= layout.moov_size {
         let sz32 = u32_be(d, pos)
         let hdr: u64 = 8u64
-        let sz: u64 = if sz32 == 0u64 { moov_box.size - pos } else if sz32 == 1u64 {
-            if pos + 16u64 > moov_box.size { break }
+        let sz: u64 = if sz32 == 0u64 { layout.moov_size - pos } else if sz32 == 1u64 {
+            if pos + 16u64 > layout.moov_size { break }
             hdr = 16u64
             u64_be(d, pos + 8u64)
         } else { sz32 }
-        if sz < hdr || pos + sz > moov_box.size { break }
+        if sz < hdr || pos + sz > layout.moov_size { break }
         let kind = tag4(d, pos + 4u64)
         if kind == "trak" {
             if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale) is .Some(st) {
@@ -819,7 +928,7 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
     }
 
     let duration_us: u64 = if mvhd_timescale > 0u64 && mvhd_dur > 0u64 {
-        (mvhd_dur * 1000000u64) / mvhd_timescale
+        ticks_to_us(mvhd_dur, mvhd_timescale)
     } else {
         let max_d: u64 = 0u64
         for s in streams {
@@ -830,15 +939,21 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
         max_d
     }
 
+    // Fragmented MP4 without movie-level duration: fall back to real ffprobe to sum fragments.
+    if layout.has_moof && duration_us == 0u64 {
+        return .None
+    }
+
     let bit_rate: u64 = if duration_us > 0u64 {
         (file_size * 8u64 * 1000000u64) / duration_us
     } else {
         0u64
     }
 
-    let faststart: Option<bool> = match mdat_idx {
-        .Some(di) => .Some(mi < di),
-        .None => .None,
+    let faststart: Option<bool> = if layout.has_mdat {
+        .Some(layout.moov_offset < layout.first_mdat_offset)
+    } else {
+        .None
     }
 
     .Some(MediaInfo {

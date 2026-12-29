@@ -755,31 +755,32 @@ priv fn decode_selected_frames(
     .Some(ordered)
 }
 
-/// Execute a native VideoToolbox MP4 frame-extraction or contact-sheet job.
-/// Returns `false` on unsupported input, `-n` overwrite collision, or decode failure
-/// so the caller falls back transparently to upstream `ffmpeg`.
-pub fn run_video_frame_op(op: VideoFrameOp) -> bool needs { std.sys.Fs, VtDecode } {
+/// Execute a native VideoToolbox MP4 frame-extraction or contact-sheet job,
+/// returning `""` on success or a granular fallback reason on failure:
+/// `vt_unavailable`, `vt_dst_blocked`, `vt_unsupported_track`, `vt_select_failed`,
+/// `vt_decode_failed`, `vt_filter_failed`, or `vt_write_failed`.
+pub fn run_video_frame_op_with_reason(op: VideoFrameOp) -> str needs { std.sys.Fs, VtDecode } {
     if !is_available() {
-        return false
+        return "vt_unavailable"
     }
     if ffmpeg_blood.image_sheet.dst_blocked(op.output, op.overwrite) {
-        return false
+        return "vt_dst_blocked"
     }
     let .Some(track) = ffmpeg_blood.mp4_edit.load_video_decode_track(op.input) else {
-        return false
+        return "vt_unsupported_track"
     }
     let tl = build_timeline(track)
     let .Some(requested) = select_sample_indices(op, tl) else {
-        return false
+        return "vt_select_failed"
     }
     let .Some(raw_frames) = decode_selected_frames(op.input, track, tl, requested) else {
-        return false
+        return "vt_decode_failed"
     }
 
     let processed: Vec<ffmpeg_blood.image_sheet.Image> = Vec.with_capacity(raw_frames.len())
     for fr in raw_frames {
         let .Some(out_fr) = ffmpeg_blood.image_sheet.apply_filter_chain(fr, op.pre_ops) else {
-            return false
+            return "vt_filter_failed"
         }
         processed.push(out_fr)
     }
@@ -797,22 +798,33 @@ pub fn run_video_frame_op(op: VideoFrameOp) -> bool needs { std.sys.Fs, VtDecode
                 bg_a: ts.bg_a,
             }
             let .Some(sheet) = ffmpeg_blood.image_sheet.stack_images(processed, layout) else {
-                return false
+                return "vt_filter_failed"
             }
             sheet
         }
         .None => {
             if processed.is_empty() {
-                return false
+                return "vt_select_failed"
             }
             clone_image(processed[0u64])
         }
     }
 
     let .Some(final_img) = ffmpeg_blood.image_sheet.apply_filter_chain(combined, op.post_ops) else {
-        return false
+        return "vt_filter_failed"
     }
-    ffmpeg_blood.image_sheet.write_image_file(op.output, final_img, op.overwrite, op.jpeg_qv)
+    if ffmpeg_blood.image_sheet.write_image_file(op.output, final_img, op.overwrite, op.jpeg_qv) {
+        ""
+    } else {
+        "vt_write_failed"
+    }
+}
+
+/// Execute a native VideoToolbox MP4 frame-extraction or contact-sheet job.
+/// Returns `false` on unsupported input, `-n` overwrite collision, or decode failure
+/// so the caller falls back transparently to upstream `ffmpeg`.
+pub fn run_video_frame_op(op: VideoFrameOp) -> bool needs { std.sys.Fs, VtDecode } {
+    run_video_frame_op_with_reason(op).is_empty()
 }
 
 // ---------- Bounded-RAM streaming planar I420 (yuv420p) decoder ----------

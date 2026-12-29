@@ -561,7 +561,8 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
         } else if plan.video_frame_op is .Some(vop) {
             if ffmpeg_blood.video_frames.is_available() {
                 let timer = std.time.Timer.start()
-                if ffmpeg_blood.video_frames.run_video_frame_op(vop) {
+                let vt_err = ffmpeg_blood.video_frames.run_video_frame_op_with_reason(vop)
+                if vt_err.is_empty() {
                     if trace {
                         let us = timer.elapsed_ns() / 1000u64
                         std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=native-vt-frame-extract elapsed_us=$us")
@@ -570,7 +571,7 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                 }
                 ffmpeg_blood.fallback_ledger.record(
                     "image-fallback",
-                    "vt_frame_extract_failed",
+                    vt_err,
                     ffmpeg_blood.fallback_ledger.sanitize_summary(args),
                     timer.elapsed_ms(),
                 )
