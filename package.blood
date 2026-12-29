@@ -5,8 +5,11 @@ Package {
     ffi: Ffi {
         symbols: ["fb_*"]
         common: Link {
-            c_sources: ["c/sys_shim.c"]
+            c_sources: ["c/sys_shim.c", "c/vt_decode.c"]
             c_flags: ["-O3"]
+        }
+        macos: Link {
+            frameworks: ["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]
         }
     }
 }

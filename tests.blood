@@ -2102,6 +2102,248 @@ test "image_sheet JPEG & complex DAG fast-paths: crop exprs, aspect scale, hstac
     }
 }
 
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        b - 55u8
+    }
+}
+
+priv fn decode_hex_fixture(hex: str) -> Vec<u8> {
+    let n = hex.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let hi = hex_nibble(hex.byte(i * 2u64))
+        let lo = hex_nibble(hex.byte(i * 2u64 + 1u64))
+        out.push((hi << 4u8) | lo)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sample_h264_64x64_6f_mp4() -> Vec<u8> {
+    // 6-frame, 2 fps (3.0 s), 64x64 Constrained Baseline H.264 MP4 (BT.709, 2 GOPs of 3 frames).
+    let hex = "000000206674797069736f6d0000020069736f6d69736f32617663316d703431000003426d6f6f760000006c6d766864000000000000000000000000000003e8"
+    hex.push("00000bb8000100000100000000000000000000000001000000000000000000000000000000010000000000000000000000000000400000000000000000000000")
+    hex.push("00000000000000000000000000000000000000020000026d7472616b0000005c746b6864000000030000000000000000000000010000000000000bb800000000")
+    hex.push("00000000000000000000000000010000000000000000000000000000000100000000000000000000000000004000000000400000004000000000002465647473")
+    hex.push("0000001c656c7374000000000000000100000bb80000000000010000000001e56d646961000000206d646864000000000000000000000000000040000000c000")
+    hex.push("55c400000000002d68646c72000000000000000076696465000000000000000000000000566964656f48616e646c657200000001906d696e6600000014766d68")
+    hex.push("640000000100000000000000000000002464696e660000001c6472656600000000000000010000000c75726c2000000001000001507374626c000000bc737473")
+    hex.push("640000000000000001000000ac61766331000000000000000100000000000000000000000000000000004000400048000000480000000000000001144c617663")
+    hex.push("36332e312e313032206c69627832363400000000000000000000000018ffff00000032617663430142c01effe1001a6742c01eda109b016a0404028000000300")
+    hex.push("8000000302078b175001000568ce0292c800000010706173700000000100000001000000146274727400000000000033e0000000000000001873747473000000")
+    hex.push("000000000100000006000020000000001873747373000000000000000200000001000000040000001c7374736300000000000000010000000100000006000000")
+    hex.push("010000002c7374737a000000000000000000000006000004e40000044e000001a800000526000001dd00000197000000147374636f0000000000000001000003")
+    hex.push("720000006175647461000000596d657461000000000000002168646c7200000000000000006d6469726170706c0000000000000000000000002c696c73740000")
+    hex.push("0024a9746f6f0000001c6461746100000001000000004c61766636332e312e31303200000008667265650000137c6d646174000002580605ffff54dc45e9bde6")
+    hex.push("d948b7962cd820d923eeef78323634202d20636f7265203136352072333232322062333536303561202d20482e3236342f4d5045472d342041564320636f6465")
+    hex.push("63202d20436f70796c65667420323030332d32303235202d20687474703a2f2f7777772e766964656f6c616e2e6f72672f783236342e68746d6c202d206f7074")
+    hex.push("696f6e733a2063616261633d30207265663d31206465626c6f636b3d313a303a3020616e616c7973653d3078313a3078313131206d653d686578207375626d65")
+    hex.push("3d37207073793d31207073795f72643d312e30303a302e3030206d697865645f7265663d30206d655f72616e67653d3136206368726f6d615f6d653d31207472")
+    hex.push("656c6c69733d31203878386463743d302063716d3d3020646561647a6f6e653d32312c313120666173745f70736b69703d31206368726f6d615f71705f6f6666")
+    hex.push("7365743d2d3220746872656164733d32206c6f6f6b61686561645f746872656164733d3120736c696365645f746872656164733d30206e723d3020646563696d")
+    hex.push("6174653d3120696e7465726c616365643d3020626c757261795f636f6d7061743d3020636f6e73747261696e65645f696e7472613d3020626672616d65733d30")
+    hex.push("20776569676874703d30206b6579696e743d33206b6579696e745f6d696e3d32207363656e656375743d3020696e7472615f726566726573683d302072633d63")
+    hex.push("7266206d62747265653d30206372663d33362e302071636f6d703d302e36302071706d696e3d302071706d61783d3639207170737465703d342069705f726174")
+    hex.push("696f3d312e34302061713d300080000002846588843ffe1f27f8a0007fc5003c005def4b4194c7ebae002cad7acd58779c7eba00e943604ac050588172200008")
+    hex.push("01806304dff2477fc8011e45183521021024510242103722712e52861a8048fd00016cd9fa335db16cfec7819fda7508d2f7f02f7081e140c08001000100f142")
+    hex.push("0508bb817df0201b68ad9abfd911770152f8f0f880601ff0d40704578896f981e0cec808ed341d79f8420008280008098400220cf90131a5806e6298404d9e7f")
+    hex.push("002a8a2453009f3cff30fac529e00001ec00898a502539eb3c5003fc600626efe7f79df028dd35e9dffff820e55896fe473f5f5e1841c7208000400c000403e8")
+    hex.push("148faf9eb7bccbe4d00d85577c18150564e64cc8fb33107687e178012f29f5bffecb7eef7fb35ff38e675e444d31ff07c525796d70dfe0c18a6a9cfccf965082")
+    hex.push("53e9161ce8b800e926d2e933af9a02cd2ecf4ac6df77adceebbfe7ebfcb735b73843fff09df81c080ad418035ec5d8ac5073d5ef33ff14f5e5dfffff6608701c")
+    hex.push("0462dc99005f8acd62d963df6c431e18280711005c1d1fe0eafc056581d00fca8bfcb00300455d3604a7af84400604024200039400a00c14c910bb2c07b5bfa8")
+    hex.push("50c50c14aa70056e9b8c25151f91fee08a0062b10f7d78f898165a98073eac7065ec30dd4d0e79e032872d832fd3a38fffcf0c010383a1203182dc5064c887ef")
+    hex.push("1b88cb1d6d0503272ec1ca40e0abcf08001a0497ff840001de0f7c1e0fe0f0fae02cbc1500b2ee8f26005960f313cb023d71b0500010187000101208000ca800")
+    hex.push("5405c645f1a410892c0191ef8409bfdf0a0c483c3adcb00645ff082353df7c3b394003e2fbf780111f8a3347e61ea6a2a000014e35314b76e060240c10800100")
+    hex.push("e41fe2868baee6c506d819dec73cc460453fe22452e00000044a419a2017af04114628c5180072532a2aa2fbf69800eed8cabdcbdfae8002cca597897bdbbb3e")
+    hex.push("080fc0c5c3b988a30003448c84a465be4066ed921bf4b6002d21dfa6dafdf7410d0b6db5ffefbab8201b0016c220b0d422363cfffbce01439ca6f7a7eeffffee")
+    hex.push("08c32b3722baebaa3f8580fd0e5629dfd6e8b7fe9002fa4a0ae241ee0b070b1f99550306e03912d0c34eeaca58df7fd18dddcab3c5df5f0ff860c9342b11cbeb")
+    hex.push("e60a70464a06c2573c3b615e28af0f160f161411b200f21a98ab5ca1db8fe6554348604b21920b4b004c48a9174555ffb55e24641976607a266d9b6adf7d58ab")
+    hex.push("9fe360aa00166cb9510b17aaedffc0aee1c77b63c00b5a98005d05ab135b91fbc0a0053d4fc4f59e5078897e9223ebfd7ec61e22cbdba6fff7e170f048e5d335")
+    hex.push("2442abe72b830233612a1dbb46ec5acb426b513a644bd9ff83034ad917f76acbff3fc29001d71070a4c62bfa9789c23b2a10b73cd2c44624d1f78a7af800c35a")
+    hex.push("f0c2eccf2d5c5db7e006771a83a3f5a965cef9dfe36d51dbb9a5bde001f0152efb2f7e7fbfe40e9ed33861731572f446eabf9dddc113f6734884c549d5ab47df")
+    hex.push("f81d3f4c07a22e0f8ae5dbe0f37ef891b5e650f1eb8a50b1d6ab88d03c1e0bd985d5c8b95f5d478eb50ca1c5bc0f32961c8da5e12fd9c5aee71ef12d018e7821")
+    hex.push("e0db670f329787022b2587994b8f7880b20bbb0e022365870131e5e8f73040610b70b8471b77771a3b4cb1a3b4cb7777074f6980f6434c045db38084ca260d2a")
+    hex.push("b21feea07c01238ae452fd88773079be5cde0748e5d02a82b8d996893009516ca6e70fb44983d0bb265084770eba8e00a643aea06e080089a0080c50baef015f")
+    hex.push("f000979801803058f7f3c000d9478655b49c00a443aae3bf84283d27f8fa070830bc2023282c07867e91ebe161937cd872069180edc1f00987baa23f5f6abfa3")
+    hex.push("bee6e0908fec2397278702e450537bbcb3e20006a9180a136eeaf1b3c79b9e3ddc0196779088af698a2824c1eada63b730672ac92d8a6802222d4737724747bd")
+    hex.push("c3607d1f2b3fcae9f0f0a3796090855430d1ba22bb5e0396ea88aa4622a30de04107d3832350a0074974c0aa01790f04a8da3d09c34cea5a6312ee2115a2044d")
+    hex.push("ff730c90a885eaae0d718485242172d198a3a8f7b97a97bfd0e64741cfffe681571b2b1a02a80e8cc680aa03a0e24c830750e255075f0a100010072450005007")
+    hex.push("dc27da080100010094c140b17bd8be8b97ed83b39f3074037e092a7e282b960040a98a9bba6a6cb54300447014003e06488ea0a11f6fc66dc3404f5c42acaca8")
+    hex.push("d94145537ff934e602c1bc28001d09c58e97f4608ba5b9d7be6b59910096a500c763fea05410c6c5286ee3d777bb4c204000404400040e1025a6102000202200")
+    hex.push("0207080016425ae8d25622609ae47d22862e35f07d80002601398cb96b02b6d2ed0a6798400020180280a0e8410711b1d6af0834562b50000400a6b884c8d072")
+    hex.push("2e3f0b5cc28648415f83e04d9f5a418848302ce03b36c2b048960c414a7faae65e47a4fa000001a4419a4017a13cf4abf062a5bb7cf3228e0db9656e5f04c7f6")
+    hex.push("79e6132feb658bfa797f086f3d7369b7f40aa0ae1f91972edc00d0208e2828d7895de004290d126628b890c330011cd7cb00dd366dbf3f0321e082351a3f9031")
+    hex.push("a3eea0151c74bfb8f930896a98de7a130e2aff503427b241129d42000088145cb94206b238736c1ea055c6e5f2f158a32c628d19114ec2145b137ddbf8484075")
+    hex.push("438162b52b5da1e0002006000e01e332df86000460242232b7807a6057960682b8400012030c963c003010ea744e615e5f5dfe5b804f817b7821d39ea055c3f1")
+    hex.push("f40ed5f4c2a083b6490b37d23da01b8b12adaa41b50f0cc02314e9601a49124fcfc262c0e000c0d67e18a7348828226cd3c110d10e749e034b70af38390712f4")
+    hex.push("e2e2080002004152c27809ad40c6627d40a96372a995480e2082b9303820028000814200710415c98402002800081420551acb007187a162c3edf84e6045cb41")
+    hex.push("0295a85da1e0002004000c01c2d2df8400020081c20642000100001c0a114272034bd000080d538800026071b2c8000414f960c741c9532141c2790000811673")
+    hex.push("e3553f980a1407a49814fa2000000522658882013ffe1f200f14000429fc50001032e002c0027703f8862ed0dbb323f5d70016000201c3bc1ff3873e780c8a4a")
+    hex.push("07eba00040006ab001227ba6c1b39cc48141620000807000e4400010af000109230017531bf6139ab0823f637ee2fb561000ba018ad60512e3e3e85b34502780")
+    hex.push("42318144b8f0f206cd16e44e210ff1b0004c886574119897a58c000103ef0465750cda9a435ea499e4111827529550982493c3f0060adc246a4deb484cd0724a")
+    hex.push("c66c6d4e34bd61000080580a001e000207c1000081e80008bd80008140000812719a81009a0aa4eaa97005d6ebccf000101352ab9c000403c00dc81ff18d2081")
+    hex.push("15129239775e0c7a91214b0fc61807fc350700010130001017000f00292dfc0e00060000404c00b6400f8c4714ad12a3290f9bb57e10000802800082d0004800")
+    hex.push("091d840002062000201000020680e900002020000201400896005c69870ad3d2d323018657fdf874ce580170d3050570a4b8e850156d7fdff30fac529e000008")
+    hex.push("51600160309d5ce0456cb582c8c9f7ef1400040cbf6e000808e36258bec84353c4a21f8422c83dca16e67ac27c8c83e0000404445f84db04b3d4d91ea18fff83")
+    hex.push("080004038000415740004120200010af000117d3800042230dd487b86494fef8301aa9a32d0d19c3d00822f75a189c940555189438301503208690d18de1528b")
+    hex.push("bae076667f620fc2f000b08735433576775424923ff5c0c55a4b2de5fef9268f4bff7800c6126f5ebcae409105d4644417c00410e1c84f7b29f75847822ac307")
+    hex.push("96a7a7fe94fa45872180038d800278534a4bd3da96d2dffef80083983919eb657ee3087c4547c18cbf20b71aabc690afc87505ac10e87843fff05b03800080d0")
+    hex.push("00083c800f41803c438b4be71d3c32b1d8627abde545583152ddb83152f14f4017f0391b4bc53c0ec80ceb03889e58753978ecb0e213cbffff660bb01c000406")
+    hex.push("c00040900004004082640090063d015bf29bb489f6d95bffc023fc0f6a5eede0111c830500e20400043d38500069e78f37c01e000201d000040380044c0015b8")
+    hex.push("074db96fc1c010a780e96002400247e091985d95448f4bff6184000206e000203b2000209e1000082b000086e800085880a024c8803cc40190003e42a0004ed0")
+    hex.push("38d8cf00ee7b32620ea2fefc07a2c8000403338425953c1100d100a2653c0141822d0c3c6d59f1114211bf888fe4e8acaa5c0f000401d0078002741e320010e9")
+    hex.push("83821bec52a009ab00214681b3a09ebe112257009012d064ef165630906c81ef0447ae26beeb94a37481448c8b0ffd294a5b83154498f58a771c652ecffff038")
+    hex.push("40007000040ce000101000082a800080580b1f1830000804d607435b9860f0c27509d4a04c4dcfbdc48c836c76ee43a14481590407e41c180016c6181e0837f0")
+    hex.push("ad4d00e953def450c63d3ffe47f9014001d60e086e17000d28b3878807e070001009a000200e00f9000f5c2032df8380431c03e593b2c0e0006000a051996014")
+    hex.push("551d01e6e938ec95ffe0800041980004388800011870800040f40004168600700e03968e4662a22b5c0034d32000100e90000401003213c034cc4aab4a600080")
+    hex.push("0143687fa03ace6000201b9c3c078b7430919889e780686322fdbeb601003cf57fed00c0762216021e074001806401d0006000200883c6a00180019304089e70")
+    hex.push("01c0611dad4f3fe1810b7d5565a378e160ab9d000003020c9f0ea1aa0ad819fe871a671bf3fc200010060001075000801f08000d01800241d363a000100aba85")
+    hex.push("941326672922045258a50504f550001590070995303514d400da441c000404ac6830527cf1f8de960c2e08149ff191324088000001d9419a2017a270e4d58002")
+    hex.push("018ade4e2b3148b46eac357876c996b9107ddce477c907000406733118cb8e5e554243f3cc8a38cfc5af1ffcf4a3fc1b72c8c5fb3cff74c2b978f7ad79e5118a")
+    hex.push("78266bc5e07ba590455b2815415c6cec31bd8a38a38a301e3b0cfcf305d2d51f8c929600d02154e16474d89bcfc0e000f0c1818aac3b1c48027409ca18adbbc0")
+    hex.push("c700a5804150ef000dfd9e2507f814825b3613d3a8c08ddce2dcf212878bb28f25f058405420159415943f09ea81f732aa1937180007c001c0345e5811260006")
+    hex.push("fa1c00701b93f7df8dc603a3b6ffa47810853a5bf08000aea1020010eb39b0000bb8641cbe9f70433f0c480ac0c638e9e4daa2f52eaa09e5a9c2684a83f62102")
+    hex.push("c83c6c00204113b370002140c30c11d02ae3686e86eec6ec6029a42321874bd72df83a66e58027308b96887b6c2ed45e07000e0e138a2619320c7dca1106d081")
+    hex.push("cbced13800301c5c4bd01dcbe4e16403583c97a51f118226611593ccd72c98bfdff25f05505505771b13e6527fe0748741c008005e1d21d07002001789000100")
+    hex.push("2b0001803062ce004e800099653000c032c727e9bea38a40c2d35f9f8420102c04000202801410117f40b0003512800da1cd1c79ee5a2a1d68851e33896c0001")
+    hex.push("00c9b8800041c4cb1013908717a79000000193419a4017a13cf3232c1b72e2d040bddcfcf30997e46bf6114f6cf3ca8c381ed4b552fc7bfe7a55fc1fb54eaa5d")
+    hex.push("02a82b8dc2ca09cf2d9f96cb60648a5804f2789aa7ba7f8484055430122b5295da1e0002006000500f1796fc0e000460204005f92a00e3476901c000901064b1")
+    hex.push("e00180c754c02ef8abe70484f641129b9f557fabbc05edbc10eb940b387e7ef6e016860ed9242cef49ce80fd91bf3084d54ff1e04214e9601ca48927e7e18913")
+    hex.push("084007444ba800b719afa5812af71c0c313669f9568696a1cf93e6693705dcfbbc80002406152c037812540c654f940ab8dc1dbc1dba8bcaaa2672c0244d4358")
+    hex.push("9ee9f84e6065cb410295aa5da1e0002004000c01c312df8180008705081433ee64631cd2400013028d9624001b414f9d801d4d857941f20e354e3c478f5da830")
+    hex.push("407a49814fa12f82a826827e3622cc9299c50060efc50063bf090408ea2028d78939d00c0a1b6998e2f25e19fd96793e10001b010124820003c7183d1bac02a8")
+    hex.push("14e00059b83a0f7a75efdaa864390ac674f86608713339f49300b30800026051b2ca290cb279")
+    decode_hex_fixture(hex)
+}
+
+test "planner detects video_frame_op and declines unsupported filters, patterns, and multi-input" {
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-ss", "1.5", "-i", "clip.mp4", "-frames:v", "1", "frame.png"],
+    ).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-ss", "1.5", "-i", "clip.mp4", "-vf", "crop=320:180:10:20,scale=160:90", "-frames:v", "1", "-q:v", "2", "frame.jpg"],
+    ).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "clip.mp4", "-vf", "fps=2,scale=160:90,tile=3x2", "-frames:v", "1", "-q:v", "2", "sheet.jpg"],
+    ).is_some()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "clip.mp4", "-vf", "select='eq(n,0)+eq(n,2)+eq(n,4)',scale=16:16,tile=3x1", "-update", "1", "sel.png"],
+    ).is_some()
+
+    // Escaped comma inside select expression
+    assert ffmpeg_blood.video_frames.parse_video_vf("select='eq(n\\,0)+eq(n\\,5)',tile=2x1").is_some()
+
+    // Unsupported filters / flags / outputs must fall back to upstream ffmpeg
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-ss", "1.0", "-i", "clip.mp4", "-vf", "drawtext=text='hi':x=10:y=10", "-frames:v", "1", "out.png"],
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "clip.mp4", "-vf", "fps=2", "out_%03d.png"],
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-i", "a.mp4", "-i", "b.mp4", "-frames:v", "1", "out.png"],
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_video_frame_op(
+        ["-y", "-ss", "1.0", "-i", "clip.mp4", "-frames:v", "1", "-f", "image2pipe", "-"],
+    ).is_none()
+    assert ffmpeg_blood.video_frames.parse_video_vf("tile=3x2").is_none()
+    assert ffmpeg_blood.video_frames.parse_video_vf("select='gt(scene,0.3)'").is_none()
+    assert ffmpeg_blood.video_frames.parse_video_vf("fps=2:round=zero").is_none()
+}
+
+test "video_frames native VideoToolbox decode E2E: single frame, crop+scale, fps tile JPG, select tile PNG, -n guard, and corrupt fallback" {
+    provide { std.sys.Host, ffmpeg_blood.video_frames.VtDecode } {
+        let dir = std.r#test.TempDir.with_prefix("fb_vt_")?
+        defer dir.close()?
+
+        let mp4_path = std.path.join(dir.path(), "sample.mp4")
+        std.sys.Fs.write(mp4_path, sample_h264_64x64_6f_mp4())?
+
+        let out_png = std.path.join(dir.path(), "frame.png")
+        let out_jpg = std.path.join(dir.path(), "frame.jpg")
+        let out_crop = std.path.join(dir.path(), "crop_scale.png")
+        let out_sheet = std.path.join(dir.path(), "sheet.jpg")
+        let out_sel = std.path.join(dir.path(), "select.png")
+
+        let .Some(op_png) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "1.0", "-i", mp4_path.clone(), "-frames:v", "1", out_png.clone()],
+        ) else { assert false; return }
+
+        if !ffmpeg_blood.video_frames.is_available() {
+            // Non-Apple stub returns false so callers fall back cleanly to upstream ffmpeg.
+            assert !ffmpeg_blood.video_frames.run_video_frame_op(op_png)
+            return
+        }
+
+        // 1. Single frame -ss 1.0 -> PNG (64x64)
+        assert ffmpeg_blood.video_frames.run_video_frame_op(op_png)
+        let d_png = must_image(ffmpeg_blood.image_sheet.decode_png(std.sys.Fs.read(out_png)?.view_of()))
+        assert d_png.width == 64u32 && d_png.height == 64u32
+
+        // 2. Single frame -ss 0.0 -> JPG (64x64), and verify distinct frame vs -ss 1.0
+        let .Some(op_jpg) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "0.0", "-i", mp4_path.clone(), "-frames:v", "1", "-q:v", "2", out_jpg.clone()],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op(op_jpg)
+        let d_jpg = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_jpg)?.view_of()))
+        assert d_jpg.width == 64u32 && d_jpg.height == 64u32
+        let diff_sum: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < d_png.pixels.len() && pi < d_jpg.pixels.len() {
+            let a = d_png.pixels[pi].to_i32()
+            let b = d_jpg.pixels[pi].to_i32()
+            diff_sum = diff_sum + (if a >= b { a - b } else { b - a }).to_u64()
+            pi = pi + 1u64
+        }
+        assert diff_sum > 10000u64
+
+        // 3. -ss 1.0 + crop + scale -> PNG (16x16)
+        let .Some(op_crop) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "1.0", "-i", mp4_path.clone(), "-vf", "crop=32:32:16:16,scale=16:16", "-frames:v", "1", out_crop.clone()],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op(op_crop)
+        let d_crop = must_image(ffmpeg_blood.image_sheet.decode_png(std.sys.Fs.read(out_crop)?.view_of()))
+        assert d_crop.width == 16u32 && d_crop.height == 16u32
+
+        // 4. Contact sheet fps=2,scale=32:32,tile=3x2 -> JPG (96x64)
+        let .Some(op_sheet) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-i", mp4_path.clone(), "-vf", "fps=2,scale=32:32,tile=3x2", "-frames:v", "1", "-q:v", "2", out_sheet.clone()],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op(op_sheet)
+        let d_sheet = must_image(ffmpeg_blood.jpeg.decode_jpeg(std.sys.Fs.read(out_sheet)?.view_of()))
+        assert d_sheet.width == 96u32 && d_sheet.height == 64u32
+
+        // 5. select='eq(n,0)+eq(n,2)+eq(n,4)',scale=16:16,tile=3x1 -> PNG (48x16)
+        let .Some(op_sel) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-i", mp4_path.clone(), "-vf", "select='eq(n,0)+eq(n,2)+eq(n,4)',scale=16:16,tile=3x1", "-frames:v", "1", out_sel.clone()],
+        ) else { assert false; return }
+        assert ffmpeg_blood.video_frames.run_video_frame_op(op_sel)
+        let d_sel = must_image(ffmpeg_blood.image_sheet.decode_png(std.sys.Fs.read(out_sel)?.view_of()))
+        assert d_sel.width == 48u32 && d_sel.height == 16u32
+
+        // 6. -n no-overwrite guard blocks overwriting an existing file
+        let .Some(op_no_clobber) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-n", "-ss", "1.0", "-i", mp4_path.clone(), "-frames:v", "1", out_png.clone()],
+        ) else { assert false; return }
+        assert !ffmpeg_blood.video_frames.run_video_frame_op(op_no_clobber)
+
+        // 7. Corrupt MP4 gracefully returns false for upstream fallback
+        let bad_mp4 = std.path.join(dir.path(), "bad.mp4")
+        std.sys.Fs.write(bad_mp4, [0u8, 0u8, 0u8, 12u8, 109u8, 111u8, 111u8, 102u8, 0u8, 0u8, 0u8, 0u8])?
+        let out_bad = std.path.join(dir.path(), "bad.png")
+        let .Some(op_bad) = ffmpeg_blood.planner.detect_video_frame_op(
+            ["-y", "-ss", "0.0", "-i", bad_mp4, "-frames:v", "1", out_bad],
+        ) else { assert false; return }
+        assert !ffmpeg_blood.video_frames.run_video_frame_op(op_bad)
+    }
+}
+
 priv fn make_test_rgb_pattern(w: u32, h: u32, r_add: u32, g_add: u32, b_add: u32) -> ffmpeg_blood.image_sheet.Image {
     let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
     let y: u32 = 0u32

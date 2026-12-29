@@ -192,7 +192,7 @@ priv fn clone_image(img: Image) -> Image {
     }
 }
 
-priv fn dst_blocked(output_path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+pub fn dst_blocked(output_path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
     if overwrite {
         return false
     }
@@ -2101,7 +2101,7 @@ priv fn parse_xstack_layout(layout_str: str, num_inputs: u64) -> Option<Vec<XSta
     .Some(positions)
 }
 
-priv fn parse_tile_op(body: str) -> Option<GraphOp> {
+pub fn parse_tile_op(body: str) -> Option<GraphOp> {
     if !body.starts_with("tile=") {
         return .None
     }

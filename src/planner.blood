@@ -431,6 +431,7 @@ pub struct Plan {
     pub mp4_concat: Option<Mp4Concat>,
     pub wav_op: Option<WavOp>,
     pub image_op: Option<ImageOp>,
+    pub video_frame_op: Option<ffmpeg_blood.video_frames.VideoFrameOp>,
     pub metric_op: Option<MetricOp>,
     pub fallback_reason: str,
 }
@@ -1245,6 +1246,145 @@ pub fn detect_image_op(orig: Vec<str>) -> Option<ImageOp> {
     .None
 }
 
+/// Detect single-input MP4/MOV -> PNG/JPEG frame extraction & contact-sheet invocations
+/// eligible for the native VideoToolbox hardware decode fast-path:
+///   `[-y|-n] [-ss T] -i in.(mp4|mov|m4v) [-vf <fps|select|crop|scale|setsar|tile>] [-frames:v 1] [-update 1] [-q:v N] out.(png|jpg|jpeg)`
+pub fn detect_video_frame_op(orig: Vec<str>) -> Option<ffmpeg_blood.video_frames.VideoFrameOp> {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let overwrite = false
+    let start_us: u64 = 0u64
+    let saw_ss = false
+    let vf_spec: Option<str> = .None
+    let jpeg_qv: Option<u8> = .None
+    let vcodec_spec: Option<str> = .None
+    let has_frames_1 = false
+    let has_update_1 = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            overwrite = false
+            i = i + 1u64
+        } else if a == "-hide_banner"
+            || a == "-nostdin"
+            || a == "-nostats"
+            || a == "-an"
+            || a == "-sn"
+            || a == "-dn"
+            || a == "-accurate_seek" {
+            i = i + 1u64
+        } else if (a == "-v" || a == "-loglevel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if (a == "-threads" || a == "-filter_threads") && i + 1u64 < orig.len() {
+            let .Some(_) = parse_u64_opt(orig[i + 1u64]) else { return .None }
+            i = i + 2u64
+        } else if a == "-ss" && i + 1u64 < orig.len() {
+            if saw_ss {
+                return .None
+            }
+            let .Some(us) = ffmpeg_blood.mp4_edit.parse_timestamp_us(orig[i + 1u64]) else { return .None }
+            start_us = us
+            saw_ss = true
+            i = i + 2u64
+        } else if (a == "-frames:v" || a == "-vframes" || a == "-frames") && i + 1u64 < orig.len() {
+            if orig[i + 1u64] != "1" {
+                return .None
+            }
+            has_frames_1 = true
+            i = i + 2u64
+        } else if a == "-update" && i + 1u64 < orig.len() {
+            let uv = to_ascii_lower(orig[i + 1u64])
+            if uv != "1" && uv != "true" {
+                return .None
+            }
+            has_update_1 = true
+            i = i + 2u64
+        } else if (a == "-q:v" || a == "-qscale:v" || a == "-q") && i + 1u64 < orig.len() {
+            let .Some(qv) = parse_jpeg_qv(orig[i + 1u64]) else { return .None }
+            jpeg_qv = .Some(qv)
+            i = i + 2u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            if vcodec_spec.is_some() {
+                return .None
+            }
+            vcodec_spec = .Some(to_ascii_lower(orig[i + 1u64]))
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if input.is_some() || output.is_some() {
+                return .None
+            }
+            let p = orig[i + 1u64]
+            if !is_mp4_like_path(p) || p == "-" || p.starts_with("pipe:") {
+                return .None
+            }
+            input = .Some(p.clone())
+            i = i + 2u64
+        } else if (a == "-vf" || a == "-filter:v") && i + 1u64 < orig.len() {
+            if vf_spec.is_some() {
+                return .None
+            }
+            vf_spec = .Some(orig[i + 1u64].clone())
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if output.is_some() || !is_native_image_path(a) {
+                return .None
+            }
+            output = .Some(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let .Some(inp) = input else { return .None }
+    let .Some(outp) = output else { return .None }
+    if inp == outp {
+        return .None
+    }
+    if vcodec_spec is .Some(vc) {
+        let out_l = to_ascii_lower(outp)
+        let ok_vc = (vc == "mjpeg" && (out_l.ends_with(".jpg") || out_l.ends_with(".jpeg")))
+            || (vc == "png" && out_l.ends_with(".png"))
+        if !ok_vc {
+            return .None
+        }
+    }
+
+    let select = ffmpeg_blood.video_frames.FrameSelect.SingleAtStart
+    let pre_ops: Vec<ffmpeg_blood.image_sheet.ImgFilter> = []
+    let tile_opt: Option<ffmpeg_blood.video_frames.TileSpec> = .None
+    let post_ops: Vec<ffmpeg_blood.image_sheet.ImgFilter> = []
+    if vf_spec is .Some(vf) {
+        let .Some(parsed) = ffmpeg_blood.video_frames.parse_video_vf(vf) else { return .None }
+        select = parsed.0
+        pre_ops = parsed.1
+        tile_opt = parsed.2
+        post_ops = parsed.3
+    }
+
+    // Require single-output intent (`-frames:v 1`, `-update 1`, or `tile=`).
+    if !has_frames_1 && !has_update_1 && tile_opt.is_none() {
+        return .None
+    }
+
+    .Some(ffmpeg_blood.video_frames.VideoFrameOp {
+        input: inp,
+        output: outp,
+        start_us,
+        select,
+        pre_ops,
+        tile: tile_opt,
+        post_ops,
+        overwrite,
+        jpeg_qv,
+    })
+}
+
 priv fn loglevel_emits_info(lvl: str) -> bool {
     let l = to_ascii_lower(lvl.trim())
     if l == "quiet" || l == "panic" || l == "fatal" || l == "error" || l == "warning" {
@@ -1390,6 +1530,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let mp4_concat = detect_mp4_concat(orig)
     let wav_op = detect_wav_op(orig)
     let image_op = detect_image_op(orig)
+    let video_frame_op = detect_video_frame_op(orig)
     let metric_op = detect_metric_op(orig)
 
     let input_entries: Vec<InputEntry> = []
@@ -1617,6 +1758,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             mp4_concat,
             wav_op,
             image_op,
+            video_frame_op,
             metric_op,
             fallback_reason: "",
         }
@@ -1957,6 +2099,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         mp4_concat,
         wav_op,
         image_op,
+        video_frame_op,
         metric_op,
         fallback_reason,
     }
