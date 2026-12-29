@@ -2101,3 +2101,252 @@ test "image_sheet JPEG & complex DAG fast-paths: crop exprs, aspect scale, hstac
         assert d_sheet.width == 36u32 && d_sheet.height == 28u32
     }
 }
+
+priv fn make_test_rgb_pattern(w: u32, h: u32, r_add: u32, g_add: u32, b_add: u32) -> ffmpeg_blood.image_sheet.Image {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r = (x * 7u32) % 256u32
+            let g = (y * 7u32) % 256u32
+            let b = ((x + y) * 3u32) % 256u32
+            let rr = r + r_add
+            let gg = g + g_add
+            let bb = b + b_add
+            px.push(if rr > 255u32 { 255u8 } else { rr.to_u8() })
+            px.push(if gg > 255u32 { 255u8 } else { gg.to_u8() })
+            px.push(if bb > 255u32 { 255u8 } else { bb.to_u8() })
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: false, pixels: px }
+}
+
+priv fn make_solid_rgb_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> ffmpeg_blood.image_sheet.Image {
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3u64)
+    let i: u64 = 0u64
+    let n = w.to_u64() * h.to_u64()
+    while i < n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        i = i + 1u64
+    }
+    ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: false, pixels: px }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+test "video_metrics: identical images yield psnr=inf, ssim=1.0, identical blake3" {
+    let a = make_test_rgb_pattern(32u32, 32u32, 0u32, 0u32, 0u32)
+    let b = make_test_rgb_pattern(32u32, 32u32, 0u32, 0u32, 0u32)
+    let .Some(rep) = ffmpeg_blood.video_metrics.compare_images(a, b) else { assert false; return }
+    assert rep.width == 32u32 && rep.height == 32u32
+    assert rep.identical
+    assert rep.max_abs_diff == 0u32
+    assert rep.mean_abs_diff == 0.0
+    assert rep.mse == 0.0
+    assert std.f64.is_infinite(rep.psnr_rgb) && rep.psnr_rgb > 0.0
+    assert std.f64.is_infinite(rep.psnr_y) && rep.psnr_y > 0.0
+    assert std.f64.is_infinite(rep.psnr_r)
+    assert std.f64.is_infinite(rep.psnr_g)
+    assert std.f64.is_infinite(rep.psnr_b)
+    assert rep.ssim_y == 1.0
+    assert rep.ssim_all == 1.0
+    assert rep.blake3_a.len() == 64u64
+    assert rep.blake3_a == rep.blake3_b
+
+    let js = ffmpeg_blood.video_metrics.format_compare_json(rep)
+    assert js.contains("\"identical\":true")
+    assert js.contains("\"psnr_rgb\":\"inf\"")
+    assert js.contains("\"psnr_y\":\"inf\"")
+    assert js.contains("\"ssim_y\":1.000000")
+}
+
+test "video_metrics: known pixel delta yields exact analytical MSE/PSNR and SSIM monotonicity" {
+    let a = make_test_rgb_pattern(32u32, 32u32, 0u32, 0u32, 0u32)
+    let b = make_test_rgb_pattern(32u32, 32u32, 10u32, 0u32, 0u32)
+    // With x in 0..31, (x*7)%256 max is 217, so +10 never clips.
+    let .Some(psnr) = ffmpeg_blood.video_metrics.compute_psnr_rgb(a, b) else { assert false; return }
+    assert abs_f64(psnr.mse_r - 100.0) < 1e-9
+    assert psnr.mse_g == 0.0
+    assert psnr.mse_b == 0.0
+    assert abs_f64(psnr.mse_rgb - (100.0 / 3.0)) < 1e-9
+    assert abs_f64(psnr.psnr_r - 28.130804) < 0.0001
+    assert std.f64.is_infinite(psnr.psnr_g)
+    assert std.f64.is_infinite(psnr.psnr_b)
+    assert abs_f64(psnr.psnr_rgb - 32.902016) < 0.0001
+    // BT.709 delta Y = 0.2126 * 10 = 2.126 -> mse_y = 4.519876
+    assert abs_f64(psnr.mse_y - 4.519876) < 0.0001
+    assert ffmpeg_blood.video_metrics.fmt_fixed6(psnr.psnr_r) == "28.130804"
+    assert ffmpeg_blood.video_metrics.fmt_fixed6(psnr.psnr_rgb) == "32.902016"
+
+    let psnr_line = ffmpeg_blood.video_metrics.format_ffmpeg_psnr_line(psnr)
+    assert psnr_line == "[Parsed_psnr_0 @ 0x0] PSNR r:28.130804 g:inf b:inf average:32.902016 min:32.902016 max:32.902016\n"
+
+    // SSIM range & monotonicity across increasing deltas
+    let .Some(s0) = ffmpeg_blood.video_metrics.compute_ssim_y(a, a) else { assert false; return }
+    let .Some(s1) = ffmpeg_blood.video_metrics.compute_ssim_y(a, make_test_rgb_pattern(32u32, 32u32, 5u32, 5u32, 5u32)) else { assert false; return }
+    let .Some(s2) = ffmpeg_blood.video_metrics.compute_ssim_y(a, make_test_rgb_pattern(32u32, 32u32, 20u32, 20u32, 20u32)) else { assert false; return }
+    let .Some(s3) = ffmpeg_blood.video_metrics.compute_ssim_y(
+        make_solid_rgb_image(32u32, 32u32, 0u8, 0u8, 0u8),
+        make_solid_rgb_image(32u32, 32u32, 255u8, 255u8, 255u8),
+    ) else { assert false; return }
+    assert s0 == 1.0
+    assert s1 > 0.0 && s1 < s0
+    assert s2 > 0.0 && s2 < s1
+    assert s3 >= 0.0 && s3 < 0.001
+
+    // Small <8x8 plane fallback
+    let .Some(small_same) = ffmpeg_blood.video_metrics.compute_ssim_y(
+        make_solid_rgb_image(4u32, 4u32, 120u8, 80u8, 40u8),
+        make_solid_rgb_image(4u32, 4u32, 120u8, 80u8, 40u8),
+    ) else { assert false; return }
+    assert small_same == 1.0
+
+    // Raw RGB buffer hook
+    let .Some(raw_rep) = ffmpeg_blood.video_metrics.compare_raw_rgb_frame(
+        a.pixels.view_of(),
+        b.pixels.view_of(),
+        32u32,
+        32u32,
+    ) else { assert false; return }
+    assert !raw_rep.identical
+    assert raw_rep.max_abs_diff == 10u32
+    assert abs_f64(raw_rep.mean_abs_diff - (10.0 / 3.0)) < 1e-6
+}
+
+test "video_metrics: framemd5 format, framehash, diff heatmap, and dimension mismatch" {
+    let a = make_test_rgb_pattern(32u32, 32u32, 0u32, 0u32, 0u32)
+    let doc = ffmpeg_blood.video_metrics.format_framemd5_single(a)
+    assert doc.contains("#format: frame checksums\n")
+    assert doc.contains("#version: 2\n")
+    assert doc.contains("#hash: MD5\n")
+    assert doc.contains("#dimensions 0: 32x32\n")
+    assert doc.contains("0,          0,          0,        1,     3072, 3b0bd97d7809f2195769bb9b781588d2\n")
+
+    let h = ffmpeg_blood.video_metrics.hash_image(a)
+    assert h.width == 32u32 && h.height == 32u32 && h.channels == 3u32 && h.size == 3072u64
+    assert h.md5 == "3b0bd97d7809f2195769bb9b781588d2"
+    assert h.blake3.len() == 64u64
+    let hj = ffmpeg_blood.video_metrics.format_framehash_json(h)
+    assert hj.contains("\"md5\":\"3b0bd97d7809f2195769bb9b781588d2\"")
+
+    // Diff heatmap: identical -> all zeros, delta -> amplified by gain=4
+    let .Some(hm0) = ffmpeg_blood.video_metrics.build_diff_heatmap(a, a, 4u32) else { assert false; return }
+    assert hm0.width == 32u32 && hm0.height == 32u32 && !hm0.has_alpha
+    let zi: u64 = 0u64
+    while zi < hm0.pixels.len() {
+        assert hm0.pixels[zi] == 0u8
+        zi = zi + 1u64
+    }
+    let s_a = make_solid_rgb_image(4u32, 4u32, 100u8, 100u8, 100u8)
+    let s_b = make_solid_rgb_image(4u32, 4u32, 110u8, 100u8, 95u8)
+    let .Some(hm1) = ffmpeg_blood.video_metrics.build_diff_heatmap(s_a, s_b, 4u32) else { assert false; return }
+    assert hm1.pixels[0u64] == 40u8 && hm1.pixels[1u64] == 0u8 && hm1.pixels[2u64] == 20u8
+
+    // Dimension mismatch returns .None cleanly
+    let small = make_solid_rgb_image(16u32, 16u32, 0u8, 0u8, 0u8)
+    assert ffmpeg_blood.video_metrics.compare_images(a, small).is_none()
+    assert ffmpeg_blood.video_metrics.compute_psnr_rgb(a, small).is_none()
+    assert ffmpeg_blood.video_metrics.compute_ssim_y(a, small).is_none()
+    assert ffmpeg_blood.video_metrics.build_diff_heatmap(a, small, 4u32).is_none()
+}
+
+test "planner detects native psnr, ssim, and framemd5 fast-paths and guards unsupported forms" {
+    let p_psnr = ffmpeg_blood.planner.detect_metric_op(
+        ["-hide_banner", "-i", "a.png", "-i", "b.png", "-lavfi", "psnr", "-f", "null", "-"],
+    )
+    assert p_psnr is .Some(ffmpeg_blood.planner.MetricOp.Psnr { emit_info: true, .. })
+
+    let p_psnr_fc = ffmpeg_blood.planner.detect_metric_op(
+        ["-i", "a.png", "-i", "b.png", "-filter_complex", "[0:v][1:v]psnr", "-f", "null", "/dev/null"],
+    )
+    assert p_psnr_fc is .Some(ffmpeg_blood.planner.MetricOp.Psnr { emit_info: true, .. })
+
+    let p_ssim = ffmpeg_blood.planner.detect_metric_op(
+        ["-loglevel", "error", "-i", "a.png", "-i", "b.png", "-lavfi", "ssim", "-f", "null", "-"],
+    )
+    assert p_ssim is .Some(ffmpeg_blood.planner.MetricOp.Ssim { emit_info: false, .. })
+
+    let p_md5 = ffmpeg_blood.planner.detect_metric_op(
+        ["-hide_banner", "-loglevel", "error", "-i", "a.png", "-f", "framemd5", "-"],
+    )
+    assert p_md5 is .Some(ffmpeg_blood.planner.MetricOp.FrameMd5 { .. })
+
+    // Reject JPEG (yuvj420p layout differs from RGB in upstream psnr/ssim/framemd5), custom stats_file, and MP4 inputs
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.jpg", "-i", "b.png", "-lavfi", "psnr", "-f", "null", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.jpg", "-f", "framemd5", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.mp4", "-f", "framemd5", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(
+        ["-i", "a.png", "-i", "b.png", "-lavfi", "psnr=stats_file=-", "-f", "null", "-"],
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(
+        ["-i", "a.png", "-i", "b.png", "-ss", "0.5", "-lavfi", "psnr", "-f", "null", "-"],
+    ).is_none()
+}
+
+test "video_metrics end-to-end file runners handle PNG/JPG and fall back on mismatch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fb_vmetrics_")?
+        defer dir.close()?
+
+        let a = make_test_rgb_pattern(32u32, 32u32, 0u32, 0u32, 0u32)
+        let b = make_test_rgb_pattern(32u32, 32u32, 10u32, 0u32, 0u32)
+        let c = make_solid_rgb_image(16u32, 16u32, 0u8, 0u8, 0u8)
+
+        let pa = std.path.join(dir.path(), "a.png")
+        let pb = std.path.join(dir.path(), "b.png")
+        let pc = std.path.join(dir.path(), "c.png")
+        let pjpg = std.path.join(dir.path(), "a.jpg")
+        let pgray = std.path.join(dir.path(), "gray.png")
+        std.sys.Fs.write(pa, must_bytes(ffmpeg_blood.image_sheet.encode_png(a)))?
+        std.sys.Fs.write(pb, must_bytes(ffmpeg_blood.image_sheet.encode_png(b)))?
+        std.sys.Fs.write(pc, must_bytes(ffmpeg_blood.image_sheet.encode_png(c)))?
+        std.sys.Fs.write(pjpg, must_bytes(ffmpeg_blood.jpeg.encode_jpeg(a, .Some(3u8))))?
+
+        // Write a minimal 1x1 8-bit grayscale PNG (color_type=0) to confirm framemd5 falls back safely.
+        let gray_raw: Vec<u8> = [0u8, 128u8]
+        let gray_z = std.compress.deflate.deflate_zlib(gray_raw.view_of())
+        let g_ihdr = std.bytes.Bytes.new()
+        g_ihdr.push_str("IHDR")
+        g_ihdr.push_u32_be(1u32); g_ihdr.push_u32_be(1u32)
+        g_ihdr.push_byte(8u8); g_ihdr.push_byte(0u8); g_ihdr.push_byte(0u8); g_ihdr.push_byte(0u8); g_ihdr.push_byte(0u8)
+        let g_idat = std.bytes.Bytes.new()
+        g_idat.push_str("IDAT")
+        let zi: u64 = 0u64
+        while zi < gray_z.len() {
+            g_idat.push_byte(gray_z[zi])
+            zi = zi + 1u64
+        }
+        let g_iend = std.bytes.Bytes.new()
+        g_iend.push_str("IEND")
+        let g_png = std.bytes.Bytes.new()
+        g_png.push_byte(137u8); g_png.push_byte(80u8); g_png.push_byte(78u8); g_png.push_byte(71u8)
+        g_png.push_byte(13u8); g_png.push_byte(10u8); g_png.push_byte(26u8); g_png.push_byte(10u8)
+        g_png.push_u32_be(13u32); g_png.push_bytes(g_ihdr.view_of()); g_png.push_u32_be(std.hash.crc32(g_ihdr.view_of()))
+        g_png.push_u32_be(gray_z.len().to_u32()); g_png.push_bytes(g_idat.view_of()); g_png.push_u32_be(std.hash.crc32(g_idat.view_of()))
+        g_png.push_u32_be(0u32); g_png.push_bytes(g_iend.view_of()); g_png.push_u32_be(std.hash.crc32(g_iend.view_of()))
+        std.sys.Fs.write(pgray, std.bytes.Bytes.into_vec(move g_png))?
+
+        assert ffmpeg_blood.video_metrics.run_ffmpeg_psnr(pa, pb, false)
+        assert ffmpeg_blood.video_metrics.run_ffmpeg_ssim(pa, pb, false)
+        // Non-PNG / grayscale PNG / dimension mismatch fall back cleanly to upstream ffmpeg
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_psnr(pa, pjpg, false)
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_ssim(pa, pgray, false)
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_psnr(pa, pc, false)
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_ssim(pa, pc, false)
+        // Grayscale PNG framemd5 returns false so upstream handles gray8 hash
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(pgray)
+        // Direct PNG vs JPEG comparison via `compare_images` works seamlessly
+        let img_a = must_image(ffmpeg_blood.image_sheet.read_image_file(pa))
+        let img_j = must_image(ffmpeg_blood.image_sheet.read_image_file(pjpg))
+        let .Some(rj) = ffmpeg_blood.video_metrics.compare_images(img_a, img_j) else { assert false; return }
+        assert rj.width == 32u32 && rj.height == 32u32
+        assert rj.ssim_y >= 0.0 && rj.ssim_y <= 1.0
+    }
+}

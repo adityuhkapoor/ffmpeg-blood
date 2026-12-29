@@ -593,7 +593,7 @@ priv fn is_png_ext(path: str) -> bool {
     ffmpeg_blood.planner.to_ascii_lower(path).ends_with(".png")
 }
 
-priv fn read_image_file(path: str) -> Option<Image> needs { std.sys.Fs } {
+pub fn read_image_file(path: str) -> Option<Image> needs { std.sys.Fs } {
     let bytes_res: Option<std.bytes.Bytes> = try {
         Option.Some(std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE_BYTES)?)
     } catch {
@@ -610,7 +610,7 @@ priv fn read_image_file(path: str) -> Option<Image> needs { std.sys.Fs } {
     .None
 }
 
-priv fn write_image_file(path: str, img: Image, overwrite: bool, jpeg_qv: Option<u8>) -> bool needs { std.sys.Fs } {
+pub fn write_image_file(path: str, img: Image, overwrite: bool, jpeg_qv: Option<u8>) -> bool needs { std.sys.Fs } {
     if dst_blocked(path, overwrite) {
         return false
     }
