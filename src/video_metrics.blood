@@ -959,9 +959,9 @@ pub fn run_ffmpeg_ssim(input_a: str, input_b: str, emit_info: bool) -> bool need
     }
 }
 
-/// Run intercepted `ffmpeg -i a.png -f framemd5 -`.
+/// Run intercepted `ffmpeg -i a.png [-pix_fmt rgb24] -f framemd5 -`.
 /// Returns `false` for non-RGB/RGBA/interlaced/unsupported PNGs so upstream `ffmpeg` handles them.
-pub fn run_ffmpeg_framemd5(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_ffmpeg_framemd5(input: str, require_rgb24: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let bytes_res: Option<std.bytes.Bytes> = try {
         Option.Some(std.sys.Fs.read_regular_bounded(input, ffmpeg_blood.image_sheet.MAX_IMAGE_FILE_BYTES)?)
     } catch {
@@ -973,6 +973,9 @@ pub fn run_ffmpeg_framemd5(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio
         return false
     }
     let .Some(img) = ffmpeg_blood.image_sheet.decode_png(view) else { return false }
+    if require_rgb24 && img.has_alpha {
+        return false
+    }
     let doc = format_framemd5_single(img)
     try {
         std.sys.Stdio.write_out(doc)?

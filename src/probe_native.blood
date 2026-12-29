@@ -26,6 +26,7 @@ pub struct VideoConfig {
 
 pub struct StreamInfo {
     pub video_config: Option<VideoConfig>,
+    pub audio_profile: str,
     pub index: u64,
     pub codec_name: str,
     pub codec_long_name: str,
@@ -42,6 +43,7 @@ pub struct StreamInfo {
     pub duration_ts: u64,
     pub duration_us: u64,
     pub nb_frames: u64,
+    pub nb_read_frames: u64,
     pub bit_rate: u64,
     pub sample_rate: u64,
     pub channels: u64,
@@ -78,9 +80,12 @@ pub struct ProbeQuery {
     pub show_format: bool,
     pub show_streams: bool,
     pub show_packets: bool,
+    pub show_frames: bool,
+    pub count_frames: bool,
     pub format_fields: Vec<str>, // empty = all format fields
     pub stream_fields: Vec<str>, // empty = all stream fields
     pub packet_fields: Vec<str>, // empty = all packet fields
+    pub frame_fields: Vec<str>,  // non-empty when show_frames is true
     pub select_stream: Option<str>,
     pub output_format: OutputFormat,
     pub noprint_wrappers: bool,
@@ -429,7 +434,174 @@ priv fn ticks_to_us(ticks: u64, timescale: u64) -> u64 {
     secs * 1000000u64 + (rem * 1000000u64) / timescale
 }
 
-priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_timescale: u64) -> Option<StreamInfo> {
+priv fn parse_hvcc_info(d: [u8], start: u64, end: u64) -> (str, str, u64) {
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (minimum 23 bytes).
+    if start + 23u64 > end || d[start] != 1u8 {
+        return ("yuv420p", "", 0u64)
+    }
+    let profile_idc = d[start + 1u64] & 31u8
+    let profile = match profile_idc {
+        1u8 => "Main",
+        2u8 => "Main 10",
+        3u8 => "Main Still Picture",
+        4u8 => "Rext",
+        _ => "",
+    }
+    let level = d[start + 12u64].to_u64()
+    let chroma_fmt = d[start + 16u64] & 3u8
+    let luma_bd = (d[start + 17u64] & 7u8) + 8u8
+    let pix_fmt = if chroma_fmt == 0u8 {
+        if luma_bd == 12u8 { "gray12le" } else if luma_bd == 10u8 { "gray10le" } else { "gray" }
+    } else if chroma_fmt == 2u8 {
+        if luma_bd == 12u8 { "yuv422p12le" } else if luma_bd == 10u8 { "yuv422p10le" } else { "yuv422p" }
+    } else if chroma_fmt == 3u8 {
+        if luma_bd == 12u8 { "yuv444p12le" } else if luma_bd == 10u8 { "yuv444p10le" } else { "yuv444p" }
+    } else {
+        if luma_bd == 12u8 { "yuv420p12le" } else if luma_bd == 10u8 { "yuv420p10le" } else { "yuv420p" }
+    }
+    (pix_fmt, profile, level)
+}
+
+priv fn read_mp4_descr_len(d: [u8], pos_in: u64, end: u64) -> Option<(u64, u64)> {
+    let p = pos_in
+    let val: u64 = 0u64
+    let cnt: u64 = 0u64
+    while p < end && cnt < 4u64 {
+        let b = d[p]
+        p = p + 1u64
+        val = (val << 7u64) | (b & 127u8).to_u64()
+        cnt = cnt + 1u64
+        if (b & 128u8) == 0u8 {
+            return .Some((val, p))
+        }
+    }
+    .None
+}
+
+priv fn parse_esds_aac_profile(d: [u8], start: u64, end: u64) -> str {
+    // esds FullBox: version(1) + flags(3) + ES_Descriptor TLV (tag 0x03).
+    if start + 4u64 >= end {
+        return ""
+    }
+    let p = start + 4u64
+    while p + 2u64 <= end {
+        let tag = d[p]
+        let .Some(lr) = read_mp4_descr_len(d, p + 1u64, end) else { return "" }
+        let body_start = lr.1
+        let body_end = body_start + lr.0
+        if body_end > end {
+            return ""
+        }
+        if tag == 3u8 {
+            // ES_Descriptor: ES_ID(2) + flags(1) + optional fields + child descriptors
+            if body_start + 3u64 > body_end {
+                return ""
+            }
+            let flags = d[body_start + 2u64]
+            let cp = body_start + 3u64
+            if (flags & 128u8) != 0u8 { cp = cp + 2u64 } // streamDependenceFlag
+            if (flags & 64u8) != 0u8 {
+                if cp >= body_end { return "" }
+                cp = cp + 1u64 + d[cp].to_u64() // URL_Flag
+            }
+            if (flags & 32u8) != 0u8 { cp = cp + 2u64 } // OCRstreamFlag
+            // Scan child descriptors for DecoderConfigDescriptor (tag 0x04)
+            while cp + 2u64 <= body_end {
+                let ctag = d[cp]
+                let .Some(clr) = read_mp4_descr_len(d, cp + 1u64, body_end) else { return "" }
+                let cb = clr.1
+                let ce = cb + clr.0
+                if ce > body_end { return "" }
+                if ctag == 4u8 && cb + 13u64 <= ce {
+                    let oti = d[cb]
+                    if oti == 64u8 { // 0x40 MPEG-4 Audio (AAC)
+                        let dp = cb + 13u64
+                        while dp + 2u64 <= ce {
+                            let dtag = d[dp]
+                            let .Some(dlr) = read_mp4_descr_len(d, dp + 1u64, ce) else { return "" }
+                            let asc = dlr.1
+                            let asc_len = dlr.0
+                            if asc + asc_len > ce { return "" }
+                            if dtag == 5u8 && asc_len >= 2u64 {
+                                let aot = (d[asc] >> 3u8) & 31u8
+                                if aot == 2u8 {
+                                    // Plain 2-byte AudioSpecificConfig is always AAC-LC.
+                                    // FFmpeg's MP4 muxer also commonly appends 3 bytes `56 e5 00`
+                                    // (syncExtensionType=0x2b7, extAOT=5, sbrPresentFlag=0) for AAC-LC.
+                                    let sfi = ((d[asc] & 7u8) << 1u8) | ((d[asc + 1u64] >> 7u8) & 1u8)
+                                    if asc_len == 2u64 {
+                                        return "LC"
+                                    }
+                                    if sfi != 15u8
+                                        && asc_len >= 5u64
+                                        && d[asc + 2u64] == 86u8
+                                        && d[asc + 3u64] == 229u8
+                                        && (d[asc + 4u64] & 128u8) == 0u8 {
+                                        return "LC"
+                                    }
+                                    return ""
+                                }
+                                return match aot {
+                                    1u8 => "Main",
+                                    3u8 => "SSR",
+                                    4u8 => "LTP",
+                                    5u8 => "HE-AAC",
+                                    29u8 => "HE-AACv2",
+                                    _ => "",
+                                }
+                            }
+                            dp = asc + asc_len
+                        }
+                    }
+                    return ""
+                }
+                cp = ce
+            }
+            return ""
+        }
+        p = body_end
+    }
+    ""
+}
+
+priv fn parse_mp4a_child_boxes_profile(d: [u8], start: u64, end: u64) -> str {
+    let cp = start
+    while cp + 8u64 <= end {
+        let csz = u32_be(d, cp)
+        if csz < 8u64 || cp + csz > end { break }
+        let ck = tag4(d, cp + 4u64)
+        if ck == "esds" {
+            let prof = parse_esds_aac_profile(d, cp + 8u64, cp + csz)
+            if !prof.is_empty() {
+                return prof
+            }
+        } else if ck == "wave" {
+            // QuickTime MOV nests esds inside a wave atom
+            let prof = parse_mp4a_child_boxes_profile(d, cp + 8u64, cp + csz)
+            if !prof.is_empty() {
+                return prof
+            }
+        }
+        cp = cp + csz
+    }
+    ""
+}
+
+priv fn default_audio_profile_for_codec(codec_name: str) -> str {
+    if codec_name == "pcm_s16le"
+        || codec_name == "pcm_s16be"
+        || codec_name == "opus"
+        || codec_name == "flac"
+        || codec_name == "ac3"
+        || codec_name == "eac3"
+        || codec_name == "alac" {
+        "unknown"
+    } else {
+        ""
+    }
+}
+
+priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_timescale: u64, allow_count_frames: bool) -> Option<StreamInfo> {
     let tkhd_w: u64 = 0u64
     let tkhd_h: u64 = 0u64
     let tkhd_dur: u64 = 0u64
@@ -444,10 +616,14 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     let stsd_h: u64 = 0u64
     let pix_fmt = ""
     let video_config: Option<VideoConfig> = .None
+    let audio_profile = ""
     let sample_rate: u64 = 0u64
     let channels: u64 = 0u64
     let stts_samples: u64 = 0u64
     let stts_delta_sum: u64 = 0u64
+    let stts_max_delta: u64 = 0u64
+    let stts_counts: Vec<u64> = []
+    let stts_deltas: Vec<u64> = []
     let stsz_total_bytes: u64 = 0u64
     let stsz_count: u64 = 0u64
     let has_elst = false
@@ -639,6 +815,11 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                                     cfg.profile = avc_profile(d[cp + 9u64], d[cp + 10u64])
                                                     cfg.level = d[cp + 11u64].to_u64()
                                                 }
+                                            } else if ck == "hvcC" {
+                                                let hevc = parse_hvcc_info(d, cp + 8u64, cp + csz)
+                                                pix_fmt = hevc.0
+                                                cfg.profile = hevc.1
+                                                cfg.level = hevc.2
                                             } else if ck == "av1C" {
                                                 let av1 = parse_av1c_info(d, cp + 8u64, cp + csz)
                                                 pix_fmt = av1.0
@@ -659,8 +840,23 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         }
                                         video_config = .Some(cfg)
                                     } else if codec_type == "audio" && es + 36u64 <= entry_end {
+                                        let a_ver = u16_be(d, es + 16u64)
                                         channels = u16_be(d, es + 24u64)
                                         sample_rate = u32_be(d, es + 32u64) >> 16u64
+                                        if fourcc == "mp4a" {
+                                            let child_off: u64 = if a_ver == 1u64 {
+                                                52u64
+                                            } else if a_ver == 2u64 {
+                                                72u64
+                                            } else {
+                                                36u64
+                                            }
+                                            if es + child_off <= entry_end {
+                                                audio_profile = parse_mp4a_child_boxes_profile(d, es + child_off, entry_end)
+                                            }
+                                        } else {
+                                            audio_profile = default_audio_profile_for_codec(codec_name)
+                                        }
                                     }
                                 } else if skind == "stts" && ss + 8u64 <= send {
                                     let entries = u32_be(d, ss + 4u64)
@@ -671,6 +867,11 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         let del = u32_be(d, off + 4u64)
                                         stts_samples = stts_samples + cnt
                                         stts_delta_sum = stts_delta_sum + cnt * del
+                                        if del > stts_max_delta {
+                                            stts_max_delta = del
+                                        }
+                                        stts_counts.push(cnt)
+                                        stts_deltas.push(del)
                                         ei = ei + 1u64
                                     }
                                 } else if skind == "stsz" && ss + 12u64 <= send {
@@ -745,10 +946,46 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
     } else {
         duration_us
     }
-    let _ = elst_media_time
+    let elst_clips_tail = false
+    if has_elst && elst_seg_dur > 0u64 && movie_timescale > 0u64 && mdhd_timescale > 0u64 && stts_delta_sum > 0u64 {
+        let elst_media_dur = (elst_seg_dur / movie_timescale) * mdhd_timescale
+            + ((elst_seg_dur % movie_timescale) * mdhd_timescale) / movie_timescale
+        let tol = if stts_max_delta > 0u64 { stts_max_delta } else { 1u64 }
+        if elst_media_dur + tol < stts_delta_sum {
+            elst_clips_tail = true
+        }
+    }
+
+    let nb_read_frames: u64 = 0u64
+    if allow_count_frames && !complex_elst && !elst_clips_tail && stsz_count > 0u64 {
+        if codec_type == "video" {
+            nb_read_frames = stsz_count
+        } else if codec_type == "audio" && codec_name == "aac" {
+            let priming_discards: u64 = 0u64
+            if has_elst && elst_media_time > 0i64 {
+                let cur_dts: i64 = 0i64
+                let ti: u64 = 0u64
+                while ti < stts_counts.len() && cur_dts < elst_media_time {
+                    let rc = stts_counts[ti]
+                    let rd = stts_deltas[ti].to_i64()
+                    let ri: u64 = 0u64
+                    while ri < rc && cur_dts < elst_media_time {
+                        priming_discards = priming_discards + 1u64
+                        cur_dts = cur_dts + rd
+                        ri = ri + 1u64
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            if stsz_count > priming_discards {
+                nb_read_frames = stsz_count - priming_discards
+            }
+        }
+    }
 
     .Some(StreamInfo {
         video_config,
+        audio_profile,
         index: stream_index,
         codec_name,
         codec_long_name: codec_long,
@@ -765,6 +1002,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
         duration_ts,
         duration_us,
         nb_frames,
+        nb_read_frames,
         bit_rate,
         sample_rate,
         channels,
@@ -916,7 +1154,7 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
         if sz < hdr || pos + sz > layout.moov_size { break }
         let kind = tag4(d, pos + 4u64)
         if kind == "trak" {
-            if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale) is .Some(st) {
+            if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale, !layout.has_moof) is .Some(st) {
                 streams.push(move st)
             }
         }
@@ -1053,6 +1291,7 @@ priv fn probe_wav(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
     let streams: Vec<StreamInfo> = [
         StreamInfo {
             video_config: .None,
+            audio_profile: "unknown",
             index: 0u64,
             codec_name: codec_name.clone(),
             codec_long_name: codec_name,
@@ -1069,6 +1308,7 @@ priv fn probe_wav(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
             duration_ts: 0u64,
             duration_us,
             nb_frames: 0u64,
+            nb_read_frames: 0u64,
             bit_rate,
             sample_rate,
             channels,
@@ -1125,6 +1365,7 @@ priv fn probe_png(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
     let streams: Vec<StreamInfo> = [
         StreamInfo {
             video_config: .None,
+            audio_profile: "",
             index: 0u64,
             codec_name: "png",
             codec_long_name: "PNG (Portable Network Graphics) image",
@@ -1141,6 +1382,7 @@ priv fn probe_png(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
             duration_ts: 0u64,
             duration_us: 0u64,
             nb_frames: 1u64,
+            nb_read_frames: 0u64,
             bit_rate: 0u64,
             sample_rate: 0u64,
             channels: 0u64,
@@ -1245,6 +1487,7 @@ priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
                     video_config: .None,
+                    audio_profile: "",
                     index: 0u64,
                     codec_name: "mjpeg",
                     codec_long_name: "Motion JPEG",
@@ -1261,6 +1504,7 @@ priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     duration_ts: 0u64,
                     duration_us: 0u64,
                     nb_frames: 1u64,
+                    nb_read_frames: 0u64,
                     bit_rate: 0u64,
                     sample_rate: 0u64,
                     channels: 0u64,
@@ -1318,6 +1562,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
                     video_config: .None,
+                    audio_profile: "",
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1334,6 +1579,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     duration_ts: 0u64,
                     duration_us: 0u64,
                     nb_frames: 1u64,
+                    nb_read_frames: 0u64,
                     bit_rate: 0u64,
                     sample_rate: 0u64,
                     channels: 0u64,
@@ -1365,6 +1611,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
                     video_config: .None,
+                    audio_profile: "",
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1381,6 +1628,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     duration_ts: 0u64,
                     duration_us: 0u64,
                     nb_frames: 1u64,
+                    nb_read_frames: 0u64,
                     bit_rate: 0u64,
                     sample_rate: 0u64,
                     channels: 0u64,
@@ -1409,6 +1657,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
                     video_config: .None,
+                    audio_profile: "",
                     index: 0u64,
                     codec_name: "webp",
                     codec_long_name: "WebP",
@@ -1425,6 +1674,7 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     duration_ts: 0u64,
                     duration_us: 0u64,
                     nb_frames: 1u64,
+                    nb_read_frames: 0u64,
                     bit_rate: 0u64,
                     sample_rate: 0u64,
                     channels: 0u64,
@@ -1560,6 +1810,7 @@ priv fn probe_gif(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
     let streams: Vec<StreamInfo> = [
         StreamInfo {
             video_config: .None,
+            audio_profile: "",
             index: 0u64,
             codec_name: "gif",
             codec_long_name: "CompuServe GIF (Graphics Interchange Format)",
@@ -1576,6 +1827,7 @@ priv fn probe_gif(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
             duration_ts: 0u64,
             duration_us,
             nb_frames,
+            nb_read_frames: 0u64,
             bit_rate,
             sample_rate: 0u64,
             channels: 0u64,
@@ -1627,6 +1879,7 @@ priv fn probe_flac(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
     let streams: Vec<StreamInfo> = [
         StreamInfo {
             video_config: .None,
+            audio_profile: "unknown",
             index: 0u64,
             codec_name: "flac",
             codec_long_name: "FLAC (Free Lossless Audio Codec)",
@@ -1643,6 +1896,7 @@ priv fn probe_flac(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
             duration_ts: 0u64,
             duration_us,
             nb_frames: 0u64,
+            nb_read_frames: 0u64,
             bit_rate,
             sample_rate,
             channels,
@@ -1818,6 +2072,7 @@ priv fn probe_mp3(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
                     let streams: Vec<StreamInfo> = [
                         StreamInfo {
                             video_config: .None,
+                            audio_profile: "unknown",
                             index: 0u64,
                             codec_name: "mp3",
                             codec_long_name: "MP3 (MPEG audio layer 3)",
@@ -1834,6 +2089,7 @@ priv fn probe_mp3(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
                             duration_ts: 0u64,
                             duration_us,
                             nb_frames,
+                            nb_read_frames: 0u64,
                             bit_rate,
                             sample_rate,
                             channels,
@@ -1955,6 +2211,7 @@ priv fn probe_ogg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
     let streams: Vec<StreamInfo> = [
         StreamInfo {
             video_config: .None,
+            audio_profile: "unknown",
             index: 0u64,
             codec_name: codec_name.clone(),
             codec_long_name: codec_long,
@@ -1971,6 +2228,7 @@ priv fn probe_ogg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
             duration_ts: 0u64,
             duration_us,
             nb_frames: 0u64,
+            nb_read_frames: 0u64,
             bit_rate,
             sample_rate,
             channels,
@@ -2300,6 +2558,7 @@ priv fn probe_ebml(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                     let pfmt = if ctype == "video" { "yuv420p" } else { "" }
                     streams.push(StreamInfo {
                         video_config: .None,
+                        audio_profile: "",
                         index: streams.len(),
                         codec_name: mapped.0,
                         codec_long_name: mapped.1,
@@ -2316,6 +2575,7 @@ priv fn probe_ebml(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                         duration_ts: 0u64,
                         duration_us: 0u64,
                         nb_frames: 0u64,
+                        nb_read_frames: 0u64,
                         bit_rate: 0u64,
                         sample_rate: sr,
                         channels: ch,
@@ -2461,7 +2721,7 @@ priv fn is_video_config_field(f: str) -> bool {
 }
 
 // Preserve the existing probe path for explicitly requested fields that need
-// other codec headers, e.g. HEVC or color described only in the bitstream.
+// other codec headers, e.g. color described only in the bitstream or unparsed audio profiles.
 pub fn needs_video_config(info: MediaInfo, q: ProbeQuery) -> bool {
     for field in q.stream_fields {
         if !is_video_config_field(field) { continue }
@@ -2469,11 +2729,32 @@ pub fn needs_video_config(info: MediaInfo, q: ProbeQuery) -> bool {
         while i < info.streams.len() {
             if stream_matches_selector(info.streams, i, q.select_stream)
                 && (info.streams[i].codec_type == "video" || field == "profile")
-                && stream_field_value(info.streams[i], field).is_none() {
+                && stream_field_value(info.streams[i], field, q.count_frames).is_none() {
                 return true
             }
             i = i + 1u64
         }
+    }
+    false
+}
+
+/// Check whether `-count_frames` requires upstream fallback (e.g. non-MP4, fragmented MP4,
+/// complex edit list, or PCM audio where sample count != decoded frame count).
+pub fn needs_count_frames_fallback(info: MediaInfo, q: ProbeQuery) -> bool {
+    if !q.count_frames || !q.show_streams {
+        return false
+    }
+    if !q.stream_fields.is_empty() && !want_field(q.stream_fields, "nb_read_frames") {
+        return false
+    }
+    let i = 0u64
+    while i < info.streams.len() {
+        if stream_matches_selector(info.streams, i, q.select_stream) {
+            if info.streams[i].nb_read_frames == 0u64 || info.streams[i].complex_elst {
+                return true
+            }
+        }
+        i = i + 1u64
     }
     false
 }
@@ -2491,6 +2772,16 @@ priv fn is_supported_stream_field(f: str) -> bool {
 priv fn is_supported_packet_field(f: str) -> bool {
     f == "stream_index" || f == "pts" || f == "pts_time" || f == "dts" || f == "dts_time"
         || f == "duration" || f == "duration_time" || f == "size" || f == "pos" || f == "flags"
+}
+
+priv fn is_supported_frame_field(f: str) -> bool {
+    f == "media_type" || f == "stream_index" || f == "key_frame"
+        || f == "pts" || f == "pts_time"
+        || f == "pkt_pts" || f == "pkt_pts_time"
+        || f == "pkt_dts" || f == "pkt_dts_time"
+        || f == "best_effort_timestamp" || f == "best_effort_timestamp_time"
+        || f == "duration" || f == "duration_time"
+        || f == "pkt_pos" || f == "pkt_size"
 }
 
 pub fn query_requests_start_time(q: ProbeQuery) -> bool {
@@ -3066,7 +3357,7 @@ pub fn inspect_mp4_packets_with_reason(
         } else { sz32 }
         if sz < hdr || pos + sz > moov_box.size { break }
         if tag4(d, pos + 4u64) == "trak" {
-            if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale) is .Some(st) {
+            if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale, true) is .Some(st) {
                 streams.push(move st)
                 trak_starts.push(pos + hdr)
                 trak_ends.push(pos + sz)
@@ -3128,6 +3419,101 @@ pub fn inspect_mp4_packets_with_reason(
     (.Some((info, packets)), "")
 }
 
+priv fn sort_packets_by_pts(mut pkts: Vec<PacketInfo>) {
+    let n = pkts.len()
+    if n <= 1u64 {
+        return
+    }
+    let tmp: Vec<PacketInfo> = Vec.with_capacity(n)
+    let ti: u64 = 0u64
+    while ti < n {
+        tmp.push(pkts[ti])
+        ti = ti + 1u64
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if pkts[i].pts <= pkts[j].pts {
+                    tmp[k] = pkts[i]
+                    i = i + 1u64
+                } else {
+                    tmp[k] = pkts[j]
+                    j = j + 1u64
+                }
+                k = k + 1u64
+            }
+            while i < mid {
+                tmp[k] = pkts[i]
+                i = i + 1u64
+                k = k + 1u64
+            }
+            while j < right {
+                tmp[k] = pkts[j]
+                j = j + 1u64
+                k = k + 1u64
+            }
+            left = right
+        }
+        let cp: u64 = 0u64
+        while cp < n {
+            pkts[cp] = tmp[cp]
+            cp = cp + 1u64
+        }
+        width = width * 2u64
+    }
+}
+
+/// Inspect a non-fragmented MP4/MOV file's presentation-order video frame table natively
+/// from `stts`/`ctts`/`stss`/`elst`/`mdhd` (zero subprocess spawn, zero pixel decode).
+/// Falls back cleanly for non-video streams, fragmented MP4s, negative pre-roll PTS, or clipping edit lists.
+pub fn inspect_mp4_frames_with_reason(
+    path: str,
+    select_stream: Option<str>,
+) -> (Option<(MediaInfo, Vec<PacketInfo>)>, str) needs { std.sys.Fs } {
+    let inspected = inspect_mp4_packets_with_reason(path, select_stream)
+    let .Some(pair) = inspected.0 else {
+        return (.None, inspected.1)
+    }
+    let info = pair.0
+    let frames = pair.1
+
+    let matched: u64 = 0u64
+    let si: u64 = 0u64
+    while si < info.streams.len() {
+        if stream_matches_selector(info.streams, si, select_stream) {
+            matched = matched + 1u64
+            if info.streams[si].codec_type != "video" {
+                return (.None, "non_video_frames")
+            }
+            if info.streams[si].complex_elst || info.streams[si].nb_read_frames == 0u64 {
+                return (.None, "complex_elst")
+            }
+        }
+        si = si + 1u64
+    }
+    if matched != 1u64 {
+        return (.None, "multi_stream_frames")
+    }
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        if frames[fi].pts < 0i64 || frames[fi].is_discard {
+            return (.None, "negative_frame_pts")
+        }
+        fi = fi + 1u64
+    }
+    sort_packets_by_pts(mut frames)
+    (.Some((info, frames)), "")
+}
+
 pub struct ProbeParseResult {
     pub query: Option<ProbeQuery>,
     pub fallback_reason: str,
@@ -3144,9 +3530,12 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
     let show_format = false
     let show_streams = false
     let show_packets = false
+    let show_frames = false
+    let count_frames = false
     let format_fields: Vec<str> = []
     let stream_fields: Vec<str> = []
     let packet_fields: Vec<str> = []
+    let frame_fields: Vec<str> = []
     let select_stream: Option<str> = .None
     let output_format = OutputFormat.Default
     let noprint_wrappers = false
@@ -3167,6 +3556,12 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
             i = i + 1u64
         } else if a == "-show_packets" {
             show_packets = true
+            i = i + 1u64
+        } else if a == "-show_frames" {
+            show_frames = true
+            i = i + 1u64
+        } else if a == "-count_frames" {
+            count_frames = true
             i = i + 1u64
         } else if a == "-select_streams" && i + 1u64 < args.len() {
             select_stream = .Some(args[i + 1u64].clone())
@@ -3212,8 +3607,20 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
                             packet_fields.push(f.clone())
                         }
                     }
+                } else if sname == "frame" {
+                    show_frames = true
+                    if flist.is_empty() {
+                        // Empty `frame=` requests all 25+ frame fields (including pict_type) -> fall back.
+                        return ProbeParseResult { query: .None, fallback_reason: "unsupported_entry" }
+                    }
+                    for f in flist.split(",") {
+                        if !is_supported_frame_field(f) {
+                            return ProbeParseResult { query: .None, fallback_reason: "unsupported_entry" }
+                        }
+                        frame_fields.push(f.clone())
+                    }
                 } else {
-                    // frames, chapters, program, tags, etc. -> real ffprobe
+                    // chapters, program, tags, side_data, etc. -> real ffprobe
                     return ProbeParseResult { query: .None, fallback_reason: "unsupported_entry" }
                 }
             }
@@ -3276,8 +3683,14 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
         }
     }
 
-    if !show_format && !show_streams && !show_packets {
+    if !show_format && !show_streams && !show_packets && !show_frames {
         return ProbeParseResult { query: .None, fallback_reason: "no_show_flag" }
+    }
+    if show_frames && frame_fields.is_empty() {
+        return ProbeParseResult { query: .None, fallback_reason: "unsupported_entry" }
+    }
+    if show_frames && show_packets {
+        return ProbeParseResult { query: .None, fallback_reason: "unsupported_entry" }
     }
     let .Some(p) = path else {
         return ProbeParseResult { query: .None, fallback_reason: "no_input" }
@@ -3292,9 +3705,12 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
             show_format,
             show_streams,
             show_packets,
+            show_frames,
+            count_frames,
             format_fields,
             stream_fields,
             packet_fields,
+            frame_fields,
             select_stream,
             output_format,
             noprint_wrappers,
@@ -3352,13 +3768,17 @@ priv fn want_field(filter: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn stream_field_value(st: StreamInfo, field: str) -> Option<(str, bool)> {
+priv fn stream_field_value(st: StreamInfo, field: str, count_frames: bool) -> Option<(str, bool)> {
     // Returns (string_representation, is_json_number)
     if field == "index" { .Some(("${st.index}", true)) }
     else if field == "codec_name" { .Some((st.codec_name.clone(), false)) }
     else if field == "codec_long_name" { .Some((st.codec_long_name.clone(), false)) }
     else if field == "codec_type" { .Some((st.codec_type.clone(), false)) }
     else if is_video_config_field(field) {
+        if field == "profile" && st.codec_type != "video" {
+            if st.audio_profile.is_empty() { return .None }
+            return .Some((st.audio_profile.clone(), false))
+        }
         let .Some(cfg) = st.video_config else { return .None }
         if field == "level" {
             if cfg.level == 0u64 { return .None }
@@ -3397,8 +3817,11 @@ priv fn stream_field_value(st: StreamInfo, field: str) -> Option<(str, bool)> {
     } else if field == "nb_frames" && st.nb_frames > 0u64 {
         .Some(("${st.nb_frames}", false))
     } else if field == "nb_read_frames" {
-        // Omitted unless -count_frames is passed (which falls back to upstream ffprobe).
-        .None
+        if count_frames && st.nb_read_frames > 0u64 {
+            .Some(("${st.nb_read_frames}", false))
+        } else {
+            .None
+        }
     } else if field == "bit_rate" && st.bit_rate > 0u64 {
         .Some(("${st.bit_rate}", false))
     } else if field == "sample_rate" && st.codec_type == "audio" && st.sample_rate > 0u64 {
@@ -3431,6 +3854,25 @@ priv fn packet_field_value(pkt: PacketInfo, field: str) -> Option<(str, bool)> {
     else { .None }
 }
 
+priv fn frame_field_value(pkt: PacketInfo, media_type: str, field: str) -> Option<(str, bool)> {
+    if field == "media_type" { .Some((media_type.clone(), false)) }
+    else if field == "stream_index" { .Some(("${pkt.stream_index}", true)) }
+    else if field == "key_frame" { .Some((if pkt.is_key { "1" } else { "0" }, true)) }
+    else if field == "pts" || field == "pkt_pts" || field == "best_effort_timestamp" {
+        .Some(("${pkt.pts}", true))
+    }
+    else if field == "pts_time" || field == "pkt_pts_time" || field == "best_effort_timestamp_time" {
+        .Some((format_ts_i64(pkt.pts, pkt.timescale), false))
+    }
+    else if field == "pkt_dts" { .Some(("${pkt.dts}", true)) }
+    else if field == "pkt_dts_time" { .Some((format_ts_i64(pkt.dts, pkt.timescale), false)) }
+    else if field == "duration" { .Some(("${pkt.duration}", true)) }
+    else if field == "duration_time" { .Some((format_ts_i64(pkt.duration.to_i64(), pkt.timescale), false)) }
+    else if field == "pkt_pos" { .Some(("${pkt.pos}", false)) }
+    else if field == "pkt_size" { .Some(("${pkt.size}", false)) }
+    else { .None }
+}
+
 priv fn format_field_value(info: MediaInfo, field: str) -> Option<(str, bool)> {
     if field == "filename" { .Some((info.filename.clone(), false)) }
     else if field == "nb_streams" { .Some(("${info.streams.len()}", true)) }
@@ -3446,9 +3888,9 @@ priv fn default_stream_field_order() -> Vec<str> {
     [
         "index", "codec_name", "codec_long_name", "profile", "codec_type", "codec_tag_string",
         "codec_tag", "width", "height", "pix_fmt", "level", "color_range", "color_space",
-        "color_transfer", "color_primaries", "r_frame_rate", "avg_frame_rate",
-        "time_base", "start_pts", "start_time", "duration_ts", "duration",
-        "bit_rate", "nb_frames", "nb_read_frames", "sample_rate", "channels",
+        "color_transfer", "color_primaries", "sample_rate", "channels", "r_frame_rate",
+        "avg_frame_rate", "time_base", "start_pts", "start_time", "duration_ts", "duration",
+        "bit_rate", "nb_frames", "nb_read_frames",
     ]
 }
 
@@ -3456,6 +3898,16 @@ priv fn default_packet_field_order() -> Vec<str> {
     [
         "stream_index", "pts", "pts_time", "dts", "dts_time",
         "duration", "duration_time", "size", "pos", "flags",
+    ]
+}
+
+priv fn default_frame_field_order() -> Vec<str> {
+    [
+        "media_type", "stream_index", "key_frame",
+        "pts", "pts_time", "pkt_pts", "pkt_pts_time",
+        "pkt_dts", "pkt_dts_time",
+        "best_effort_timestamp", "best_effort_timestamp_time",
+        "duration", "duration_time", "pkt_pos", "pkt_size",
     ]
 }
 
@@ -3485,9 +3937,10 @@ pub fn format_probe_output(info: MediaInfo, q: ProbeQuery) -> std.bytes.Bytes {
 }
 
 pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets: Vec<PacketInfo>) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(if q.show_packets { 4096u64 } else { 512u64 })
+    let out = std.bytes.Bytes.with_capacity(if q.show_packets || q.show_frames { 4096u64 } else { 512u64 })
     let s_order = ordered_fields(default_stream_field_order(), q.stream_fields)
     let p_order = ordered_fields(default_packet_field_order(), q.packet_fields)
+    let fr_order = ordered_fields(default_frame_field_order(), q.frame_fields)
     let f_order = ordered_fields(default_format_field_order(), q.format_fields)
 
     if q.output_format == OutputFormat.Json {
@@ -3531,6 +3984,46 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
             out.push_str("\n    ]")
             emitted_section = true
         }
+        if q.show_frames {
+            if emitted_section {
+                out.push_str(",\n")
+            }
+            out.push_str("    \"frames\": [\n")
+            let fi: u64 = 0u64
+            while fi < packets.len() {
+                if fi > 0u64 {
+                    out.push_str(",\n")
+                }
+                let pkt = packets[fi]
+                let mtype = if pkt.stream_index < info.streams.len() {
+                    info.streams[pkt.stream_index].codec_type.clone()
+                } else {
+                    "video"
+                }
+                out.push_str("        {\n")
+                let first_k = true
+                for f in fr_order {
+                    if frame_field_value(pkt, mtype, f) is .Some(pair) {
+                        if !first_k {
+                            out.push_str(",\n")
+                        }
+                        first_k = false
+                        out.push_str("            ")
+                        json_escape_into(mut out, f)
+                        out.push_str(": ")
+                        if pair.1 {
+                            out.push_str(pair.0)
+                        } else {
+                            json_escape_into(mut out, pair.0)
+                        }
+                    }
+                }
+                out.push_str("\n        }")
+                fi = fi + 1u64
+            }
+            out.push_str("\n    ]")
+            emitted_section = true
+        }
         if q.show_streams {
             if emitted_section {
                 out.push_str(",\n")
@@ -3547,7 +4040,10 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
                     out.push_str("        {\n")
                     let first_k = true
                     for f in s_order {
-                        if stream_field_value(info.streams[si], f) is .Some(pair) {
+                        if stream_field_value(info.streams[si], f, q.count_frames) is .Some(pair) {
+                            if f == "profile" && pair.0 == "unknown" {
+                                continue
+                            }
                             if !first_k {
                                 out.push_str(",\n")
                             }
@@ -3627,6 +4123,35 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
                 pi = pi + 1u64
             }
         }
+        if q.show_frames {
+            let fi: u64 = 0u64
+            while fi < packets.len() {
+                let pkt = packets[fi]
+                let mtype = if pkt.stream_index < info.streams.len() {
+                    info.streams[pkt.stream_index].codec_type.clone()
+                } else {
+                    "video"
+                }
+                let first = true
+                if !q.noprint_wrappers {
+                    out.push_str("frame")
+                    first = false
+                }
+                for f in fr_order {
+                    if frame_field_value(pkt, mtype, f) is .Some(pair) {
+                        if !first { out.push_str(sep) }
+                        first = false
+                        if show_key {
+                            out.push_str(f)
+                            out.push_str("=")
+                        }
+                        out.push_str(pair.0)
+                    }
+                }
+                out.push_str("\n")
+                fi = fi + 1u64
+            }
+        }
         if q.show_streams {
             let si: u64 = 0u64
             while si < info.streams.len() {
@@ -3637,7 +4162,7 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
                         first = false
                     }
                     for f in s_order {
-                        if stream_field_value(info.streams[si], f) is .Some(pair) {
+                        if stream_field_value(info.streams[si], f, q.count_frames) is .Some(pair) {
                             if !first { out.push_str(sep) }
                             first = false
                             if show_key {
@@ -3693,13 +4218,36 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
                 pi = pi + 1u64
             }
         }
+        if q.show_frames {
+            let fi: u64 = 0u64
+            while fi < packets.len() {
+                let pkt = packets[fi]
+                let mtype = if pkt.stream_index < info.streams.len() {
+                    info.streams[pkt.stream_index].codec_type.clone()
+                } else {
+                    "video"
+                }
+                for f in fr_order {
+                    if frame_field_value(pkt, mtype, f) is .Some(pair) {
+                        out.push_str("frames.frame.$fi.$f=")
+                        if pair.1 {
+                            out.push_str(pair.0)
+                        } else {
+                            json_escape_into(mut out, pair.0)
+                        }
+                        out.push_str("\n")
+                    }
+                }
+                fi = fi + 1u64
+            }
+        }
         if q.show_streams {
             let out_idx: u64 = 0u64
             let si: u64 = 0u64
             while si < info.streams.len() {
                 if stream_matches_selector(info.streams, si, q.select_stream) {
                     for f in s_order {
-                        if stream_field_value(info.streams[si], f) is .Some(pair) {
+                        if stream_field_value(info.streams[si], f, q.count_frames) is .Some(pair) {
                             out.push_str("streams.stream.$out_idx.$f=")
                             if pair.1 {
                                 out.push_str(pair.0)
@@ -3750,13 +4298,37 @@ pub fn format_probe_output_with_packets(info: MediaInfo, q: ProbeQuery, packets:
             pi = pi + 1u64
         }
     }
+    if q.show_frames {
+        let fi: u64 = 0u64
+        while fi < packets.len() {
+            let pkt = packets[fi]
+            let mtype = if pkt.stream_index < info.streams.len() {
+                info.streams[pkt.stream_index].codec_type.clone()
+            } else {
+                "video"
+            }
+            if !q.noprint_wrappers { out.push_str("[FRAME]\n") }
+            for f in fr_order {
+                if frame_field_value(pkt, mtype, f) is .Some(pair) {
+                    if !q.nokey {
+                        out.push_str(f)
+                        out.push_str("=")
+                    }
+                    out.push_str(pair.0)
+                    out.push_str("\n")
+                }
+            }
+            if !q.noprint_wrappers { out.push_str("[/FRAME]\n") }
+            fi = fi + 1u64
+        }
+    }
     if q.show_streams {
         let si: u64 = 0u64
         while si < info.streams.len() {
             if stream_matches_selector(info.streams, si, q.select_stream) {
                 if !q.noprint_wrappers { out.push_str("[STREAM]\n") }
                 for f in s_order {
-                    if stream_field_value(info.streams[si], f) is .Some(pair) {
+                    if stream_field_value(info.streams[si], f, q.count_frames) is .Some(pair) {
                         if !q.nokey {
                             out.push_str(f)
                             out.push_str("=")

@@ -277,8 +277,12 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
     let fallback_reason = parsed.fallback_reason
 
     if parsed.query is .Some(query) {
-        if query.show_packets {
-            let inspected_pkt = ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(query.path, query.select_stream)
+        if query.show_packets || query.show_frames {
+            let inspected_pkt = if query.show_frames {
+                ffmpeg_blood.probe_native.inspect_mp4_frames_with_reason(query.path, query.select_stream)
+            } else {
+                ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(query.path, query.select_stream)
+            }
             fallback_reason = inspected_pkt.1
             if inspected_pkt.0 is .Some(pair) {
                 let info = pair.0
@@ -288,6 +292,8 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                     fallback_reason = "complex_elst"
                 } else if ffmpeg_blood.probe_native.needs_video_config(info, query) {
                     fallback_reason = "missing_video_config"
+                } else if ffmpeg_blood.probe_native.needs_count_frames_fallback(info, query) {
+                    fallback_reason = "unsupported_count_frames"
                 } else {
                     let out = ffmpeg_blood.probe_native.format_probe_output_with_packets(info, query, packets)
                     let ok = try {
@@ -299,7 +305,8 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                     if ok {
                         if trace {
                             let us = timer.elapsed_ns() / 1000u64
-                            std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=native-probe-packets elapsed_us=$us")
+                            let label = if query.show_frames { "native-probe-frames" } else { "native-probe-packets" }
+                            std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=$label elapsed_us=$us")
                         }
                         return 0i32
                     }
@@ -315,6 +322,8 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                     fallback_reason = "complex_elst"
                 } else if ffmpeg_blood.probe_native.needs_video_config(info, query) {
                     fallback_reason = "missing_video_config"
+                } else if ffmpeg_blood.probe_native.needs_count_frames_fallback(info, query) {
+                    fallback_reason = "unsupported_count_frames"
                 } else {
                     let out = ffmpeg_blood.probe_native.format_probe_output(info, query)
                     let ok = try {
@@ -589,9 +598,9 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                     metric_label = "native-metric-ssim"
                     ffmpeg_blood.video_metrics.run_ffmpeg_ssim(input_a, input_b, emit_info)
                 }
-                ffmpeg_blood.planner.MetricOp.FrameMd5 { input } => {
+                ffmpeg_blood.planner.MetricOp.FrameMd5 { input, require_rgb24 } => {
                     metric_label = "native-metric-framemd5"
-                    ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(input)
+                    ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(input, require_rgb24)
                 }
                 ffmpeg_blood.planner.MetricOp.PsnrMp4 { input_a, input_b, emit_info } => {
                     metric_label = "native-vt-metric-psnr"
