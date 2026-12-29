@@ -752,6 +752,23 @@ pub fn format_ffmpeg_psnr_line(st: PsnrStats) -> str {
     "[Parsed_psnr_0 @ 0x0] PSNR r:$rs g:$gs b:$bs average:$av min:$av max:$av\n"
 }
 
+pub fn format_ffmpeg_psnr_yuv_line(
+    psnr_y: f64,
+    psnr_u: f64,
+    psnr_v: f64,
+    psnr_avg: f64,
+    psnr_min: f64,
+    psnr_max: f64,
+) -> str {
+    let ys = fmt_fixed6(psnr_y)
+    let us = fmt_fixed6(psnr_u)
+    let vs = fmt_fixed6(psnr_v)
+    let av = fmt_fixed6(psnr_avg)
+    let mn = fmt_fixed6(psnr_min)
+    let mx = fmt_fixed6(psnr_max)
+    "[Parsed_psnr_0 @ 0x0] PSNR y:$ys u:$us v:$vs average:$av min:$mn max:$mx\n"
+}
+
 pub fn format_ffmpeg_ssim_line(st: SsimStats) -> str {
     let rs = fmt_fixed6(st.ssim_r)
     let rd = fmt_fixed6(ssim_to_db(st.ssim_r))
@@ -762,6 +779,18 @@ pub fn format_ffmpeg_ssim_line(st: SsimStats) -> str {
     let als = fmt_fixed6(st.ssim_all)
     let ald = fmt_fixed6(ssim_to_db(st.ssim_all))
     "[Parsed_ssim_0 @ 0x0] SSIM R:$rs ($rd) G:$gs ($gd) B:$bs ($bd) All:$als ($ald)\n"
+}
+
+pub fn format_ffmpeg_ssim_yuv_line(ssim_y: f64, ssim_u: f64, ssim_v: f64, ssim_all: f64) -> str {
+    let ys = fmt_fixed6(ssim_y)
+    let yd = fmt_fixed6(ssim_to_db(ssim_y))
+    let us = fmt_fixed6(ssim_u)
+    let ud = fmt_fixed6(ssim_to_db(ssim_u))
+    let vs = fmt_fixed6(ssim_v)
+    let vd = fmt_fixed6(ssim_to_db(ssim_v))
+    let als = fmt_fixed6(ssim_all)
+    let ald = fmt_fixed6(ssim_to_db(ssim_all))
+    "[Parsed_ssim_0 @ 0x0] SSIM Y:$ys ($yd) U:$us ($ud) V:$vs ($vd) All:$als ($ald)\n"
 }
 
 /// Format FFmpeg version-2 `framemd5` header block for a single video stream.
@@ -953,8 +982,331 @@ pub fn run_ffmpeg_framemd5(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio
     }
 }
 
+// ---------- Native VideoToolbox MP4/MOV streaming video metrics & framemd5 ----------
+
+priv fn is_video_path_lower(path: str) -> bool {
+    let n = path.len()
+    if n < 4u64 {
+        return false
+    }
+    let tail = path[(n - 4u64)..n]
+    let c0 = tail.byte(0u64)
+    let c1 = tail.byte(1u64)
+    let c2 = tail.byte(2u64)
+    let c3 = tail.byte(3u64)
+    if c0 != 46u8 {
+        return false
+    }
+    let l1 = if c1 >= 65u8 && c1 <= 90u8 { c1 + 32u8 } else { c1 }
+    let l2 = if c2 >= 65u8 && c2 <= 90u8 { c2 + 32u8 } else { c2 }
+    let l3 = if c3 >= 65u8 && c3 <= 90u8 { c3 + 32u8 } else { c3 }
+    // .mp4 / .mov / .m4v
+    (l1 == 109u8 && l2 == 112u8 && l3 == 52u8)
+        || (l1 == 109u8 && l2 == 111u8 && l3 == 118u8)
+        || (l1 == 109u8 && l2 == 52u8 && l3 == 118u8)
+}
+
+priv fn plane_sse_and_max(a: [u8], b: [u8], off: u64, len: u64) -> (u64, u32) {
+    let sse: u64 = 0u64
+    let mx: u32 = 0u32
+    let i: u64 = 0u64
+    while i < len {
+        let va = a[off + i]
+        let vb = b[off + i]
+        if va != vb {
+            let d = if va > vb { (va - vb).to_u32() } else { (vb - va).to_u32() }
+            if d > mx { mx = d }
+            let d64 = d.to_u64()
+            sse = sse + d64 * d64
+        }
+        i = i + 1u64
+    }
+    (sse, mx)
+}
+
+pub struct VideoCompareReport {
+    pub frames: u64,
+    pub width: u32,
+    pub height: u32,
+    pub identical: bool,
+    pub max_abs_diff: u32,
+    pub psnr_y: f64,
+    pub psnr_u: f64,
+    pub psnr_v: f64,
+    pub psnr_avg: f64,
+    pub psnr_min: f64,
+    pub psnr_max: f64,
+    pub ssim_y: f64,
+    pub ssim_u: f64,
+    pub ssim_v: f64,
+    pub ssim_all: f64,
+    pub stream_blake3_a: str,
+    pub stream_blake3_b: str,
+}
+
+pub fn format_video_compare_json(r: VideoCompareReport) -> str {
+    let py = fmt_fixed6_json(r.psnr_y)
+    let pu = fmt_fixed6_json(r.psnr_u)
+    let pv = fmt_fixed6_json(r.psnr_v)
+    let pa = fmt_fixed6_json(r.psnr_avg)
+    let pmn = fmt_fixed6_json(r.psnr_min)
+    let pmx = fmt_fixed6_json(r.psnr_max)
+    let sy = fmt_fixed6(r.ssim_y)
+    let su = fmt_fixed6(r.ssim_u)
+    let sv = fmt_fixed6(r.ssim_v)
+    let sa = fmt_fixed6(r.ssim_all)
+    "{\"frames\":${r.frames},\"width\":${r.width},\"height\":${r.height},\"identical\":${r.identical},\"max_abs_diff\":${r.max_abs_diff},\"psnr_y\":$py,\"psnr_u\":$pu,\"psnr_v\":$pv,\"psnr_avg\":$pa,\"psnr_min\":$pmn,\"psnr_max\":$pmx,\"ssim_y\":$sy,\"ssim_u\":$su,\"ssim_v\":$sv,\"ssim_all\":$sa,\"stream_blake3_a\":\"${r.stream_blake3_a}\",\"stream_blake3_b\":\"${r.stream_blake3_b}\"}\n"
+}
+
+pub fn format_video_compare_text(r: VideoCompareReport) -> str {
+    let py = fmt_fixed6(r.psnr_y)
+    let pu = fmt_fixed6(r.psnr_u)
+    let pv = fmt_fixed6(r.psnr_v)
+    let pa = fmt_fixed6(r.psnr_avg)
+    let pmn = fmt_fixed6(r.psnr_min)
+    let pmx = fmt_fixed6(r.psnr_max)
+    let sy = fmt_fixed6(r.ssim_y)
+    let sa = fmt_fixed6(r.ssim_all)
+    "frames=${r.frames} width=${r.width} height=${r.height} identical=${r.identical} max_abs_diff=${r.max_abs_diff} psnr_y=$py psnr_u=$pu psnr_v=$pv psnr_avg=$pa psnr_min=$pmn psnr_max=$pmx ssim_y=$sy ssim_all=$sa stream_blake3_a=${r.stream_blake3_a} stream_blake3_b=${r.stream_blake3_b}\n"
+}
+
+/// Stream-compare two MP4/MOV videos via native VideoToolbox I420 decode.
+/// When `compute_ssim` is false, skips SSIM window accumulation for maximum PSNR throughput.
+pub fn compare_mp4_videos(
+    input_a: str,
+    input_b: str,
+    compute_ssim: bool,
+    compute_hashes: bool,
+) -> Option<VideoCompareReport> needs { std.sys.Fs, ffmpeg_blood.video_frames.VtDecode } {
+    let .Some(sa) = ffmpeg_blood.video_frames.open_yuv_stream(input_a) else { return .None }
+    let .Some(sb) = ffmpeg_blood.video_frames.open_yuv_stream(input_b) else {
+        ffmpeg_blood.video_frames.close_yuv_stream(move sa)
+        return .None
+    }
+    if sa.width != sb.width || sa.height != sb.height || sa.frame_bytes != sb.frame_bytes {
+        ffmpeg_blood.video_frames.close_yuv_stream(move sa)
+        ffmpeg_blood.video_frames.close_yuv_stream(move sb)
+        return .None
+    }
+
+    let w = sa.width
+    let h = sa.height
+    let cw = w / 2u32
+    let ch = h / 2u32
+    let y_len = w.to_u64() * h.to_u64()
+    let c_len = cw.to_u64() * ch.to_u64()
+    let u_off = y_len
+    let v_off = y_len + c_len
+    let total_samples_per_frame = y_len + 2u64 * c_len
+    let fb = sa.frame_bytes
+
+    let buf_a = std.bytes.Bytes.zeroed(fb)
+    let buf_b = std.bytes.Bytes.zeroed(fb)
+    let hashes_a = std.bytes.Bytes.new()
+    let hashes_b = std.bytes.Bytes.new()
+
+    let frames: u64 = 0u64
+    let max_abs: u32 = 0u32
+    let total_sse_y: u64 = 0u64
+    let total_sse_u: u64 = 0u64
+    let total_sse_v: u64 = 0u64
+    let min_psnr: f64 = std.f64.INFINITY
+    let max_psnr: f64 = 0.0
+    let sum_ssim_y: f64 = 0.0
+    let sum_ssim_u: f64 = 0.0
+    let sum_ssim_v: f64 = 0.0
+    let ok = true
+
+    loop {
+        let ra = ffmpeg_blood.video_frames.yuv_stream_next_frame(mut sa, mut buf_a.slice_mut(0u64, fb))
+        if ra < 0i32 {
+            ok = false
+            break
+        }
+        let rb = ffmpeg_blood.video_frames.yuv_stream_next_frame(mut sb, mut buf_b.slice_mut(0u64, fb))
+        if rb < 0i32 {
+            ok = false
+            break
+        }
+        if ra == 0i32 || rb == 0i32 {
+            break
+        }
+
+        let va = buf_a.view_of()
+        let vb = buf_b.view_of()
+        let ry = plane_sse_and_max(va, vb, 0u64, y_len)
+        let ru = plane_sse_and_max(va, vb, u_off, c_len)
+        let rv = plane_sse_and_max(va, vb, v_off, c_len)
+        if ry.1 > max_abs { max_abs = ry.1 }
+        if ru.1 > max_abs { max_abs = ru.1 }
+        if rv.1 > max_abs { max_abs = rv.1 }
+
+        total_sse_y = total_sse_y + ry.0
+        total_sse_u = total_sse_u + ru.0
+        total_sse_v = total_sse_v + rv.0
+
+        let frame_mse = (ry.0 + ru.0 + rv.0).to_f64() / total_samples_per_frame.to_f64()
+        let frame_psnr = psnr_from_mse(frame_mse)
+        if frames == 0u64 || frame_psnr < min_psnr {
+            min_psnr = frame_psnr
+        }
+        if frames == 0u64 || frame_psnr > max_psnr {
+            max_psnr = frame_psnr
+        }
+
+        if compute_ssim {
+            let sy = compute_ssim_plane(va[0u64..y_len], vb[0u64..y_len], w, h)
+            let su = compute_ssim_plane(va[u_off..v_off], vb[u_off..v_off], cw, ch)
+            let sv = compute_ssim_plane(va[v_off..fb], vb[v_off..fb], cw, ch)
+            sum_ssim_y = sum_ssim_y + sy
+            sum_ssim_u = sum_ssim_u + su
+            sum_ssim_v = sum_ssim_v + sv
+        }
+
+        if compute_hashes {
+            let ha = frame_blake3(va)
+            let hb = frame_blake3(vb)
+            let hi: u64 = 0u64
+            while hi < 32u64 {
+                hashes_a.push_byte(ha[hi])
+                hashes_b.push_byte(hb[hi])
+                hi = hi + 1u64
+            }
+        }
+
+        frames = frames + 1u64
+    }
+
+    ffmpeg_blood.video_frames.close_yuv_stream(move sa)
+    ffmpeg_blood.video_frames.close_yuv_stream(move sb)
+
+    if !ok || frames == 0u64 {
+        return .None
+    }
+
+    let ff = frames.to_f64()
+    let mse_y = total_sse_y.to_f64() / (ff * y_len.to_f64())
+    let mse_u = total_sse_u.to_f64() / (ff * c_len.to_f64())
+    let mse_v = total_sse_v.to_f64() / (ff * c_len.to_f64())
+    let mse_avg = (total_sse_y + total_sse_u + total_sse_v).to_f64() / (ff * total_samples_per_frame.to_f64())
+
+    let ssim_y = if compute_ssim { sum_ssim_y / ff } else { 0.0 }
+    let ssim_u = if compute_ssim { sum_ssim_u / ff } else { 0.0 }
+    let ssim_v = if compute_ssim { sum_ssim_v / ff } else { 0.0 }
+    let ssim_all = if compute_ssim { (4.0 * ssim_y + ssim_u + ssim_v) / 6.0 } else { 0.0 }
+
+    let sb3_a = if compute_hashes { frame_blake3_hex(hashes_a.view_of()) } else { "" }
+    let sb3_b = if compute_hashes { frame_blake3_hex(hashes_b.view_of()) } else { "" }
+
+    .Some(VideoCompareReport {
+        frames,
+        width: w,
+        height: h,
+        identical: max_abs == 0u32,
+        max_abs_diff: max_abs,
+        psnr_y: psnr_from_mse(mse_y),
+        psnr_u: psnr_from_mse(mse_u),
+        psnr_v: psnr_from_mse(mse_v),
+        psnr_avg: psnr_from_mse(mse_avg),
+        psnr_min: min_psnr,
+        psnr_max: max_psnr,
+        ssim_y,
+        ssim_u,
+        ssim_v,
+        ssim_all,
+        stream_blake3_a: sb3_a,
+        stream_blake3_b: sb3_b,
+    })
+}
+
+/// Run intercepted `ffmpeg -i a.mp4 [-map 0:v:0] [-an] -f framemd5 (-|pipe:1)` via native VT decode.
+pub fn run_ffmpeg_framemd5_mp4(input: str) -> bool needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.video_frames.VtDecode } {
+    let .Some(st) = ffmpeg_blood.video_frames.open_yuv_stream(input) else { return false }
+    if !st.cfr {
+        ffmpeg_blood.video_frames.close_yuv_stream(move st)
+        return false
+    }
+
+    let fb = st.frame_bytes
+    let out = format_framemd5_header(st.width, st.height, st.tb_num, st.tb_den)
+    let buf = std.bytes.Bytes.zeroed(fb)
+    let frame_idx: i64 = 0i64
+    let ok = true
+
+    loop {
+        let rc = ffmpeg_blood.video_frames.yuv_stream_next_frame(mut st, mut buf.slice_mut(0u64, fb))
+        if rc == 0i32 {
+            break
+        }
+        if rc < 0i32 {
+            ok = false
+            break
+        }
+        out.push(format_framemd5_line(0u32, frame_idx, frame_idx, 1u64, buf.view_of()))
+        frame_idx = frame_idx + 1i64
+    }
+
+    ffmpeg_blood.video_frames.close_yuv_stream(move st)
+    if !ok || frame_idx == 0i64 {
+        return false
+    }
+
+    try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Run intercepted `ffmpeg -i a.mp4 -i b.mp4 -lavfi psnr -f null -` via native VT decode.
+pub fn run_ffmpeg_psnr_mp4(
+    input_a: str,
+    input_b: str,
+    emit_info: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.video_frames.VtDecode } {
+    let .Some(rep) = compare_mp4_videos(input_a, input_b, false, false) else { return false }
+    if !emit_info {
+        return true
+    }
+    let line = format_ffmpeg_psnr_yuv_line(
+        rep.psnr_y,
+        rep.psnr_u,
+        rep.psnr_v,
+        rep.psnr_avg,
+        rep.psnr_min,
+        rep.psnr_max,
+    )
+    try {
+        std.sys.Stdio.write_err_bytes(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Run intercepted `ffmpeg -i a.mp4 -i b.mp4 -lavfi ssim -f null -` via native VT decode.
+pub fn run_ffmpeg_ssim_mp4(
+    input_a: str,
+    input_b: str,
+    emit_info: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.video_frames.VtDecode } {
+    let .Some(rep) = compare_mp4_videos(input_a, input_b, true, false) else { return false }
+    if !emit_info {
+        return true
+    }
+    let line = format_ffmpeg_ssim_yuv_line(rep.ssim_y, rep.ssim_u, rep.ssim_v, rep.ssim_all)
+    try {
+        std.sys.Stdio.write_err_bytes(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Execute `ffmpeg-blood --compare <a> <b> [--json] [--diff-out <diff.png>]`.
-pub fn run_compare_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+/// Supports both image pairs (PNG/JPEG) and MP4/MOV video pairs via native VideoToolbox decode.
+pub fn run_compare_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.video_frames.VtDecode } {
     let as_json = false
     let diff_out: Option<str> = .None
     let paths: Vec<str> = []
@@ -990,12 +1342,36 @@ pub fn run_compare_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio 
     }
 
     if paths.len() != 2u64 {
-        std.sys.Stdio.eprintln("usage: ffmpeg-blood --compare <a.png|.jpg> <b.png|.jpg> [--json] [--diff-out <diff.png>]")
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood --compare <a.(png|jpg|mp4)> <b.(png|jpg|mp4)> [--json] [--diff-out <diff.png>]")
         return 1i32
     }
 
     let path_a = paths[0u64]
     let path_b = paths[1u64]
+
+    if is_video_path_lower(path_a) && is_video_path_lower(path_b) {
+        if diff_out.is_some() {
+            std.sys.Stdio.eprintln("error: --diff-out is only supported for single-image comparisons")
+            return 1i32
+        }
+        let .Some(vrep) = compare_mp4_videos(path_a, path_b, true, true) else {
+            std.sys.Stdio.eprintln("error: failed to decode/compare MP4 videos (requires Apple Silicon VideoToolbox, matching even dimensions, non-fragmented H.264/HEVC)")
+            return 1i32
+        }
+        let out = if as_json {
+            format_video_compare_json(vrep)
+        } else {
+            format_video_compare_text(vrep)
+        }
+        let ok = try {
+            std.sys.Stdio.write_out(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return if ok { 0i32 } else { 1i32 }
+    }
+
     let .Some(img_a) = ffmpeg_blood.image_sheet.read_image_file(path_a) else {
         std.sys.Stdio.eprintln("error: failed to decode image: $path_a")
         return 1i32
@@ -1039,8 +1415,8 @@ pub fn run_compare_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio 
     if ok { 0i32 } else { 1i32 }
 }
 
-/// Execute `ffmpeg-blood --framehash <file.png|.jpg> [--json]`.
-pub fn run_framehash_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+/// Execute `ffmpeg-blood --framehash <file.(png|jpg|mp4)> [--json]`.
+pub fn run_framehash_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.video_frames.VtDecode } {
     let as_json = false
     let paths: Vec<str> = []
 
@@ -1060,11 +1436,70 @@ pub fn run_framehash_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdi
     }
 
     if paths.len() != 1u64 {
-        std.sys.Stdio.eprintln("usage: ffmpeg-blood --framehash <file.png|.jpg> [--json]")
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood --framehash <file.(png|jpg|mp4)> [--json]")
         return 1i32
     }
 
     let path = paths[0u64]
+    if is_video_path_lower(path) {
+        let .Some(st) = ffmpeg_blood.video_frames.open_yuv_stream(path) else {
+            std.sys.Stdio.eprintln("error: failed to open MP4 video stream: $path")
+            return 1i32
+        }
+        let fb = st.frame_bytes
+        let w = st.width
+        let h = st.height
+        let buf = std.bytes.Bytes.zeroed(fb)
+        let md5s: Vec<str> = []
+        let b3s: Vec<str> = []
+        let stream_b3_in = std.bytes.Bytes.new()
+        let ok = true
+        loop {
+            let rc = ffmpeg_blood.video_frames.yuv_stream_next_frame(mut st, mut buf.slice_mut(0u64, fb))
+            if rc == 0i32 { break }
+            if rc < 0i32 { ok = false; break }
+            let v = buf.view_of()
+            md5s.push(frame_md5_hex(v))
+            let b3_raw = frame_blake3(v)
+            b3s.push(std.enc.hex_32(b3_raw))
+            let bi: u64 = 0u64
+            while bi < 32u64 {
+                stream_b3_in.push_byte(b3_raw[bi])
+                bi = bi + 1u64
+            }
+        }
+        ffmpeg_blood.video_frames.close_yuv_stream(move st)
+        if !ok || md5s.is_empty() {
+            std.sys.Stdio.eprintln("error: failed to decode frames from video: $path")
+            return 1i32
+        }
+        let stream_b3 = frame_blake3_hex(stream_b3_in.view_of())
+        let out = ""
+        if as_json {
+            out.push("{\"width\":$w,\"height\":$h,\"pix_fmt\":\"yuv420p\",\"frame_size\":$fb,\"frame_count\":${md5s.len()},\"stream_blake3\":\"$stream_b3\",\"frames\":[")
+            let fi: u64 = 0u64
+            while fi < md5s.len() {
+                if fi > 0u64 { out.push(",") }
+                out.push("{\"index\":$fi,\"md5\":\"${md5s[fi]}\",\"blake3\":\"${b3s[fi]}\"}")
+                fi = fi + 1u64
+            }
+            out.push("]}\n")
+        } else {
+            let fi: u64 = 0u64
+            while fi < md5s.len() {
+                out.push("frame=$fi md5=${md5s[fi]} blake3=${b3s[fi]} size=$fb\n")
+                fi = fi + 1u64
+            }
+        }
+        let wok = try {
+            std.sys.Stdio.write_out(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return if wok { 0i32 } else { 1i32 }
+    }
+
     let .Some(img) = ffmpeg_blood.image_sheet.read_image_file(path) else {
         std.sys.Stdio.eprintln("error: failed to decode image: $path")
         return 1i32

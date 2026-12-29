@@ -159,7 +159,7 @@ priv fn print_self_info(real_ffmpeg: str, real_ffprobe: str, backend: ffmpeg_blo
     msg.push("real_ffmpeg: $real_ffmpeg\n")
     msg.push("real_ffprobe: $real_ffprobe\n")
     msg.push("pools: ffmpeg-hw (slots=$hw_slots, nice=0) | ffmpeg-cpu (slots=$cpu_slots, nice=5)\n")
-    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence) | native-image (PNG/JPEG scale/crop/hstack/vstack/xstack/tile) | native-vt-frame-extract (VideoToolbox MP4/MOV -> PNG/JPEG frame & tile) | native-video-metrics (compare/diff/psnr/ssim/framemd5/framehash)\n")
+    msg.push("fastpaths: native-ffprobe (MP4/MOV/MKV/WebM/WAV/PNG/JPEG/WebP/GIF/FLAC/MP3/OGG) | native-mp4-faststart (-c copy -movflags +faststart) | native-mp4-strip-audio (-c copy -an) | native-mp4-trim | native-mp4-concat | native-wav (trim/concat/volume/silence) | native-image (PNG/JPEG scale/crop/hstack/vstack/xstack/tile) | native-vt-frame-extract (VideoToolbox MP4/MOV -> PNG/JPEG frame & tile) | native-video-metrics (PNG/JPEG & VT MP4 compare/diff/psnr/ssim/framemd5/framehash)\n")
     msg.push("observability: --fallback-stats [--json] [--clear] (alias: --gaps)\n")
     msg.push("controls: FFMPEG_BLOOD_PASSTHROUGH=1 (or FFMPEG_RAW=1) | FFMPEG_BLOOD_SW=1 (or FFMPEG_SW=1) | FFMPEG_BLOOD_FG=1 (or FFMPEG_FG=1) | FFMPEG_BLOOD_TRACE=1 (or FFMPEG_DEBUG=1) | FFMPEG_BLOOD_NO_FASTPATH=1 | FFMPEG_BLOOD_FALLBACK_LOG=<path|0> | FFMPEG_BLOOD_FALLBACK_WARN=1\n")
     std.sys.Stdio.write_out(msg)?
@@ -591,6 +591,18 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                 ffmpeg_blood.planner.MetricOp.FrameMd5 { input } => {
                     metric_label = "native-metric-framemd5"
                     ffmpeg_blood.video_metrics.run_ffmpeg_framemd5(input)
+                }
+                ffmpeg_blood.planner.MetricOp.PsnrMp4 { input_a, input_b, emit_info } => {
+                    metric_label = "native-vt-metric-psnr"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_psnr_mp4(input_a, input_b, emit_info)
+                }
+                ffmpeg_blood.planner.MetricOp.SsimMp4 { input_a, input_b, emit_info } => {
+                    metric_label = "native-vt-metric-ssim"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_ssim_mp4(input_a, input_b, emit_info)
+                }
+                ffmpeg_blood.planner.MetricOp.FrameMd5Mp4 { input } => {
+                    metric_label = "native-vt-metric-framemd5"
+                    ffmpeg_blood.video_metrics.run_ffmpeg_framemd5_mp4(input)
                 }
             }
             if metric_ok {

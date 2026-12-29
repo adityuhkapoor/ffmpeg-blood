@@ -2520,10 +2520,28 @@ test "planner detects native psnr, ssim, and framemd5 fast-paths and guards unsu
     )
     assert p_md5 is .Some(ffmpeg_blood.planner.MetricOp.FrameMd5 { .. })
 
-    // Reject JPEG (yuvj420p layout differs from RGB in upstream psnr/ssim/framemd5), custom stats_file, and MP4 inputs
+    // MP4 framemd5 / psnr / ssim route to native VideoToolbox streaming metric fast-paths
+    let p_mp4_md5 = ffmpeg_blood.planner.detect_metric_op(
+        ["-v", "error", "-threads", "4", "-nostdin", "-i", "a.mp4", "-map", "0:v:0", "-an", "-f", "framemd5", "pipe:1"],
+    )
+    assert p_mp4_md5 is .Some(ffmpeg_blood.planner.MetricOp.FrameMd5Mp4 { .. })
+
+    let p_mp4_psnr = ffmpeg_blood.planner.detect_metric_op(
+        ["-hide_banner", "-i", "a.mp4", "-i", "b.mp4", "-lavfi", "psnr", "-f", "null", "-"],
+    )
+    assert p_mp4_psnr is .Some(ffmpeg_blood.planner.MetricOp.PsnrMp4 { emit_info: true, .. })
+
+    let p_mp4_ssim = ffmpeg_blood.planner.detect_metric_op(
+        ["-hide_banner", "-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "[0:v][1:v]ssim", "-f", "null", "/dev/null"],
+    )
+    assert p_mp4_ssim is .Some(ffmpeg_blood.planner.MetricOp.SsimMp4 { emit_info: true, .. })
+
+    // Reject JPEG (yuvj420p layout differs from RGB in upstream psnr/ssim/framemd5), mixed PNG+MP4, custom stats_file, -ss, -frames:v 1 on MP4
     assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.jpg", "-i", "b.png", "-lavfi", "psnr", "-f", "null", "-"]).is_none()
     assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.jpg", "-f", "framemd5", "-"]).is_none()
-    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.mp4", "-f", "framemd5", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.mp4", "-i", "b.png", "-lavfi", "psnr", "-f", "null", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.mp4", "-frames:v", "1", "-f", "framemd5", "-"]).is_none()
+    assert ffmpeg_blood.planner.detect_metric_op(["-i", "a.mp4", "-map", "0:a:0", "-f", "framemd5", "-"]).is_none()
     assert ffmpeg_blood.planner.detect_metric_op(
         ["-i", "a.png", "-i", "b.png", "-lavfi", "psnr=stats_file=-", "-f", "null", "-"],
     ).is_none()
@@ -2590,5 +2608,55 @@ test "video_metrics end-to-end file runners handle PNG/JPG and fall back on mism
         let .Some(rj) = ffmpeg_blood.video_metrics.compare_images(img_a, img_j) else { assert false; return }
         assert rj.width == 32u32 && rj.height == 32u32
         assert rj.ssim_y >= 0.0 && rj.ssim_y <= 1.0
+    }
+}
+
+test "video_metrics VideoToolbox MP4 streaming compare, psnr, ssim, framemd5, and corrupt fallback" {
+    provide { std.sys.Host, ffmpeg_blood.video_frames.VtDecode } {
+        let dir = std.r#test.TempDir.with_prefix("fb_vt_metrics_")?
+        defer dir.close()?
+
+        let mp4_a = std.path.join(dir.path(), "a.mp4")
+        let mp4_b = std.path.join(dir.path(), "b.mp4")
+        std.sys.Fs.write(mp4_a, sample_h264_64x64_6f_mp4())?
+        std.sys.Fs.write(mp4_b, sample_h264_64x64_6f_mp4())?
+
+        if !ffmpeg_blood.video_frames.is_available() {
+            assert ffmpeg_blood.video_metrics.compare_mp4_videos(mp4_a, mp4_b, true, true).is_none()
+            assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5_mp4(mp4_a)
+            return
+        }
+
+        // Identical 6-frame H.264 MP4 comparison -> 6 frames, psnr=inf, ssim=1.0, matching stream_blake3
+        let .Some(rep) = ffmpeg_blood.video_metrics.compare_mp4_videos(mp4_a, mp4_b, true, true) else {
+            assert false
+            return
+        }
+        assert rep.frames == 6u64
+        assert rep.width == 64u32 && rep.height == 64u32
+        assert rep.identical
+        assert rep.max_abs_diff == 0u32
+        assert std.f64.is_infinite(rep.psnr_y) && rep.psnr_y > 0.0
+        assert std.f64.is_infinite(rep.psnr_u) && std.f64.is_infinite(rep.psnr_v)
+        assert std.f64.is_infinite(rep.psnr_avg) && std.f64.is_infinite(rep.psnr_min) && std.f64.is_infinite(rep.psnr_max)
+        assert rep.ssim_y == 1.0 && rep.ssim_u == 1.0 && rep.ssim_v == 1.0 && rep.ssim_all == 1.0
+        assert rep.stream_blake3_a.len() == 64u64 && rep.stream_blake3_a == rep.stream_blake3_b
+
+        let js = ffmpeg_blood.video_metrics.format_video_compare_json(rep)
+        assert js.contains("\"frames\":6") && js.contains("\"identical\":true") && js.contains("\"psnr_y\":\"inf\"")
+
+        let psnr_line = ffmpeg_blood.video_metrics.format_ffmpeg_psnr_yuv_line(
+            rep.psnr_y, rep.psnr_u, rep.psnr_v, rep.psnr_avg, rep.psnr_min, rep.psnr_max,
+        )
+        assert psnr_line == "[Parsed_psnr_0 @ 0x0] PSNR y:inf u:inf v:inf average:inf min:inf max:inf\n"
+
+        assert ffmpeg_blood.video_metrics.run_ffmpeg_psnr_mp4(mp4_a, mp4_b, false)
+        assert ffmpeg_blood.video_metrics.run_ffmpeg_ssim_mp4(mp4_a, mp4_b, false)
+
+        // Corrupt/fragmented MP4 falls back cleanly
+        let bad_mp4 = std.path.join(dir.path(), "bad.mp4")
+        std.sys.Fs.write(bad_mp4, [0u8, 0u8, 0u8, 12u8, 109u8, 111u8, 111u8, 102u8, 0u8, 0u8, 0u8, 0u8])?
+        assert ffmpeg_blood.video_metrics.compare_mp4_videos(mp4_a, bad_mp4, false, false).is_none()
+        assert !ffmpeg_blood.video_metrics.run_ffmpeg_framemd5_mp4(bad_mp4)
     }
 }
