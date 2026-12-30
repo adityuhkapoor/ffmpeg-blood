@@ -2,6 +2,8 @@ Package {
     name: "ffmpeg_blood"
     version: "0.1.0"
     entry: "ffmpeg_blood.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    toolchain: "0.0.26"
     ffi: Ffi {
         symbols: ["fb_*"]
         common: Link {

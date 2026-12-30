@@ -1,6 +1,6 @@
 # ffmpeg-blood
 
-A high-performance, multi-call drop-in **`ffmpeg` & `ffprobe`** acceleration layer written in **Blood v0.0.24**, featuring:
+A high-performance, multi-call drop-in **`ffmpeg` & `ffprobe`** acceleration layer written in **Blood v0.0.26**, featuring:
 
 - **Pure-Blood zero-subprocess fast-paths** for the highest-frequency latency-dominated media commands:
   - **Sub-millisecond native `ffprobe`** (`0.07–0.20 ms` parse/format; **7–11× faster** end-to-end than stock `ffprobe`) for **MP4/MOV/M4V/M4A (ISO BMFF)**, **Matroska/WebM (EBML)**, **WAV (RIFF)**, **PNG (`IHDR`)**, **JPEG (`SOF0`/`SOF1`/`SOF2`)**, **WebP (`VP8`/`VP8L`/`VP8X`)**, **GIF (`GIF87a`/`GIF89a`)**, **FLAC (`STREAMINFO`)**, **MP3 (MPEG/Xing/VBRI)**, and **OGG (Opus/Vorbis)** using targeted `read_at` header/atom reads (never reads gigabyte `mdat` payloads!).
