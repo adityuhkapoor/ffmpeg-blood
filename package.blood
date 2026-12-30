@@ -9,7 +9,9 @@ Package {
             c_flags: ["-O3"]
         }
         macos: Link {
-            frameworks: ["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]
+            lib_dirs: [".build/lib"]
+            libs: ["ffmpeg_blood_macos"]
+            frameworks: ["VideoToolbox", "AVFoundation", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Foundation", "CoreFoundation"]
         }
     }
 }

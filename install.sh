@@ -14,7 +14,8 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: ./install.sh [--replace-path-shims]"
       echo ""
-      echo "Builds ffmpeg-blood (--release --lto thin) and links ~/.local/bin/ffmpeg-blood."
+      echo "Builds ffmpeg-blood (with macOS AVFoundation shim), runs blood test,"
+      echo "atomically installs ~/.local/bin/ffmpeg-blood, and links ~/.local/bin/ffprobe-blood."
       echo "Pass --replace-path-shims to also link ~/.local/bin/ffmpeg and ~/.local/bin/ffprobe."
       exit 0
       ;;
@@ -27,7 +28,9 @@ done
 
 BLOOD_BIN="${BLOOD:-blood}"
 if ! command -v "${BLOOD_BIN}" >/dev/null 2>&1; then
-  if [ -x "${HOME}/.blood/bin/blood" ]; then
+  if [ -x "${HOME}/.local/bin/blood" ]; then
+    BLOOD_BIN="${HOME}/.local/bin/blood"
+  elif [ -x "${HOME}/.blood/bin/blood" ]; then
     BLOOD_BIN="${HOME}/.blood/bin/blood"
   else
     echo "error: blood compiler not found on PATH (or ~/.blood/bin/blood)" >&2
@@ -35,12 +38,18 @@ if ! command -v "${BLOOD_BIN}" >/dev/null 2>&1; then
   fi
 fi
 
-echo "[install] testing & building release binary in ${REPO_DIR}..."
-(cd "${REPO_DIR}" && "${BLOOD_BIN}" test && "${BLOOD_BIN}" build --release --lto thin -o "${TARGET_BIN}")
+echo "[install] building release binary in ${REPO_DIR}..."
+(cd "${REPO_DIR}" && ./build.sh && "${BLOOD_BIN}" test)
 
 mkdir -p "${BIN_DIR}"
-ln -sfn "${TARGET_BIN}" "${BIN_DIR}/ffmpeg-blood"
-echo "[install] linked ${BIN_DIR}/ffmpeg-blood -> ${TARGET_BIN}"
+TMP_BIN="${BIN_DIR}/ffmpeg-blood.tmp.$$"
+cp "${TARGET_BIN}" "${TMP_BIN}"
+chmod +x "${TMP_BIN}"
+mv -f "${TMP_BIN}" "${BIN_DIR}/ffmpeg-blood"
+echo "[install] atomically installed ${BIN_DIR}/ffmpeg-blood"
+
+ln -sfn "${BIN_DIR}/ffmpeg-blood" "${BIN_DIR}/ffprobe-blood"
+echo "[install] linked ${BIN_DIR}/ffprobe-blood -> ${BIN_DIR}/ffmpeg-blood"
 
 if [ "${INSTALL_SHIMS}" -eq 1 ]; then
   for name in ffmpeg ffprobe; do
@@ -50,8 +59,8 @@ if [ "${INSTALL_SHIMS}" -eq 1 ]; then
       echo "[install] backing up existing ${LINK_PATH} -> ${BAK}"
       mv "${LINK_PATH}" "${BAK}"
     fi
-    ln -sfn "${TARGET_BIN}" "${LINK_PATH}"
-    echo "[install] linked ${LINK_PATH} -> ${TARGET_BIN}"
+    ln -sfn "${BIN_DIR}/ffmpeg-blood" "${LINK_PATH}"
+    echo "[install] linked ${LINK_PATH} -> ${BIN_DIR}/ffmpeg-blood"
   done
 else
   echo "[install] existing ~/.local/bin/ffmpeg left untouched (pass --replace-path-shims to replace PATH shims)"
