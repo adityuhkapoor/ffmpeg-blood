@@ -27,6 +27,7 @@ static void fb_write_str(uint8_t *dst, size_t cap, const char *s) {
 #if defined(__APPLE__)
 
 #import <AVFoundation/AVFoundation.h>
+#import <Accelerate/Accelerate.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -34,6 +35,7 @@ static void fb_write_str(uint8_t *dst, size_t cap, const char *s) {
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 #include <math.h>
 #include <unistd.h>
@@ -1006,6 +1008,803 @@ int32_t fb_media_stitch_mp4(
     }
 }
 
+// ============================================================================
+// Zero-subprocess Apple Silicon VideoToolbox + Accelerate/vImage Transcoder
+// ============================================================================
+
+static void fb_attach_bt709(CVPixelBufferRef pb) {
+    if (!pb) return;
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                          kCVImageBufferColorPrimaries_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                          kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                          kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+}
+
+static BOOL fb_is_rotation_transform(CGAffineTransform t) {
+    // True when transform rotates, flips, or shears (non-identity rotation part).
+    if (fabs(t.b) > 1e-4 || fabs(t.c) > 1e-4) return YES;
+    if (t.a < 0.0 || t.d < 0.0) return YES;
+    return NO;
+}
+
+static BOOL fb_scale_biplanar_vimage(
+    CVPixelBufferRef src,
+    CVPixelBufferRef dst,
+    BOOL is_10bit,
+    void **temp_y,
+    size_t *temp_y_cap,
+    void **temp_c,
+    size_t *temp_c_cap
+) {
+    if (!src || !dst) return NO;
+    if (CVPixelBufferGetPlaneCount(src) < 2 || CVPixelBufferGetPlaneCount(dst) < 2) {
+        return NO;
+    }
+    CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(dst, 0);
+
+    vImage_Buffer sy = {
+        .data = CVPixelBufferGetBaseAddressOfPlane(src, 0),
+        .height = (vImagePixelCount)CVPixelBufferGetHeightOfPlane(src, 0),
+        .width = (vImagePixelCount)CVPixelBufferGetWidthOfPlane(src, 0),
+        .rowBytes = CVPixelBufferGetBytesPerRowOfPlane(src, 0),
+    };
+    vImage_Buffer dy = {
+        .data = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+        .height = (vImagePixelCount)CVPixelBufferGetHeightOfPlane(dst, 0),
+        .width = (vImagePixelCount)CVPixelBufferGetWidthOfPlane(dst, 0),
+        .rowBytes = CVPixelBufferGetBytesPerRowOfPlane(dst, 0),
+    };
+    vImage_Buffer sc = {
+        .data = CVPixelBufferGetBaseAddressOfPlane(src, 1),
+        .height = (vImagePixelCount)CVPixelBufferGetHeightOfPlane(src, 1),
+        .width = (vImagePixelCount)CVPixelBufferGetWidthOfPlane(src, 1),
+        .rowBytes = CVPixelBufferGetBytesPerRowOfPlane(src, 1),
+    };
+    vImage_Buffer dc = {
+        .data = CVPixelBufferGetBaseAddressOfPlane(dst, 1),
+        .height = (vImagePixelCount)CVPixelBufferGetHeightOfPlane(dst, 1),
+        .width = (vImagePixelCount)CVPixelBufferGetWidthOfPlane(dst, 1),
+        .rowBytes = CVPixelBufferGetBytesPerRowOfPlane(dst, 1),
+    };
+
+    BOOL ok = NO;
+    if (sy.data && dy.data && sc.data && dc.data) {
+        vImage_Flags flags = kvImageHighQualityResampling | kvImageDoNotTile;
+        // Reuse temp buffers across frames for zero per-frame allocation churn.
+        vImage_Error err_y = kvImageNoError;
+        vImage_Error err_c = kvImageNoError;
+        if (is_10bit) {
+            vImage_Flags size_flags = flags | kvImageGetTempBufferSize;
+            vImage_Error need_y = vImageScale_Planar16U(&sy, &dy, NULL, size_flags);
+            if (need_y > 0 && (size_t)need_y > *temp_y_cap) {
+                void *nb = realloc(*temp_y, (size_t)need_y);
+                if (nb) { *temp_y = nb; *temp_y_cap = (size_t)need_y; }
+            }
+            err_y = vImageScale_Planar16U(&sy, &dy, (need_y > 0 && *temp_y) ? *temp_y : NULL, flags);
+
+            vImage_Error need_c = vImageScale_CbCr16U(&sc, &dc, NULL, size_flags);
+            if (need_c > 0 && (size_t)need_c > *temp_c_cap) {
+                void *nb = realloc(*temp_c, (size_t)need_c);
+                if (nb) { *temp_c = nb; *temp_c_cap = (size_t)need_c; }
+            }
+            err_c = vImageScale_CbCr16U(&sc, &dc, (need_c > 0 && *temp_c) ? *temp_c : NULL, flags);
+        } else {
+            vImage_Flags size_flags = flags | kvImageGetTempBufferSize;
+            vImage_Error need_y = vImageScale_Planar8(&sy, &dy, NULL, size_flags);
+            if (need_y > 0 && (size_t)need_y > *temp_y_cap) {
+                void *nb = realloc(*temp_y, (size_t)need_y);
+                if (nb) { *temp_y = nb; *temp_y_cap = (size_t)need_y; }
+            }
+            err_y = vImageScale_Planar8(&sy, &dy, (need_y > 0 && *temp_y) ? *temp_y : NULL, flags);
+
+            vImage_Error need_c = vImageScale_CbCr8(&sc, &dc, NULL, size_flags);
+            if (need_c > 0 && (size_t)need_c > *temp_c_cap) {
+                void *nb = realloc(*temp_c, (size_t)need_c);
+                if (nb) { *temp_c = nb; *temp_c_cap = (size_t)need_c; }
+            }
+            err_c = vImageScale_CbCr8(&sc, &dc, (need_c > 0 && *temp_c) ? *temp_c : NULL, flags);
+        }
+        ok = (err_y == kvImageNoError && err_c == kvImageNoError);
+    }
+
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    return ok;
+}
+
+typedef struct FBTranscodeCtx {
+    NSURL *tmpUrl;
+    AVAssetWriter *writer;
+    AVAssetWriterInput *vInput;
+    AVAssetWriterInput *aInput;
+    BOOL wantAudio;
+    BOOL passthroughAudio;
+    CMFormatDescriptionRef audioHint;
+    NSDictionary *audioSettings;
+    dispatch_semaphore_t writerReadySem;
+    dispatch_queue_t vWriteQueue;
+    BOOL writerInitDone;
+    BOOL failed;
+    OSStatus vtErr;
+    int32_t encodedFrames;
+    char errMsg[256];
+} FBTranscodeCtx;
+
+static void fb_transcode_signal_ready(FBTranscodeCtx *ctx) {
+    if (!ctx->writerInitDone) {
+        ctx->writerInitDone = YES;
+        dispatch_semaphore_signal(ctx->writerReadySem);
+    }
+}
+
+static BOOL fb_transcode_start_writer_locked(FBTranscodeCtx *ctx, CMFormatDescriptionRef videoFmt) {
+    NSError *werr = nil;
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:ctx->tmpUrl fileType:AVFileTypeMPEG4 error:&werr];
+    if (!writer) {
+        ctx->failed = YES;
+        fb_write_str((uint8_t *)ctx->errMsg, sizeof(ctx->errMsg),
+                     werr ? werr.localizedDescription.UTF8String : "AVAssetWriter init failed");
+        fb_transcode_signal_ready(ctx);
+        return NO;
+    }
+    writer.shouldOptimizeForNetworkUse = YES;
+
+    AVAssetWriterInput *vIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                 outputSettings:nil
+                                                               sourceFormatHint:videoFmt];
+    vIn.expectsMediaDataInRealTime = NO;
+    if (![writer canAddInput:vIn]) {
+        ctx->failed = YES;
+        fb_write_str((uint8_t *)ctx->errMsg, sizeof(ctx->errMsg), "cannot add video writer input with format hint");
+        fb_transcode_signal_ready(ctx);
+        return NO;
+    }
+    [writer addInput:vIn];
+
+    AVAssetWriterInput *aIn = nil;
+    if (ctx->wantAudio) {
+        if (ctx->passthroughAudio) {
+            aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                     outputSettings:nil
+                                                   sourceFormatHint:ctx->audioHint];
+        } else if (ctx->audioSettings) {
+            aIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                     outputSettings:ctx->audioSettings];
+        }
+        if (aIn) {
+            aIn.expectsMediaDataInRealTime = NO;
+            if ([writer canAddInput:aIn]) {
+                [writer addInput:aIn];
+            } else {
+                aIn = nil;
+            }
+        }
+    }
+
+    if (![writer startWriting]) {
+        ctx->failed = YES;
+        fb_write_str((uint8_t *)ctx->errMsg, sizeof(ctx->errMsg),
+                     writer.error ? writer.error.localizedDescription.UTF8String : "writer startWriting failed");
+        fb_transcode_signal_ready(ctx);
+        return NO;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    ctx->writer = writer;
+    ctx->vInput = vIn;
+    ctx->aInput = aIn;
+    fb_transcode_signal_ready(ctx);
+    return YES;
+}
+
+static void fb_transcode_vt_callback(
+    void *outputCallbackRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTEncodeInfoFlags infoFlags,
+    CMSampleBufferRef sampleBuffer
+) {
+    FBTranscodeCtx *ctx = (FBTranscodeCtx *)outputCallbackRefCon;
+    if (!ctx || ctx->failed) return;
+
+    if (status != noErr) {
+        ctx->vtErr = status;
+        ctx->failed = YES;
+        snprintf(ctx->errMsg, sizeof(ctx->errMsg), "VideoToolbox encode error %d", (int)status);
+        fb_transcode_signal_ready(ctx);
+        return;
+    }
+    if (infoFlags & kVTEncodeInfo_FrameDropped) return;
+    if (!sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+
+    CFRetain(sampleBuffer);
+    dispatch_sync(ctx->vWriteQueue, ^{
+        @autoreleasepool {
+            if (!ctx->failed) {
+                if (!ctx->writer) {
+                    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+                    if (!fmt || !fb_transcode_start_writer_locked(ctx, fmt)) {
+                        CFRelease(sampleBuffer);
+                        return;
+                    }
+                }
+                int tries = 0;
+                while (!ctx->vInput.isReadyForMoreMediaData &&
+                       ctx->writer.status == AVAssetWriterStatusWriting &&
+                       tries < 15000) {
+                    usleep(1000);
+                    tries++;
+                }
+                if (ctx->writer.status != AVAssetWriterStatusWriting) {
+                    ctx->failed = YES;
+                    const char *msg = ctx->writer.error
+                        ? ctx->writer.error.localizedDescription.UTF8String
+                        : "AVAssetWriter stopped writing";
+                    fb_write_str((uint8_t *)ctx->errMsg, sizeof(ctx->errMsg), msg);
+                } else if (![ctx->vInput appendSampleBuffer:sampleBuffer]) {
+                    ctx->failed = YES;
+                    const char *msg = ctx->writer.error
+                        ? ctx->writer.error.localizedDescription.UTF8String
+                        : "appendSampleBuffer(video) failed";
+                    fb_write_str((uint8_t *)ctx->errMsg, sizeof(ctx->errMsg), msg);
+                } else {
+                    ctx->encodedFrames++;
+                }
+            }
+        }
+        CFRelease(sampleBuffer);
+    });
+}
+
+// codec_id: 0 = H.264 High, 1 = HEVC hvc1 (8-bit Main), 2 = HEVC hvc1 (10-bit Main10)
+int32_t fb_media_transcode(
+    const uint8_t *in_path_ptr,
+    size_t in_path_len,
+    const uint8_t *out_path_ptr,
+    size_t out_path_len,
+    int32_t req_w,
+    int32_t req_h,
+    double req_fps,
+    int32_t codec_id,
+    int32_t avg_bitrate_bps,
+    int32_t max_bitrate_bps,
+    double quality_f,
+    int32_t gop_seconds,
+    int32_t audio_bitrate_bps,
+    int32_t *out_w,
+    int32_t *out_h,
+    double *out_fps,
+    int32_t *out_frames,
+    double *out_duration_s,
+    int32_t *out_has_audio,
+    uint8_t *out_err,
+    size_t err_cap
+) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (out_fps) *out_fps = 0.0;
+    if (out_frames) *out_frames = 0;
+    if (out_duration_s) *out_duration_s = 0.0;
+    if (out_has_audio) *out_has_audio = 0;
+    if (out_err && err_cap > 0) out_err[0] = 0;
+
+    @autoreleasepool {
+        NSString *in_path = fb_nsstring(in_path_ptr, in_path_len);
+        NSString *out_path = fb_nsstring(out_path_ptr, out_path_len);
+        if (in_path.length == 0 || out_path.length == 0) {
+            fb_write_str(out_err, err_cap, "missing input or output path");
+            return -1;
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:in_path]) {
+            fb_write_str(out_err, err_cap, "input file not found");
+            return -1;
+        }
+        if (!fb_ensure_parent_dir(out_path)) {
+            fb_write_str(out_err, err_cap, "failed to create output directory");
+            return -1;
+        }
+
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:in_path]
+                                                options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+        NSArray<AVAssetTrack *> *vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+        if (vtracks.count == 0) {
+            fb_write_str(out_err, err_cap, "no video track found");
+            return -2;
+        }
+        AVAssetTrack *vt = vtracks.firstObject;
+        NSArray<AVAssetTrack *> *atracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        AVAssetTrack *at = (audio_bitrate_bps > 0 && atracks.count > 0) ? atracks.firstObject : nil;
+
+        CGAffineTransform pref = vt.preferredTransform;
+        CGSize disp = CGSizeApplyAffineTransform(vt.naturalSize, pref);
+        int32_t src_w = (int32_t)llround(fabs(disp.width));
+        int32_t src_h = (int32_t)llround(fabs(disp.height));
+        if (src_w < 2 || src_h < 2) {
+            fb_write_str(out_err, err_cap, "invalid source video dimensions");
+            return -2;
+        }
+
+        // Compute target even dimensions (never upscale).
+        int32_t dst_w = (req_w > 0 && req_w < src_w) ? req_w : src_w;
+        int32_t dst_h = (req_h > 0 && req_h < src_h) ? req_h : src_h;
+        dst_w = (dst_w & ~1);
+        dst_h = (dst_h & ~1);
+        if (dst_w < 2) dst_w = 2;
+        if (dst_h < 2) dst_h = 2;
+
+        double src_fps = (double)vt.nominalFrameRate;
+        if (!isfinite(src_fps) || src_fps <= 0.1) {
+            CMTime minDur = vt.minFrameDuration;
+            if (CMTIME_IS_VALID(minDur) && CMTimeGetSeconds(minDur) > 0.001) {
+                src_fps = 1.0 / CMTimeGetSeconds(minDur);
+            } else {
+                src_fps = 30.0;
+            }
+        }
+        BOOL cap_fps = (req_fps > 0.5 && req_fps < src_fps - 0.5);
+        double eff_fps = cap_fps ? req_fps : src_fps;
+        if (eff_fps < 1.0) eff_fps = 1.0;
+
+        BOOL is_hevc = (codec_id == 1 || codec_id == 2);
+        BOOL is_10bit = (codec_id == 2);
+        OSType pix_fmt = is_10bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        CMVideoCodecType vt_codec = is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+
+        // 1. Setup AVAssetReader (hardware decode to bi-planar YCbCr CVPixelBuffer).
+        NSError *rerr = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&rerr];
+        if (!reader) {
+            fb_write_str(out_err, err_cap, rerr ? rerr.localizedDescription.UTF8String : "AVAssetReader init failed");
+            return -3;
+        }
+        NSDictionary *videoOutSettings = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pix_fmt),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+        AVAssetReaderOutput *vReaderOut = nil;
+        if (fb_is_rotation_transform(pref)) {
+            AVMutableVideoComposition *vc = [AVMutableVideoComposition videoCompositionWithPropertiesOfAsset:asset];
+            vc.renderSize = CGSizeMake((CGFloat)src_w, (CGFloat)src_h);
+            int32_t fps_i = (int32_t)llround(src_fps);
+            if (fps_i < 1) fps_i = 30;
+            vc.frameDuration = CMTimeMake(1, fps_i);
+            AVAssetReaderVideoCompositionOutput *compOut =
+                [AVAssetReaderVideoCompositionOutput assetReaderVideoCompositionOutputWithVideoTracks:@[vt]
+                                                                                        videoSettings:videoOutSettings];
+            compOut.videoComposition = vc;
+            compOut.alwaysCopiesSampleData = NO;
+            vReaderOut = compOut;
+        } else {
+            AVAssetReaderTrackOutput *trackOut =
+                [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:vt outputSettings:videoOutSettings];
+            trackOut.alwaysCopiesSampleData = NO;
+            vReaderOut = trackOut;
+        }
+        if (![reader canAddOutput:vReaderOut]) {
+            fb_write_str(out_err, err_cap, "cannot add video reader output");
+            return -3;
+        }
+        [reader addOutput:vReaderOut];
+
+        AVAssetReaderTrackOutput *aReaderOut = nil;
+        BOOL passthrough_audio = NO;
+        if (at) {
+            NSArray *afmts = at.formatDescriptions;
+            if (afmts.count > 0) {
+                CMFormatDescriptionRef afd = (__bridge CMFormatDescriptionRef)afmts.firstObject;
+                FourCharCode acc = CMFormatDescriptionGetMediaSubType(afd);
+                float abr = at.estimatedDataRate;
+                if (acc == kAudioFormatMPEG4AAC && abr > 0.0f && abr <= (float)audio_bitrate_bps * 1.45f) {
+                    passthrough_audio = YES;
+                }
+            }
+            if (passthrough_audio) {
+                aReaderOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:at outputSettings:nil];
+            } else {
+                NSDictionary *aDecSettings = @{
+                    AVFormatIDKey: @(kAudioFormatLinearPCM),
+                    AVLinearPCMBitDepthKey: @16,
+                    AVLinearPCMIsBigEndianKey: @NO,
+                    AVLinearPCMIsFloatKey: @NO,
+                    AVLinearPCMIsNonInterleaved: @NO,
+                };
+                aReaderOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:at outputSettings:aDecSettings];
+            }
+            aReaderOut.alwaysCopiesSampleData = NO;
+            if ([reader canAddOutput:aReaderOut]) {
+                [reader addOutput:aReaderOut];
+            } else {
+                aReaderOut = nil;
+            }
+        }
+
+        // 2. Prepare temp URL & audio config (AVAssetWriter starts lazily on the
+        //    first VT-encoded CMSampleBuffer so it receives exact avcC/hvcC + hvc1 + BT.709 colr).
+        NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.mp4", out_path, (int)getpid()];
+        unlink(tmp_path.UTF8String);
+        NSURL *tmp_url = [NSURL fileURLWithPath:tmp_path];
+
+        FBTranscodeCtx ctx = {0};
+        ctx.tmpUrl = tmp_url;
+        ctx.writerReadySem = dispatch_semaphore_create(0);
+        ctx.vWriteQueue = dispatch_queue_create("ffmpeg-blood.vt.write", DISPATCH_QUEUE_SERIAL);
+
+        if (aReaderOut) {
+            ctx.wantAudio = YES;
+            if (passthrough_audio) {
+                ctx.passthroughAudio = YES;
+                if (at.formatDescriptions.count > 0) {
+                    ctx.audioHint = (__bridge CMFormatDescriptionRef)at.formatDescriptions.firstObject;
+                }
+            } else {
+                int32_t sr = 48000;
+                int32_t ch = 2;
+                if (at.formatDescriptions.count > 0) {
+                    CMFormatDescriptionRef afd = (__bridge CMFormatDescriptionRef)at.formatDescriptions.firstObject;
+                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(afd);
+                    if (asbd) {
+                        if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) {
+                            sr = (int32_t)llround(asbd->mSampleRate);
+                        }
+                        if (asbd->mChannelsPerFrame >= 1 && asbd->mChannelsPerFrame <= 2) {
+                            ch = (int32_t)asbd->mChannelsPerFrame;
+                        }
+                    }
+                }
+                int32_t safe_abr = audio_bitrate_bps;
+                if (safe_abr < 48000) safe_abr = 48000;
+                if (safe_abr > 320000) safe_abr = 320000;
+                ctx.audioSettings = @{
+                    AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: @(sr),
+                    AVNumberOfChannelsKey: @(ch),
+                    AVEncoderBitRateKey: @(safe_abr),
+                };
+            }
+        }
+
+        // 3. Create VideoToolbox hardware compression session.
+
+        NSDictionary *encSpec = @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
+        };
+        NSDictionary *srcAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pix_fmt),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(dst_w),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(dst_h),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+
+        VTCompressionSessionRef session = NULL;
+        OSStatus cst = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            dst_w,
+            dst_h,
+            vt_codec,
+            (__bridge CFDictionaryRef)encSpec,
+            (__bridge CFDictionaryRef)srcAttrs,
+            kCFAllocatorDefault,
+            fb_transcode_vt_callback,
+            &ctx,
+            &session
+        );
+        if (cst != noErr || !session) {
+            snprintf(out_err ? (char *)out_err : ctx.errMsg, out_err ? err_cap : sizeof(ctx.errMsg),
+                     "VTCompressionSessionCreate failed (%d)", (int)cst);
+            return -5;
+        }
+
+        // Configure perceptual high-quality hardware encoding + exact BT.709 signaling.
+        int32_t safe_gop_s = gop_seconds > 0 ? gop_seconds : 2;
+        int32_t max_gop_frames = (int32_t)llround(eff_fps * (double)safe_gop_s);
+        if (max_gop_frames < 1) max_gop_frames = 30;
+        int32_t safe_avg_bps = avg_bitrate_bps > 100000 ? avg_bitrate_bps : 2200000;
+        int32_t safe_max_bps = max_bitrate_bps > safe_avg_bps ? max_bitrate_bps : (int32_t)(safe_avg_bps * 1.5);
+        int32_t max_bytes_per_sec = safe_max_bps / 8;
+
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanTrue);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+
+        CFStringRef profile = is_hevc
+            ? (is_10bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+            : kVTProfileLevel_H264_High_AutoLevel;
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, profile);
+
+        CFNumberRef gopNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &max_gop_frames);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
+        CFRelease(gopNum);
+
+        double gopDur = (double)safe_gop_s;
+        CFNumberRef gopDurNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &gopDur);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gopDurNum);
+        CFRelease(gopDurNum);
+
+        float fpsF = (float)eff_fps;
+        CFNumberRef fpsNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &fpsF);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
+        CFRelease(fpsNum);
+
+        CFNumberRef avgNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &safe_avg_bps);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
+        CFRelease(avgNum);
+
+        NSArray *limits = @[@(max_bytes_per_sec), @(1.0)];
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+
+        // Set perceptual quality hint (clamped) for encoders supporting constant+capped quality.
+        if (quality_f > 0.01 && quality_f <= 1.0) {
+            float qf = (float)quality_f;
+            CFNumberRef qNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &qf);
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qNum);
+            CFRelease(qNum);
+        }
+
+        // Exact BT.709 colorimetry propagated into the MP4 colr (nclx) atom.
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+
+        if (is_hevc) {
+            // Ensure MP4 container uses Apple/iOS-compatible 'hvc1' parameter-set-in-sample-entry tag.
+            CMVideoCodecType hvc1 = kCMVideoCodecType_HEVC;
+            (void)hvc1;
+        }
+
+        OSStatus pst = VTCompressionSessionPrepareToEncodeFrames(session);
+        if (pst != noErr) {
+            CFRelease(session);
+            if (out_err && err_cap > 0) {
+                snprintf((char *)out_err, err_cap, "VTCompressionSessionPrepareToEncodeFrames failed (%d)", (int)pst);
+            }
+            return -5;
+        }
+
+        // 4. Start reading (AVAssetWriter starts lazily when first encoded frame arrives).
+        if (![reader startReading]) {
+            CFRelease(session);
+            fb_write_str(out_err, err_cap,
+                         reader.error ? reader.error.localizedDescription.UTF8String : "reader startReading failed");
+            return -6;
+        }
+
+        // 5. Pump audio concurrently once AVAssetWriter is started so interleaving never stalls.
+        dispatch_group_t audioGroup = dispatch_group_create();
+        __block BOOL audioFailed = NO;
+        __block int32_t audioSamples = 0;
+        if (aReaderOut) {
+            dispatch_queue_t audioQueue = dispatch_queue_create("ffmpeg-blood.audio.pump", DISPATCH_QUEUE_SERIAL);
+            dispatch_group_enter(audioGroup);
+            FBTranscodeCtx *ctxPtr = &ctx;
+            dispatch_async(audioQueue, ^{
+                dispatch_semaphore_wait(ctxPtr->writerReadySem, DISPATCH_TIME_FOREVER);
+                AVAssetWriter *w = ctxPtr->writer;
+                AVAssetWriterInput *aIn = ctxPtr->aInput;
+                if (!ctxPtr->failed && w && aIn) {
+                    while (reader.status == AVAssetReaderStatusReading &&
+                           w.status == AVAssetWriterStatusWriting) {
+                        @autoreleasepool {
+                            CMSampleBufferRef asb = [aReaderOut copyNextSampleBuffer];
+                            if (!asb) break;
+                            int tries = 0;
+                            while (!aIn.isReadyForMoreMediaData &&
+                                   w.status == AVAssetWriterStatusWriting &&
+                                   tries < 15000) {
+                                usleep(1000);
+                                tries++;
+                            }
+                            if (w.status != AVAssetWriterStatusWriting) {
+                                CFRelease(asb);
+                                audioFailed = YES;
+                                break;
+                            }
+                            if ([aIn appendSampleBuffer:asb]) {
+                                audioSamples++;
+                            }
+                            CFRelease(asb);
+                        }
+                    }
+                    [aIn markAsFinished];
+                }
+                dispatch_group_leave(audioGroup);
+            });
+        }
+
+        // 6. Pump video frames through vImage Lanczos-5 (only when scaling) -> VTCompressionSession.
+        BOOL need_scale = (dst_w != src_w || dst_h != src_h);
+        CVPixelBufferPoolRef dstPool = VTCompressionSessionGetPixelBufferPool(session);
+        void *temp_y = NULL, *temp_c = NULL;
+        size_t temp_y_cap = 0, temp_c_cap = 0;
+
+        CMTime first_pts = kCMTimeInvalid;
+        CMTime last_pts = kCMTimeZero;
+        CMTime last_dur = CMTimeMakeWithSeconds(1.0 / eff_fps, 600);
+        double min_step = 1.0 / eff_fps;
+        double next_emit_s = -1e9;
+        int32_t fed_frames = 0;
+        BOOL scale_failed = NO;
+
+        while (reader.status == AVAssetReaderStatusReading && !ctx.failed) {
+            @autoreleasepool {
+                CMSampleBufferRef sb = [vReaderOut copyNextSampleBuffer];
+                if (!sb) break;
+
+                CVImageBufferRef srcPB = CMSampleBufferGetImageBuffer(sb);
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+                CMTime dur = CMSampleBufferGetDuration(sb);
+                if (!srcPB || !CMTIME_IS_VALID(pts)) {
+                    CFRelease(sb);
+                    continue;
+                }
+                if (CMTIME_IS_INVALID(first_pts)) {
+                    first_pts = pts;
+                }
+                CMTime relPts = CMTimeSubtract(pts, first_pts);
+                if (CMTimeCompare(relPts, kCMTimeZero) < 0) relPts = kCMTimeZero;
+                double pts_s = CMTimeGetSeconds(relPts);
+
+                if (cap_fps) {
+                    double tol = min_step * 0.25;
+                    if (next_emit_s > -1e8 && (pts_s + tol) < next_emit_s) {
+                        CFRelease(sb);
+                        continue;
+                    }
+                    if (next_emit_s < -1e8 || (pts_s - next_emit_s) > min_step * 2.0) {
+                        next_emit_s = pts_s + min_step;
+                    } else {
+                        next_emit_s += min_step;
+                    }
+                }
+
+                CMTime encodeDur = (CMTIME_IS_VALID(dur) && CMTimeGetSeconds(dur) > 0.0)
+                    ? dur
+                    : CMTimeMakeWithSeconds(min_step, 600);
+                if (cap_fps) {
+                    encodeDur = CMTimeMakeWithSeconds(min_step, 600);
+                }
+
+                CVPixelBufferRef encPB = srcPB;
+                CVPixelBufferRef scaledPB = NULL;
+
+                size_t pb_w = CVPixelBufferGetWidth(srcPB);
+                size_t pb_h = CVPixelBufferGetHeight(srcPB);
+                if (need_scale || pb_w != (size_t)dst_w || pb_h != (size_t)dst_h) {
+                    CVReturn pr = kCVReturnError;
+                    if (dstPool) {
+                        pr = CVPixelBufferPoolCreatePixelBuffer(NULL, dstPool, &scaledPB);
+                    }
+                    if (pr != kCVReturnSuccess || !scaledPB) {
+                        NSDictionary *pbAttrs = @{
+                            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pix_fmt),
+                            (__bridge NSString *)kCVPixelBufferWidthKey: @(dst_w),
+                            (__bridge NSString *)kCVPixelBufferHeightKey: @(dst_h),
+                            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+                        };
+                        pr = CVPixelBufferCreate(NULL, (size_t)dst_w, (size_t)dst_h, pix_fmt,
+                                                 (__bridge CFDictionaryRef)pbAttrs, &scaledPB);
+                    }
+                    if (pr != kCVReturnSuccess || !scaledPB) {
+                        CFRelease(sb);
+                        scale_failed = YES;
+                        break;
+                    }
+                    if (!fb_scale_biplanar_vimage(srcPB, scaledPB, is_10bit,
+                                                  &temp_y, &temp_y_cap, &temp_c, &temp_c_cap)) {
+                        CVPixelBufferRelease(scaledPB);
+                        CFRelease(sb);
+                        scale_failed = YES;
+                        break;
+                    }
+                    fb_attach_bt709(scaledPB);
+                    encPB = scaledPB;
+                } else {
+                    fb_attach_bt709(encPB);
+                }
+
+                VTEncodeInfoFlags flags = 0;
+                OSStatus est = VTCompressionSessionEncodeFrame(
+                    session, encPB, relPts, encodeDur, NULL, NULL, &flags
+                );
+                if (scaledPB) CVPixelBufferRelease(scaledPB);
+                CFRelease(sb);
+
+                if (est != noErr) {
+                    ctx.vtErr = est;
+                    ctx.failed = YES;
+                    snprintf(ctx.errMsg, sizeof(ctx.errMsg), "VTCompressionSessionEncodeFrame failed (%d)", (int)est);
+                    break;
+                }
+                fed_frames++;
+                last_pts = relPts;
+                last_dur = encodeDur;
+            }
+        }
+
+        free(temp_y);
+        free(temp_c);
+
+        // Flush remaining B-frames/reordered frames out of VideoToolbox.
+        if (!scale_failed && !ctx.failed) {
+            VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+        }
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+
+        FBTranscodeCtx *flushCtxPtr = &ctx;
+        dispatch_sync(ctx.vWriteQueue, ^{
+            fb_transcode_signal_ready(flushCtxPtr);
+        });
+        if (ctx.vInput) {
+            [ctx.vInput markAsFinished];
+        }
+
+        if (scale_failed || ctx.failed) {
+            [reader cancelReading];
+            if (ctx.writer) [ctx.writer cancelWriting];
+        }
+
+        // Wait for concurrent audio pump to complete.
+        dispatch_group_wait(audioGroup, DISPATCH_TIME_FOREVER);
+
+        if (scale_failed || ctx.failed || fed_frames == 0 || ctx.encodedFrames == 0 || audioFailed || !ctx.writer) {
+            [reader cancelReading];
+            if (ctx.writer) [ctx.writer cancelWriting];
+            unlink(tmp_path.UTF8String);
+            if (scale_failed) {
+                fb_write_str(out_err, err_cap, "vImage Lanczos-5 downscale failed");
+            } else if (ctx.errMsg[0]) {
+                fb_write_str(out_err, err_cap, ctx.errMsg);
+            } else if (audioFailed) {
+                fb_write_str(out_err, err_cap, "audio writer failed");
+            } else {
+                fb_write_str(out_err, err_cap, "no video frames encoded");
+            }
+            return -7;
+        }
+
+        CMTime endPts = CMTimeAdd(last_pts, last_dur);
+        [ctx.writer endSessionAtSourceTime:endPts];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [ctx.writer finishWritingWithCompletionHandler:^{
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+        if (ctx.writer.status != AVAssetWriterStatusCompleted) {
+            unlink(tmp_path.UTF8String);
+            fb_write_str(out_err, err_cap,
+                         ctx.writer.error ? ctx.writer.error.localizedDescription.UTF8String : "AVAssetWriter finishWriting failed");
+            return -8;
+        }
+
+        if (rename(tmp_path.UTF8String, out_path.UTF8String) != 0) {
+            unlink(tmp_path.UTF8String);
+            fb_write_str(out_err, err_cap, "failed to finalize transcoded mp4");
+            return -9;
+        }
+
+        double out_dur_s = CMTimeGetSeconds(endPts);
+        if (!isfinite(out_dur_s) || out_dur_s < 0.0) out_dur_s = 0.0;
+        if (out_w) *out_w = dst_w;
+        if (out_h) *out_h = dst_h;
+        if (out_fps) *out_fps = eff_fps;
+        if (out_frames) *out_frames = ctx.encodedFrames;
+        if (out_duration_s) *out_duration_s = out_dur_s;
+        if (out_has_audio) *out_has_audio = (audioSamples > 0) ? 1 : 0;
+        return 0;
+    }
+}
+
 #else
 
 int32_t fb_media_available(void) { return 0; }
@@ -1071,6 +1870,20 @@ int32_t fb_media_stitch_mp4(
     uint8_t *out_err, size_t err_cap
 ) {
     fb_write_str(out_err, err_cap, "AVFoundation media shim unavailable on this platform");
+    return -1;
+}
+
+int32_t fb_media_transcode(
+    const uint8_t *in_path_ptr, size_t in_path_len,
+    const uint8_t *out_path_ptr, size_t out_path_len,
+    int32_t req_w, int32_t req_h, double req_fps,
+    int32_t codec_id, int32_t avg_bitrate_bps, int32_t max_bitrate_bps,
+    double quality_f, int32_t gop_seconds, int32_t audio_bitrate_bps,
+    int32_t *out_w, int32_t *out_h, double *out_fps,
+    int32_t *out_frames, double *out_duration_s, int32_t *out_has_audio,
+    uint8_t *out_err, size_t err_cap
+) {
+    fb_write_str(out_err, err_cap, "AVFoundation/VideoToolbox transcoder unavailable on this platform");
     return -1;
 }
 

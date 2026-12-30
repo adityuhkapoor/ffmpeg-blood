@@ -1,0 +1,976 @@
+namespace ffmpeg_blood.transcode_native
+
+// Pure-Blood generalized high-quality transcoding presets, content-aware audit,
+// and drop-in `mobile-video` multi-call CLI backed by Apple Silicon VideoToolbox
+// + Accelerate/vImage Lanczos-5 (`c/macos_media.m`) and pure-Blood `mp4_faststart`
+// + `probe_native` + `video_metrics` (ZERO ffmpeg/ffprobe subprocesses).
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    TwoK,
+    Hd1080p,
+    Iphone,
+    Crisp,
+    Fps60,
+    Cell,
+    Auto,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecChoice {
+    Hevc,
+    H264,
+    Hevc10,
+}
+
+@derive(Copy)
+pub struct PresetSpec {
+    pub preset: Preset,
+    pub codec: CodecChoice,
+    pub max_long: u32,
+    pub max_short: u32,
+    pub max_fps: u32,
+    pub avg_bitrate_bps: i32,
+    pub max_bitrate_bps: i32,
+    pub quality: f64,
+    pub gop_seconds: i32,
+    pub audio_bitrate_bps: i32,
+}
+
+pub struct CliOptions {
+    pub inputs: Vec<str>,
+    pub out_path: str,
+    pub suffix: str,
+    pub preset: Preset,
+    pub codec_override: Option<CodecChoice>,
+    pub force: bool,
+    pub in_place: bool,
+    pub check_only: bool,
+    pub metrics: bool,
+    pub json: bool,
+}
+
+pub enum CliParseResult {
+    Help,
+    Ok(CliOptions),
+    Err(str),
+}
+
+pub struct TranscodeOutcome {
+    pub ok: bool,
+    pub skipped: bool,
+    pub input: str,
+    pub output: str,
+    pub preset_name: str,
+    pub codec_name: str,
+    pub codec_tag: str,
+    pub color_primaries: str,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub out_fps: f64,
+    pub out_frames: i32,
+    pub duration_s: f64,
+    pub src_bytes: u64,
+    pub out_bytes: u64,
+    pub out_bitrate_kbps: u64,
+    pub moov_offset: i64,
+    pub faststart: bool,
+    pub has_audio: bool,
+    pub elapsed_ms: f64,
+    pub psnr_avg: f64,
+    pub ssim_all: f64,
+    pub has_metrics: bool,
+    pub metrics_note: str,
+    pub quality_warn: str,
+    pub error: str,
+}
+
+pub fn preset_name(p: Preset) -> str {
+    match p {
+        Preset.TwoK => "2k",
+        Preset.Hd1080p => "1080p",
+        Preset.Iphone => "iphone",
+        Preset.Crisp => "crisp",
+        Preset.Fps60 => "60fps",
+        Preset.Cell => "cell",
+        Preset.Auto => "auto",
+    }
+}
+
+pub fn parse_preset(s: str) -> Option<Preset> {
+    let low = ffmpeg_blood.planner.to_ascii_lower(s.trim())
+    if low == "2k" || low == "mac" || low == "retina" || low == "desktop" || low == "1440p" {
+        return .Some(Preset.TwoK)
+    }
+    if low == "1080p" || low == "hd" || low == "fhd" {
+        return .Some(Preset.Hd1080p)
+    }
+    if low == "iphone" || low == "mobile" || low == "default" || low == "pro" {
+        return .Some(Preset.Iphone)
+    }
+    if low == "crisp" || low == "1080p30" || low == "compat" {
+        return .Some(Preset.Crisp)
+    }
+    if low == "60fps" || low == "1080p60" || low == "smooth" {
+        return .Some(Preset.Fps60)
+    }
+    if low == "cell" || low == "ultra" || low == "low" || low == "720p" {
+        return .Some(Preset.Cell)
+    }
+    if low == "auto" || low == "adaptive" || low == "multi" {
+        return .Some(Preset.Auto)
+    }
+    .None
+}
+
+pub fn codec_name(c: CodecChoice) -> str {
+    match c {
+        CodecChoice.Hevc => "hevc",
+        CodecChoice.H264 => "h264",
+        CodecChoice.Hevc10 => "hevc10",
+    }
+}
+
+pub fn codec_id(c: CodecChoice) -> i32 {
+    match c {
+        CodecChoice.H264 => 0i32,
+        CodecChoice.Hevc => 1i32,
+        CodecChoice.Hevc10 => 2i32,
+    }
+}
+
+pub fn parse_codec(s: str) -> Option<CodecChoice> {
+    let low = ffmpeg_blood.planner.to_ascii_lower(s.trim())
+    if low == "hevc" || low == "h265" || low == "hvc1" || low == "x265" {
+        return .Some(CodecChoice.Hevc)
+    }
+    if low == "h264" || low == "avc" || low == "avc1" || low == "x264" {
+        return .Some(CodecChoice.H264)
+    }
+    if low == "hevc10" || low == "h265-10" || low == "main10" || low == "10bit" {
+        return .Some(CodecChoice.Hevc10)
+    }
+    .None
+}
+
+/// Resolve concrete encoding spec for a preset and optional codec override.
+/// Never defaults to muddy 540p30 500kbps — even `cell` is clean 720p30 HEVC ~850kbps.
+pub fn resolve_spec(preset: Preset, codec_override: Option<CodecChoice>) -> PresetSpec {
+    match preset {
+        Preset.TwoK => {
+            let c = codec_override ?? CodecChoice.Hevc
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.TwoK,
+                codec: c,
+                max_long: 2560u32,
+                max_short: 1440u32,
+                max_fps: 60u32,
+                avg_bitrate_bps: if is_h264 { 11000000i32 } else { 7500000i32 },
+                max_bitrate_bps: if is_h264 { 16000000i32 } else { 12000000i32 },
+                quality: 0.78,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 160000i32,
+            }
+        }
+        Preset.Hd1080p => {
+            let c = codec_override ?? CodecChoice.Hevc
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.Hd1080p,
+                codec: c,
+                max_long: 1920u32,
+                max_short: 1080u32,
+                max_fps: 60u32,
+                avg_bitrate_bps: if is_h264 { 6000000i32 } else { 4000000i32 },
+                max_bitrate_bps: if is_h264 { 9500000i32 } else { 6500000i32 },
+                quality: 0.72,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 128000i32,
+            }
+        }
+        Preset.Iphone | Preset.Auto => {
+            let c = codec_override ?? CodecChoice.Hevc
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.Iphone,
+                codec: c,
+                max_long: if is_h264 { 1280u32 } else { 1920u32 },
+                max_short: if is_h264 { 720u32 } else { 1080u32 },
+                max_fps: 60u32,
+                avg_bitrate_bps: if is_h264 { 2400000i32 } else { 2200000i32 },
+                max_bitrate_bps: if is_h264 { 3800000i32 } else { 3600000i32 },
+                quality: 0.68,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 96000i32,
+            }
+        }
+        Preset.Crisp => {
+            let c = codec_override ?? CodecChoice.H264
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.Crisp,
+                codec: c,
+                max_long: 1920u32,
+                max_short: 1080u32,
+                max_fps: 30u32,
+                avg_bitrate_bps: if is_h264 { 2200000i32 } else { 1600000i32 },
+                max_bitrate_bps: if is_h264 { 3600000i32 } else { 2600000i32 },
+                quality: 0.66,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 96000i32,
+            }
+        }
+        Preset.Fps60 => {
+            let c = codec_override ?? CodecChoice.H264
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.Fps60,
+                codec: c,
+                max_long: 1920u32,
+                max_short: 1080u32,
+                max_fps: 60u32,
+                avg_bitrate_bps: if is_h264 { 3800000i32 } else { 2600000i32 },
+                max_bitrate_bps: if is_h264 { 6000000i32 } else { 4200000i32 },
+                quality: 0.70,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 128000i32,
+            }
+        }
+        Preset.Cell => {
+            let c = codec_override ?? CodecChoice.Hevc
+            let is_h264 = c == CodecChoice.H264
+            PresetSpec {
+                preset: Preset.Cell,
+                codec: c,
+                max_long: 1280u32,
+                max_short: 720u32,
+                max_fps: 30u32,
+                avg_bitrate_bps: if is_h264 { 1200000i32 } else { 850000i32 },
+                max_bitrate_bps: if is_h264 { 1900000i32 } else { 1400000i32 },
+                quality: 0.58,
+                gop_seconds: 2i32,
+                audio_bitrate_bps: 64000i32,
+            }
+        }
+    }
+}
+
+/// Compute target `(width, height)` fitting inside `(max_long, max_short)` while
+/// preserving orientation and aspect ratio, guaranteeing even dimensions >= 2,
+/// and NEVER upscaling past the source dimensions.
+pub fn fit_even_dimensions(w: u32, h: u32, max_long: u32, max_short: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 {
+        let ew = if max_long >= 2u32 { max_long & 4294967294u32 } else { 2u32 }
+        let eh = if max_short >= 2u32 { max_short & 4294967294u32 } else { 2u32 }
+        return (ew, eh)
+    }
+    let bound_w: u32 = if w >= h { max_long } else { max_short }
+    let bound_h: u32 = if w >= h { max_short } else { max_long }
+    let sw = bound_w.to_f64() / w.to_f64()
+    let sh = bound_h.to_f64() / h.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    if scale > 1.0 { scale = 1.0 }
+    let rw = (w.to_f64() * scale + 0.5).to_u32()
+    let rh = (h.to_f64() * scale + 0.5).to_u32()
+    let ew = if rw < 2u32 { 2u32 } else { rw & 4294967294u32 }
+    let eh = if rh < 2u32 { 2u32 } else { rh & 4294967294u32 }
+    (if ew < 2u32 { 2u32 } else { ew }, if eh < 2u32 { 2u32 } else { eh })
+}
+
+/// Cap FPS without ever upscaling frame rate.
+pub fn target_fps_for(src_fps: f64, max_fps: u32) -> f64 {
+    let cap = max_fps.to_f64()
+    if cap <= 0.0 {
+        return if src_fps > 0.0 { src_fps } else { 30.0 }
+    }
+    if src_fps <= 0.0 {
+        return cap
+    }
+    if src_fps > cap + 0.5 { cap } else { src_fps }
+}
+
+pub fn default_suffix_for(preset: Preset) -> str {
+    match preset {
+        Preset.TwoK => "-2k",
+        Preset.Hd1080p => "-1080p",
+        Preset.Iphone => "-mobile",
+        Preset.Crisp => "-crisp",
+        Preset.Fps60 => "-60fps",
+        Preset.Cell => "-cell",
+        Preset.Auto => "-mobile",
+    }
+}
+
+pub fn is_video_filename(name: str) -> bool {
+    let low = ffmpeg_blood.planner.to_ascii_lower(name)
+    low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v")
+        || low.ends_with(".mkv") || low.ends_with(".webm") || low.ends_with(".avi")
+}
+
+pub fn stem_without_ext(path: str) -> str {
+    let last_sep: i64 = -1i64
+    let last_dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i.to_i64()
+        } else if b == 46u8 {
+            last_dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_dot > last_sep && last_dot > 0i64 {
+        return path[0u64..last_dot.to_u64()].clone()
+    }
+    path.clone()
+}
+
+pub fn output_path_for(input: str, suffix: str, explicit_out: str, in_place: bool) -> str {
+    if in_place {
+        return input.clone()
+    }
+    if !explicit_out.is_empty() {
+        return explicit_out.clone()
+    }
+    let stem = stem_without_ext(input)
+    "${stem}${suffix}.mp4"
+}
+
+priv fn cstr_from_buf(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n = n + 1u64
+    }
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn fmt_f64_2(v: f64) -> str {
+    if v < 0.0 {
+        return "0.00"
+    }
+    let scaled = (v * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100i64
+    let frac = scaled % 100i64
+    let f_s = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${f_s}"
+}
+
+pub fn fmt_f64_4(v: f64) -> str {
+    if v < 0.0 {
+        return "0.0000"
+    }
+    let scaled = (v * 10000.0 + 0.5).to_i64()
+    let whole = scaled / 10000i64
+    let frac = scaled % 10000i64
+    let f_s = if frac < 10i64 {
+        "000${frac}"
+    } else if frac < 100i64 {
+        "00${frac}"
+    } else if frac < 1000i64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${f_s}"
+}
+
+pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
+    let inputs: Vec<str> = []
+    let out_path = ""
+    let suffix = ""
+    let preset = Preset.Iphone
+    let codec_override: Option<CodecChoice> = .None
+    let force = false
+    let in_place = false
+    let check_only = false
+    let metrics = false
+    let json = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return CliParseResult.Help
+        } else if a == "--preset" {
+            if i + 1u64 >= args.len() {
+                return CliParseResult.Err("--preset requires a value")
+            }
+            i = i + 1u64
+            let .Some(p) = parse_preset(args[i]) else {
+                return CliParseResult.Err("unknown preset '${args[i]}' (expected: 2k, mac, 1080p, hd, iphone, mobile, crisp, 60fps, cell, ultra, auto)")
+            }
+            preset = p
+        } else if a == "--codec" {
+            if i + 1u64 >= args.len() {
+                return CliParseResult.Err("--codec requires a value (hevc, h264, hevc10)")
+            }
+            i = i + 1u64
+            let .Some(c) = parse_codec(args[i]) else {
+                return CliParseResult.Err("unknown codec '${args[i]}' (expected: hevc, h264, hevc10)")
+            }
+            codec_override = .Some(c)
+        } else if a == "--out" || a == "-o" {
+            if i + 1u64 >= args.len() {
+                return CliParseResult.Err("--out requires a path")
+            }
+            i = i + 1u64
+            out_path = args[i].clone()
+        } else if a == "--suffix" {
+            if i + 1u64 >= args.len() {
+                return CliParseResult.Err("--suffix requires a value")
+            }
+            i = i + 1u64
+            suffix = args[i].clone()
+        } else if a == "--force" || a == "-f" {
+            force = true
+        } else if a == "--in-place" {
+            in_place = true
+        } else if a == "--check" {
+            check_only = true
+        } else if a == "--metrics" {
+            metrics = true
+        } else if a == "--json" {
+            json = true
+        } else if a.starts_with("-") {
+            return CliParseResult.Err("unknown option: ${a}")
+        } else {
+            inputs.push(a.clone())
+        }
+        i = i + 1u64
+    }
+
+    if inputs.is_empty() {
+        return CliParseResult.Err("at least one video file or directory is required (try --help)")
+    }
+    if !out_path.is_empty() && (inputs.len() != 1u64 || in_place) {
+        return CliParseResult.Err("--out requires exactly one input file and cannot be used with --in-place")
+    }
+    if !out_path.is_empty() && preset == Preset.Auto {
+        return CliParseResult.Err("--out cannot be combined with --preset auto (produces both -2k.mp4 and -mobile.mp4)")
+    }
+    if suffix.is_empty() {
+        suffix = default_suffix_for(preset)
+    }
+
+    CliParseResult.Ok(CliOptions {
+        inputs,
+        out_path,
+        suffix,
+        preset,
+        codec_override,
+        force,
+        in_place,
+        check_only,
+        metrics,
+        json,
+    })
+}
+
+pub fn print_mobile_video_help() needs { std.sys.Stdio } {
+    println_out("Usage: mobile-video [OPTIONS] <VIDEO_OR_DIR>...")
+    println_out("       ffmpeg-blood transcode [OPTIONS] <VIDEO_OR_DIR>...")
+    println_out("")
+    println_out("Pure-Blood + Apple Silicon VideoToolbox hardware transcoder with Accelerate/vImage")
+    println_out("Lanczos-5 downscaling, exact BT.709 colorimetry, and instant-start moov@32B faststart.")
+    println_out("")
+    println_out("Presets (zero subprocesses, never upscales):")
+    println_out("  iphone, mobile  (DEFAULT) 1080p60 HEVC hvc1 ~2.2 Mbps (h264: 720p60 ~2.4 Mbps)")
+    println_out("  2k, mac                   2560x1440@60 HEVC hvc1 ~7.5 Mbps (h264: ~11 Mbps)")
+    println_out("  1080p, hd                 1080p60 HEVC hvc1 ~4.0 Mbps (h264: ~6.0 Mbps)")
+    println_out("  crisp                     1080p30 H.264 High ~2.2 Mbps")
+    println_out("  60fps                     1080p60 H.264 High ~3.8 Mbps")
+    println_out("  cell, ultra               720p30 HEVC hvc1 ~850 kbps")
+    println_out("  auto                      Generate both <stem>-2k.mp4 and <stem>-mobile.mp4")
+    println_out("")
+    println_out("Options:")
+    println_out("  --preset <name>   Encoding preset (default: iphone)")
+    println_out("  --codec <name>    Override codec: hevc, h264, hevc10")
+    println_out("  --out <path>      Explicit output path (single input file only)")
+    println_out("  --suffix <str>    Output filename suffix before .mp4")
+    println_out("  --force           Re-encode even if output already exists")
+    println_out("  --in-place        Atomically replace the input file")
+    println_out("  --check           Audit streaming readiness without encoding (exit 2 if heavy)")
+    println_out("  --metrics         Compute native PSNR & SSIM via VideoToolbox compare")
+    println_out("  --json            Print machine-readable JSON lines")
+    println_out("  -h, --help        Show this help")
+}
+
+priv fn should_skip_dir_video(name: str, suffix: str) -> bool {
+    let low = ffmpeg_blood.planner.to_ascii_lower(name)
+    if !is_video_filename(low) { return true }
+    if !suffix.is_empty() && low.ends_with("${ffmpeg_blood.planner.to_ascii_lower(suffix)}.mp4") {
+        return true
+    }
+    low.ends_with("-mobile.mp4") || low.ends_with("-2k.mp4")
+}
+
+priv fn collect_video_inputs(targets: Vec<str>, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in targets {
+        let dir_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(t)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if dir_opt is .Some(entries) {
+            for e in entries {
+                if !should_skip_dir_video(e.name, suffix) {
+                    out.push(std.path.join(t, e.name))
+                }
+            }
+        } else {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn probe_source_dims_fps(path: str) -> (u32, u32, f64, u64, f64, bool, str)
+    needs { std.sys.Fs, ffmpeg_blood.media_cli.MacMedia }
+{
+    let file_size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(path)
+    if inspected.0 is .Some(info) {
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let fps: f64 = 0.0
+        let dur_s: f64 = info.duration_us.to_f64() / 1000000.0
+        let has_audio = false
+        let vtag = ""
+        for st in info.streams {
+            if st.codec_type == "video" && w == 0u32 {
+                w = st.width.to_u32()
+                h = st.height.to_u32()
+                if st.fps_den > 0u64 && st.fps_num > 0u64 {
+                    fps = st.fps_num.to_f64() / st.fps_den.to_f64()
+                }
+                vtag = st.codec_tag_string.clone()
+                if dur_s <= 0.0 && st.duration_us > 0u64 {
+                    dur_s = st.duration_us.to_f64() / 1000000.0
+                }
+            } else if st.codec_type == "audio" {
+                has_audio = true
+            }
+        }
+        let sz = if info.size_bytes > 0u64 { info.size_bytes } else { file_size }
+        if w > 0u32 && h > 0u32 {
+            return (w, h, fps, sz, dur_s, has_audio, vtag)
+        }
+    }
+    if ffmpeg_blood.media_cli.probe_path_native(path) is .Some(m) {
+        let w = if m.width > 0i32 { m.width.to_u32() } else { 0u32 }
+        let h = if m.height > 0i32 { m.height.to_u32() } else { 0u32 }
+        return (w, h, 0.0, if m.size_bytes > 0u64 { m.size_bytes } else { file_size }, m.duration_s, m.has_audio, m.video_codec)
+    }
+    (0u32, 0u32, 0.0, file_size, 0.0, false, "")
+}
+
+priv fn inspect_output_details(path: str) -> (str, str, i64, bool, u64) needs { std.sys.Fs } {
+    let (moov_opt, mdat_opt) = ffmpeg_blood.mp4_faststart.inspect_moov_mdat(path)
+    let moov_off: i64 = match moov_opt {
+        .Some(m) => m.to_i64(),
+        .None => -1i64,
+    }
+    let faststart = match (moov_opt, mdat_opt) {
+        (.Some(moov), .Some(mdat)) => moov < mdat,
+        _ => false,
+    }
+    let out_bytes = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let tag = ""
+    let primaries = ""
+    let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(path)
+    if inspected.0 is .Some(info) {
+        for st in info.streams {
+            if st.codec_type == "video" && tag.is_empty() {
+                tag = st.codec_tag_string.clone()
+                if st.video_config is .Some(vc) {
+                    primaries = vc.color_primaries.clone()
+                }
+            }
+        }
+    }
+    (tag, primaries, moov_off, faststart, out_bytes)
+}
+
+priv fn empty_outcome(input: str, output: str, spec: PresetSpec, err: str) -> TranscodeOutcome {
+    TranscodeOutcome {
+        ok: false,
+        skipped: false,
+        input: input.clone(),
+        output: output.clone(),
+        preset_name: preset_name(spec.preset),
+        codec_name: codec_name(spec.codec),
+        codec_tag: "",
+        color_primaries: "",
+        src_w: 0u32,
+        src_h: 0u32,
+        out_w: 0u32,
+        out_h: 0u32,
+        out_fps: 0.0,
+        out_frames: 0i32,
+        duration_s: 0.0,
+        src_bytes: 0u64,
+        out_bytes: 0u64,
+        out_bitrate_kbps: 0u64,
+        moov_offset: -1i64,
+        faststart: false,
+        has_audio: false,
+        elapsed_ms: 0.0,
+        psnr_avg: 0.0,
+        ssim_all: 0.0,
+        has_metrics: false,
+        metrics_note: "",
+        quality_warn: "",
+        error: err.clone(),
+    }
+}
+
+/// Core zero-subprocess transcode pipeline:
+///   AVAssetReader (HW decode) -> vImage Lanczos-5 -> VTCompressionSession (BT.709, B-frames)
+///   -> pure-Blood `mp4_faststart` (guarantees `moov@32B`).
+pub fn transcode_single(
+    input_path: str,
+    output_path: str,
+    spec: PresetSpec,
+    force: bool,
+    compute_metrics: bool,
+    audio_enabled: bool,
+) -> TranscodeOutcome
+    needs { std.sys.Fs, std.sys.Clock, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode }
+{
+    if ffmpeg_blood.media_cli.MacMedia.available() == 0i32 {
+        return empty_outcome(input_path, output_path, spec, "AVFoundation/VideoToolbox transcoder unavailable on this platform")
+    }
+    let same_path = input_path == output_path
+    if !force && !same_path {
+        let dst_exists = try { std.sys.Fs.exists(output_path)? } catch { std.sys.IoError { .. } => false }
+        if dst_exists {
+            let (tag, primaries, moov_off, faststart, out_bytes) = inspect_output_details(output_path)
+            let (sw, sh, sfps, sbytes, sdur, _, _) = probe_source_dims_fps(input_path)
+            let kbps: u64 = if sdur > 0.0 { ((out_bytes.to_f64() * 8.0) / sdur / 1000.0).to_u64() } else { 0u64 }
+            let o = empty_outcome(input_path, output_path, spec, "")
+            o.ok = true
+            o.skipped = true
+            o.codec_tag = tag
+            o.color_primaries = primaries
+            o.moov_offset = moov_off
+            o.faststart = faststart
+            o.src_w = sw
+            o.src_h = sh
+            o.out_w = sw
+            o.out_h = sh
+            o.out_fps = sfps
+            o.duration_s = sdur
+            o.src_bytes = sbytes
+            o.out_bytes = out_bytes
+            o.out_bitrate_kbps = kbps
+            return o
+        }
+    }
+
+    let (src_w, src_h, src_fps, src_bytes, _src_dur, _src_has_audio, _src_tag) = probe_source_dims_fps(input_path)
+    let (req_w, req_h) = if src_w > 0u32 && src_h > 0u32 {
+        fit_even_dimensions(src_w, src_h, spec.max_long, spec.max_short)
+    } else {
+        (0u32, 0u32)
+    }
+    let req_fps = target_fps_for(src_fps, spec.max_fps)
+
+    let t0 = std.sys.Clock.now()
+    let raw_tmp = "${output_path}.vt.tmp.mp4"
+    let fast_tmp = "${output_path}.fast.tmp.mp4"
+    let _ = ffmpeg_blood.mp4_faststart.remove_quiet(raw_tmp)
+    let _ = ffmpeg_blood.mp4_faststart.remove_quiet(fast_tmp)
+
+    let out_w_i: i32 = 0i32
+    let out_h_i: i32 = 0i32
+    let out_fps: f64 = 0.0
+    let out_frames: i32 = 0i32
+    let out_dur_s: f64 = 0.0
+    let out_has_audio_i: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+
+    let rc = ffmpeg_blood.media_cli.MacMedia.transcode(
+        input_path,
+        raw_tmp,
+        req_w.to_i32(),
+        req_h.to_i32(),
+        req_fps,
+        codec_id(spec.codec),
+        spec.avg_bitrate_bps,
+        spec.max_bitrate_bps,
+        spec.quality,
+        spec.gop_seconds,
+        if audio_enabled { spec.audio_bitrate_bps } else { 0i32 },
+        mut out_w_i,
+        mut out_h_i,
+        mut out_fps,
+        mut out_frames,
+        mut out_dur_s,
+        mut out_has_audio_i,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+
+    if rc != 0i32 {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(raw_tmp)
+        let err_s = cstr_from_buf(err_buf.view_of())
+        return empty_outcome(input_path, output_path, spec, if err_s.is_empty() { "native transcode failed (${rc})" } else { err_s })
+    }
+
+    // Guarantee instant-start `moov@32B` via pure-Blood `mp4_faststart`.
+    let fs_ok = ffmpeg_blood.mp4_faststart.run_faststart_remux(raw_tmp, fast_tmp, true)
+    let _ = ffmpeg_blood.mp4_faststart.remove_quiet(raw_tmp)
+    if !fs_ok {
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(fast_tmp)
+        return empty_outcome(input_path, output_path, spec, "pure-Blood mp4_faststart relocation failed")
+    }
+
+    // Finalize atomically into `output_path` (safe for `--in-place` too!).
+    let finalized = ffmpeg_blood.mp4_faststart.run_faststart_remux(fast_tmp, output_path, true)
+    let _ = ffmpeg_blood.mp4_faststart.remove_quiet(fast_tmp)
+    if !finalized {
+        return empty_outcome(input_path, output_path, spec, "failed to finalize output mp4")
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    let (tag, primaries, moov_off, faststart, out_bytes) = inspect_output_details(output_path)
+    let out_w = if out_w_i > 0i32 { out_w_i.to_u32() } else { req_w }
+    let out_h = if out_h_i > 0i32 { out_h_i.to_u32() } else { req_h }
+    let kbps: u64 = if out_dur_s > 0.0 {
+        ((out_bytes.to_f64() * 8.0) / out_dur_s / 1000.0).to_u64()
+    } else {
+        0u64
+    }
+
+    let has_metrics = false
+    let psnr_avg: f64 = 0.0
+    let ssim_all: f64 = 0.0
+    let metrics_note = ""
+    if compute_metrics && !same_path {
+        if out_w == src_w && out_h == src_h {
+            if ffmpeg_blood.video_metrics.compare_mp4_videos(input_path, output_path, true, false) is .Some(rep) {
+                has_metrics = true
+                psnr_avg = rep.psnr_avg
+                ssim_all = rep.ssim_all
+            } else {
+                metrics_note = "vt_compare_unavailable"
+            }
+        } else {
+            metrics_note = "rescaled_${src_w}x${src_h}_to_${out_w}x${out_h}"
+        }
+    }
+
+    let quality_warn = ""
+    if src_bytes > 0u64 && out_bytes > src_bytes && out_w <= src_w && out_h <= src_h {
+        quality_warn = "output_larger_than_source"
+    }
+
+    TranscodeOutcome {
+        ok: true,
+        skipped: false,
+        input: input_path.clone(),
+        output: output_path.clone(),
+        preset_name: preset_name(spec.preset),
+        codec_name: codec_name(spec.codec),
+        codec_tag: tag,
+        color_primaries: primaries,
+        src_w,
+        src_h,
+        out_w,
+        out_h,
+        out_fps,
+        out_frames,
+        duration_s: out_dur_s,
+        src_bytes,
+        out_bytes,
+        out_bitrate_kbps: kbps,
+        moov_offset: moov_off,
+        faststart,
+        has_audio: out_has_audio_i != 0i32,
+        elapsed_ms,
+        psnr_avg,
+        ssim_all,
+        has_metrics,
+        metrics_note,
+        quality_warn,
+        error: "",
+    }
+}
+
+pub fn format_outcome_json(o: TranscodeOutcome) -> str {
+    let metrics_part = if o.has_metrics {
+        ",\"psnr_db\":${fmt_f64_2(o.psnr_avg)},\"ssim\":${fmt_f64_4(o.ssim_all)}"
+    } else if !o.metrics_note.is_empty() {
+        ",\"metrics_note\":${std.json.encode(o.metrics_note)}"
+    } else {
+        ""
+    }
+    let warn_part = if !o.quality_warn.is_empty() {
+        ",\"warning\":${std.json.encode(o.quality_warn)}"
+    } else {
+        ""
+    }
+    let err_part = if !o.error.is_empty() {
+        ",\"error\":${std.json.encode(o.error)}"
+    } else {
+        ""
+    }
+    "{\"ok\":${o.ok},\"skipped\":${o.skipped},\"input\":${std.json.encode(o.input)},\"output\":${std.json.encode(o.output)},\"preset\":${std.json.encode(o.preset_name)},\"codec\":${std.json.encode(o.codec_name)},\"codec_tag\":${std.json.encode(o.codec_tag)},\"color_primaries\":${std.json.encode(o.color_primaries)},\"src_res\":\"${o.src_w}x${o.src_h}\",\"out_res\":\"${o.out_w}x${o.out_h}\",\"fps\":${fmt_f64_2(o.out_fps)},\"frames\":${o.out_frames},\"duration_s\":${fmt_f64_2(o.duration_s)},\"src_bytes\":${o.src_bytes},\"out_bytes\":${o.out_bytes},\"bitrate_kbps\":${o.out_bitrate_kbps},\"moov_offset\":${o.moov_offset},\"faststart\":${o.faststart},\"has_audio\":${o.has_audio},\"elapsed_ms\":${fmt_f64_2(o.elapsed_ms)}${metrics_part}${warn_part}${err_part}}"
+}
+
+pub fn format_outcome_text(o: TranscodeOutcome) -> str {
+    if !o.ok {
+        return "ERROR ${o.input}: ${o.error}"
+    }
+    if o.skipped {
+        return "SKIP ${o.output} (exists; ${o.out_bytes}B, moov@${o.moov_offset}B, pass --force to re-encode)"
+    }
+    let metric_s = if o.has_metrics {
+        " psnr=${fmt_f64_2(o.psnr_avg)}dB ssim=${fmt_f64_4(o.ssim_all)}"
+    } else if !o.metrics_note.is_empty() {
+        " metrics=${o.metrics_note}"
+    } else {
+        ""
+    }
+    let warn_s = if !o.quality_warn.is_empty() { " WARN=${o.quality_warn}" } else { "" }
+    let tag_s = if o.codec_tag.is_empty() { o.codec_name } else { o.codec_tag }
+    let col_s = if o.color_primaries.is_empty() { "" } else { " ${o.color_primaries}" }
+    "OK ${o.output} [${o.preset_name}/${tag_s}] ${o.out_w}x${o.out_h}@${fmt_f64_2(o.out_fps)}fps ${o.out_bitrate_kbps}kbps ${o.out_bytes}B moov@${o.moov_offset}B${col_s} ${fmt_f64_2(o.elapsed_ms)}ms${metric_s}${warn_s}"
+}
+
+priv fn audit_one(path: str, spec: PresetSpec, json: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, ffmpeg_blood.media_cli.MacMedia }
+{
+    let (w, h, fps, bytes, dur_s, _has_audio, _tag) = probe_source_dims_fps(path)
+    let (tag, primaries, moov_off, faststart, _) = inspect_output_details(path)
+    let kbps: u64 = if dur_s > 0.0 { ((bytes.to_f64() * 8.0) / dur_s / 1000.0).to_u64() } else { 0u64 }
+    let max_kbps = (spec.max_bitrate_bps.to_u64() / 1000u64) + 500u64
+    let ready = faststart && kbps <= max_kbps && w <= spec.max_long && h <= spec.max_long
+    let reason = if !faststart {
+        "moov_not_faststart"
+    } else if kbps > max_kbps {
+        "bitrate_heavy_${kbps}kbps"
+    } else if w > spec.max_long || h > spec.max_long {
+        "resolution_heavy_${w}x${h}"
+    } else {
+        "ready"
+    }
+    if json {
+        println_out("{\"path\":${std.json.encode(path)},\"ready\":${ready},\"reason\":${std.json.encode(reason)},\"codec_tag\":${std.json.encode(tag)},\"color_primaries\":${std.json.encode(primaries)},\"res\":\"${w}x${h}\",\"fps\":${fmt_f64_2(fps)},\"bytes\":${bytes},\"bitrate_kbps\":${kbps},\"moov_offset\":${moov_off},\"faststart\":${faststart}}")
+    } else {
+        let status = if ready { "READY" } else { "HEAVY" }
+        println_out("${status} ${path} ${w}x${h}@${fmt_f64_2(fps)}fps ${kbps}kbps ${tag} moov@${moov_off}B (${reason})")
+    }
+    ready
+}
+
+pub fn run_mobile_video_cli(args: Vec<str>) -> i32
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode }
+{
+    let opts = match parse_mobile_video_args(args) {
+        CliParseResult.Help => {
+            print_mobile_video_help()
+            return 0i32
+        }
+        CliParseResult.Err(msg) => {
+            std.sys.Stdio.eprintln("mobile-video: ${msg}")
+            return 1i32
+        }
+        CliParseResult.Ok(o) => o,
+    }
+
+    let files = collect_video_inputs(opts.inputs, opts.suffix)
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("mobile-video: no video files found")
+        return 1i32
+    }
+
+    if opts.check_only {
+        let spec = resolve_spec(opts.preset, opts.codec_override)
+        let all_ready = true
+        for f in files {
+            if !audit_one(f, spec, opts.json) {
+                all_ready = false
+            }
+        }
+        return if all_ready { 0i32 } else { 2i32 }
+    }
+
+    let any_failed = false
+    for f in files {
+        if opts.preset == Preset.Auto {
+            let spec_2k = resolve_spec(Preset.TwoK, opts.codec_override)
+            let out_2k = output_path_for(f, "-2k", "", false)
+            let o1 = transcode_single(f, out_2k, spec_2k, opts.force, opts.metrics, true)
+            if opts.json { println_out(format_outcome_json(o1)) } else { println_out(format_outcome_text(o1)) }
+            if !o1.ok { any_failed = true }
+
+            let spec_m = resolve_spec(Preset.Iphone, opts.codec_override)
+            let out_m = output_path_for(f, "-mobile", "", false)
+            let o2 = transcode_single(f, out_m, spec_m, opts.force, opts.metrics, true)
+            if opts.json { println_out(format_outcome_json(o2)) } else { println_out(format_outcome_text(o2)) }
+            if !o2.ok { any_failed = true }
+        } else {
+            let spec = resolve_spec(opts.preset, opts.codec_override)
+            let out_p = output_path_for(f, opts.suffix, opts.out_path, opts.in_place)
+            let o = transcode_single(f, out_p, spec, opts.force, opts.metrics, true)
+            if opts.json { println_out(format_outcome_json(o)) } else { println_out(format_outcome_text(o)) }
+            if !o.ok { any_failed = true }
+        }
+    }
+
+    if any_failed { 1i32 } else { 0i32 }
+}
+
+/// Execute a planner-detected zero-subprocess native transcode invocation.
+pub fn run_planner_transcode(op: ffmpeg_blood.planner.NativeTranscode) -> bool
+    needs { std.sys.Fs, std.sys.Clock, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode }
+{
+    let codec = if op.is_hevc {
+        if op.is_10bit { CodecChoice.Hevc10 } else { CodecChoice.Hevc }
+    } else {
+        CodecChoice.H264
+    }
+    let avg_bps: i32 = if op.bitrate_bps > 0i32 {
+        op.bitrate_bps
+    } else if op.is_hevc {
+        3200000i32
+    } else {
+        4800000i32
+    }
+    let max_bps: i32 = if op.maxrate_bps > avg_bps {
+        op.maxrate_bps
+    } else {
+        (avg_bps.to_f64() * 1.5).to_i32()
+    }
+    let raw_w: u32 = if op.max_w > 0u32 { op.max_w } else { 4096u32 }
+    let raw_h: u32 = if op.max_h > 0u32 { op.max_h } else { 4096u32 }
+    let max_long: u32 = if raw_w >= raw_h { raw_w } else { raw_h }
+    let max_short: u32 = if raw_w >= raw_h { raw_h } else { raw_w }
+    let spec = PresetSpec {
+        preset: Preset.Hd1080p,
+        codec,
+        max_long,
+        max_short,
+        max_fps: if op.max_fps > 0u32 { op.max_fps } else { 240u32 },
+        avg_bitrate_bps: avg_bps,
+        max_bitrate_bps: max_bps,
+        quality: op.quality,
+        gop_seconds: 2i32,
+        audio_bitrate_bps: if op.drop_audio { 0i32 } else { 128000i32 },
+    }
+    let o = transcode_single(op.input, op.output, spec, op.overwrite, false, !op.drop_audio)
+    o.ok
+}

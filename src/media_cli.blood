@@ -65,6 +65,26 @@ pub shareable extern service MacMedia {
         mut out_duration_s: f64,
         mut out_err: [u8],
     ) -> i32 = "fb_media_stitch_mp4";
+    fn transcode(
+        in_path: [u8],
+        out_path: [u8],
+        req_w: i32,
+        req_h: i32,
+        req_fps: f64,
+        codec_id: i32,
+        avg_bitrate_bps: i32,
+        max_bitrate_bps: i32,
+        quality_f: f64,
+        gop_seconds: i32,
+        audio_bitrate_bps: i32,
+        mut out_w: i32,
+        mut out_h: i32,
+        mut out_fps: f64,
+        mut out_frames: i32,
+        mut out_duration_s: f64,
+        mut out_has_audio: i32,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_transcode";
 }
 
 pub struct MediaProbeResult {
@@ -938,6 +958,7 @@ pub fn print_native_help() needs { std.sys.Stdio } {
     println_out("  ffmpeg-blood audio <video> -o <out.wav> [--rate 16000] [--channels 1] [--max-sec 90]")
     println_out("  ffmpeg-blood convert <in_image> -o <out.jpg> [--max-dim 1280] [--quality 85]")
     println_out("  ffmpeg-blood stitch <dir_or_glob> -o <out.mp4> [--fps 1] [--hold-sec 1.5] [--width 1280] [--height 960]")
+    println_out("  ffmpeg-blood transcode | mobile-video [OPTIONS] <VIDEO_OR_DIR>...")
     println_out("  ffmpeg-blood gap-report | fallback-stats [--json] [--clear] | gaps")
     println_out("  ffmpeg-blood --compare | --diff | --framehash | --probe ...")
     println_out("  ffmpeg-blood --version | --help | --ffmpeg-blood-info")

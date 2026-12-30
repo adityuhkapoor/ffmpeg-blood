@@ -432,6 +432,21 @@ pub enum MetricOp {
     },
 }
 
+pub struct NativeTranscode {
+    pub input: str,
+    pub output: str,
+    pub max_w: u32,
+    pub max_h: u32,
+    pub max_fps: u32,
+    pub is_hevc: bool,
+    pub is_10bit: bool,
+    pub bitrate_bps: i32,
+    pub maxrate_bps: i32,
+    pub quality: f64,
+    pub drop_audio: bool,
+    pub overwrite: bool,
+}
+
 pub struct Plan {
     pub args: Vec<str>,
     pub rewritten: bool,
@@ -447,6 +462,7 @@ pub struct Plan {
     pub image_op: Option<ImageOp>,
     pub video_frame_op: Option<ffmpeg_blood.video_frames.VideoFrameOp>,
     pub metric_op: Option<MetricOp>,
+    pub native_transcode: Option<NativeTranscode>,
     pub fallback_reason: str,
 }
 
@@ -1723,6 +1739,243 @@ priv fn is_high_bitdepth_pix_fmt(pf: str) -> bool {
         || l.contains("f16")
 }
 
+priv fn parse_bitrate_bps(s: str) -> i32 {
+    let low = to_ascii_lower(s.trim())
+    if low.is_empty() { return 0i32 }
+    let mult: f64 = 1.0
+    let body = low.clone()
+    if low.ends_with("k") {
+        mult = 1000.0
+        body = low[0u64..(low.len() - 1u64)].clone()
+    } else if low.ends_with("m") {
+        mult = 1000000.0
+        body = low[0u64..(low.len() - 1u64)].clone()
+    } else if low.ends_with("kbps") {
+        mult = 1000.0
+        body = low[0u64..(low.len() - 4u64)].clone()
+    } else if low.ends_with("mbps") {
+        mult = 1000000.0
+        body = low[0u64..(low.len() - 4u64)].clone()
+    }
+    let val = try { std.num.parse_f64(body)? } catch { std.Malformed { .. } => return 0i32 }
+    if val <= 0.0 { return 0i32 }
+    (val * mult + 0.5).to_i32()
+}
+
+priv fn parse_simple_scale_wh(spec: str) -> Option<(u32, u32)> {
+    // Matches `W:H`, `W:-2`, `-2:H`, or `min(W,iw):-2` with optional `:flags=...`.
+    let parts = spec.split(":")
+    let p_vec: Vec<str> = []
+    for p in parts { p_vec.push(p.trim().clone()) }
+    if p_vec.len() < 2u64 { return .None }
+    let pw = p_vec[0u64]
+    let ph = p_vec[1u64]
+    let pi: u64 = 2u64
+    while pi < p_vec.len() {
+        let opt = to_ascii_lower(p_vec[pi])
+        if !opt.starts_with("flags=") && !opt.is_empty() {
+            return .None
+        }
+        pi = pi + 1u64
+    }
+    let w_val: u32 = 0u32
+    let h_val: u32 = 0u32
+    if pw == "-2" || pw == "-1" {
+        w_val = 4096u32
+    } else if pw.starts_with("'min(") || pw.starts_with("min(") {
+        let start: u64 = if pw.starts_with("'min(") { 5u64 } else { 4u64 }
+        let end = start
+        while end < pw.len() && pw.byte(end) >= 48u8 && pw.byte(end) <= 57u8 { end = end + 1u64 }
+        if end == start { return .None }
+        w_val = try { std.num.parse_u64(pw[start..end])?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    } else {
+        w_val = try { std.num.parse_u64(pw)?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    }
+    if ph == "-2" || ph == "-1" {
+        h_val = 4096u32
+    } else if ph.starts_with("'min(") || ph.starts_with("min(") {
+        let start: u64 = if ph.starts_with("'min(") { 5u64 } else { 4u64 }
+        let end = start
+        while end < ph.len() && ph.byte(end) >= 48u8 && ph.byte(end) <= 57u8 { end = end + 1u64 }
+        if end == start { return .None }
+        h_val = try { std.num.parse_u64(ph[start..end])?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    } else {
+        h_val = try { std.num.parse_u64(ph)?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    }
+    if w_val < 16u32 || h_val < 16u32 { return .None }
+    let mx = if w_val >= h_val { w_val } else { h_val }
+    let mn = if w_val >= h_val { h_val } else { w_val }
+    .Some((mx, mn))
+}
+
+priv fn parse_native_transcode_vf(vf: str) -> Option<(u32, u32, u32)> {
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    let max_fps: u32 = 0u32
+    for seg_raw in vf.split(",") {
+        let seg = seg_raw.trim()
+        if seg.is_empty() { continue }
+        let low = to_ascii_lower(seg)
+        if low.starts_with("scale=") {
+            let .Some((w, h)) = parse_simple_scale_wh(seg[6u64..seg.len()]) else { return .None }
+            max_w = w
+            max_h = h
+        } else if low.starts_with("fps=") {
+            let val = try { std.num.parse_f64(seg[4u64..seg.len()].trim())? } catch { std.Malformed { .. } => return .None }
+            if val <= 0.0 || val > 240.0 { return .None }
+            max_fps = (val + 0.5).to_u32()
+        } else {
+            return .None
+        }
+    }
+    .Some((max_w, max_h, max_fps))
+}
+
+/// Detect clean single-input MP4/MOV transcodes (optional simple scale/fps + H.264/HEVC)
+/// that can execute directly via `fb_media_transcode` + pure-Blood `mp4_faststart`
+/// with zero `ffmpeg` subprocess spawn.
+pub fn detect_native_transcode(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Option<NativeTranscode> {
+    if backend != ffmpeg_blood.sys_native.Backend.VideoToolbox {
+        return .None
+    }
+    let input = ""
+    let output = ""
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    let max_fps: u32 = 0u32
+    let is_hevc = false
+    let has_vcodec = false
+    let is_10bit = false
+    let bitrate_bps: i32 = 0i32
+    let maxrate_bps: i32 = 0i32
+    let quality: f64 = 0.70
+    let drop_audio = false
+    let overwrite = false
+
+    let i: u64 = 0u64
+    while i < orig.len() {
+        let a = orig[i]
+        if a == "-y" {
+            overwrite = true
+            i = i + 1u64
+        } else if a == "-n" {
+            return .None
+        } else if a == "-nostdin" || a == "-hide_banner" || a == "-stats" || a == "-nostats" {
+            i = i + 1u64
+        } else if (a == "-loglevel" || a == "-v") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-i" && i + 1u64 < orig.len() {
+            if !input.is_empty() { return .None }
+            input = orig[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "-an" {
+            drop_audio = true
+            i = i + 1u64
+        } else if (a == "-c:v" || a == "-vcodec" || a == "-codec:v") && i + 1u64 < orig.len() {
+            let vc = to_ascii_lower(orig[i + 1u64])
+            if vc == "libx264" || vc == "h264" || vc == "h264_videotoolbox" {
+                has_vcodec = true
+                is_hevc = false
+            } else if vc == "libx265" || vc == "hevc" || vc == "h265" || vc == "hevc_videotoolbox" {
+                has_vcodec = true
+                is_hevc = true
+            } else {
+                return .None
+            }
+            i = i + 2u64
+        } else if (a == "-c:a" || a == "-acodec" || a == "-codec:a") && i + 1u64 < orig.len() {
+            let ac = to_ascii_lower(orig[i + 1u64])
+            if ac != "aac" && ac != "aac_at" && ac != "copy" {
+                return .None
+            }
+            i = i + 2u64
+        } else if (a == "-b:a" || a == "-ab") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if (a == "-b:v" || a == "-vb") && i + 1u64 < orig.len() {
+            bitrate_bps = parse_bitrate_bps(orig[i + 1u64])
+            if bitrate_bps <= 0i32 { return .None }
+            i = i + 2u64
+        } else if a == "-maxrate" && i + 1u64 < orig.len() {
+            maxrate_bps = parse_bitrate_bps(orig[i + 1u64])
+            i = i + 2u64
+        } else if a == "-bufsize" && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a == "-crf" && i + 1u64 < orig.len() {
+            let crf = try { std.num.parse_f64(orig[i + 1u64])? } catch { std.Malformed { .. } => return .None }
+            if crf <= 0.0 { return .None } // lossless crf 0 -> ffmpeg
+            let q = 1.0 - (crf / 51.0)
+            quality = if q < 0.35 { 0.35 } else if q > 0.90 { 0.90 } else { q }
+            i = i + 2u64
+        } else if a == "-pix_fmt" && i + 1u64 < orig.len() {
+            let pf = to_ascii_lower(orig[i + 1u64])
+            if pf == "yuv420p" || pf == "nv12" {
+                is_10bit = false
+            } else if pf == "yuv420p10le" || pf == "p010le" {
+                is_10bit = true
+            } else {
+                return .None
+            }
+            i = i + 2u64
+        } else if (a == "-vf" || a == "-filter:v") && i + 1u64 < orig.len() {
+            let .Some((w, h, f)) = parse_native_transcode_vf(orig[i + 1u64]) else { return .None }
+            max_w = w
+            max_h = h
+            max_fps = f
+            i = i + 2u64
+        } else if a == "-r" && i + 1u64 < orig.len() {
+            let val = try { std.num.parse_f64(orig[i + 1u64])? } catch { std.Malformed { .. } => return .None }
+            if val <= 0.0 || val > 240.0 { return .None }
+            max_fps = (val + 0.5).to_u32()
+            i = i + 2u64
+        } else if a == "-movflags" && i + 1u64 < orig.len() {
+            if to_ascii_lower(orig[i + 1u64]) != "+faststart" { return .None }
+            i = i + 2u64
+        } else if (a == "-tag:v" || a == "-vtag") && i + 1u64 < orig.len() {
+            let tg = to_ascii_lower(orig[i + 1u64])
+            if tg != "hvc1" && tg != "avc1" { return .None }
+            i = i + 2u64
+        } else if (a == "-preset" || a == "-profile:v" || a == "-colorspace" || a == "-color_primaries" || a == "-color_trc" || a == "-hwaccel") && i + 1u64 < orig.len() {
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if !output.is_empty() { return .None }
+            output = a.clone()
+            i = i + 1u64
+        }
+    }
+
+    if !has_vcodec || input.is_empty() || output.is_empty() {
+        return .None
+    }
+    if is_10bit && !is_hevc {
+        return .None
+    }
+    if input.contains("://") || input == "-" || input.starts_with("pipe:") || output == "-" || output.starts_with("pipe:") {
+        return .None
+    }
+    if !is_mp4_like_path(input) || !is_mp4_like_path(output) {
+        return .None
+    }
+    if input == output {
+        return .None
+    }
+    .Some(NativeTranscode {
+        input,
+        output,
+        max_w,
+        max_h,
+        max_fps,
+        is_hevc,
+        is_10bit,
+        bitrate_bps,
+        maxrate_bps,
+        quality,
+        drop_audio,
+        overwrite,
+    })
+}
+
 pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> Plan {
     let streaming = false
     for a in orig {
@@ -1739,6 +1992,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
     let image_op = detect_image_op(orig)
     let video_frame_op = detect_video_frame_op(orig)
     let metric_op = detect_metric_op(orig)
+    let native_transcode = detect_native_transcode(orig, backend)
 
     let input_entries: Vec<InputEntry> = []
     let has_input_threads = false
@@ -1972,6 +2226,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
             image_op,
             video_frame_op,
             metric_op,
+            native_transcode,
             fallback_reason: "",
         }
     }
@@ -2315,6 +2570,7 @@ pub fn build_plan(orig: Vec<str>, backend: ffmpeg_blood.sys_native.Backend) -> P
         image_op,
         video_frame_op,
         metric_op,
+        native_transcode,
         fallback_reason,
     }
 }

@@ -13,7 +13,7 @@ Package {
         macos: Link {
             lib_dirs: [".build/lib"]
             libs: ["ffmpeg_blood_macos"]
-            frameworks: ["VideoToolbox", "AVFoundation", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Foundation", "CoreFoundation"]
+            frameworks: ["Accelerate", "VideoToolbox", "AVFoundation", "CoreMedia", "CoreVideo", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Foundation", "CoreFoundation"]
         }
     }
 }
