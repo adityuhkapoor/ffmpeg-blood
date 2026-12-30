@@ -3451,3 +3451,225 @@ test "media_cli frame timestamps, glob matcher, ffprobe json, and shim parsers" 
         "-i", "in.mp4", "-frames:v", "1", "-vf", "eq=contrast=1.5", "out.jpg",
     ]).is_none()
 }
+
+test "transcode_native preset and codec parsing covers all aliases" {
+    assert ffmpeg_blood.transcode_native.parse_preset("2k") == .Some(ffmpeg_blood.transcode_native.Preset.TwoK)
+    assert ffmpeg_blood.transcode_native.parse_preset("mac") == .Some(ffmpeg_blood.transcode_native.Preset.TwoK)
+    assert ffmpeg_blood.transcode_native.parse_preset("1080p") == .Some(ffmpeg_blood.transcode_native.Preset.Hd1080p)
+    assert ffmpeg_blood.transcode_native.parse_preset("hd") == .Some(ffmpeg_blood.transcode_native.Preset.Hd1080p)
+    assert ffmpeg_blood.transcode_native.parse_preset("iphone") == .Some(ffmpeg_blood.transcode_native.Preset.Iphone)
+    assert ffmpeg_blood.transcode_native.parse_preset("mobile") == .Some(ffmpeg_blood.transcode_native.Preset.Iphone)
+    assert ffmpeg_blood.transcode_native.parse_preset("crisp") == .Some(ffmpeg_blood.transcode_native.Preset.Crisp)
+    assert ffmpeg_blood.transcode_native.parse_preset("60fps") == .Some(ffmpeg_blood.transcode_native.Preset.Fps60)
+    assert ffmpeg_blood.transcode_native.parse_preset("cell") == .Some(ffmpeg_blood.transcode_native.Preset.Cell)
+    assert ffmpeg_blood.transcode_native.parse_preset("ultra") == .Some(ffmpeg_blood.transcode_native.Preset.Cell)
+    assert ffmpeg_blood.transcode_native.parse_preset("auto") == .Some(ffmpeg_blood.transcode_native.Preset.Auto)
+    assert ffmpeg_blood.transcode_native.parse_preset("potato").is_none()
+
+    assert ffmpeg_blood.transcode_native.parse_codec("hevc") == .Some(ffmpeg_blood.transcode_native.CodecChoice.Hevc)
+    assert ffmpeg_blood.transcode_native.parse_codec("hvc1") == .Some(ffmpeg_blood.transcode_native.CodecChoice.Hevc)
+    assert ffmpeg_blood.transcode_native.parse_codec("h264") == .Some(ffmpeg_blood.transcode_native.CodecChoice.H264)
+    assert ffmpeg_blood.transcode_native.parse_codec("hevc10") == .Some(ffmpeg_blood.transcode_native.CodecChoice.Hevc10)
+    assert ffmpeg_blood.transcode_native.parse_codec("vp99").is_none()
+}
+
+test "transcode_native specs default to sharp 1080p60 HEVC and never 540p30 500k" {
+    let def_spec = ffmpeg_blood.transcode_native.resolve_spec(
+        ffmpeg_blood.transcode_native.Preset.Iphone, .None,
+    )
+    assert def_spec.codec == ffmpeg_blood.transcode_native.CodecChoice.Hevc
+    assert def_spec.max_long == 1920u32
+    assert def_spec.max_short == 1080u32
+    assert def_spec.max_fps == 60u32
+    assert def_spec.avg_bitrate_bps == 2200000i32
+    assert def_spec.max_bitrate_bps == 3600000i32
+
+    let ip_h264 = ffmpeg_blood.transcode_native.resolve_spec(
+        ffmpeg_blood.transcode_native.Preset.Iphone,
+        .Some(ffmpeg_blood.transcode_native.CodecChoice.H264),
+    )
+    assert ip_h264.max_long == 1280u32
+    assert ip_h264.max_short == 720u32
+    assert ip_h264.avg_bitrate_bps == 2400000i32
+
+    let mac_spec = ffmpeg_blood.transcode_native.resolve_spec(
+        ffmpeg_blood.transcode_native.Preset.TwoK, .None,
+    )
+    assert mac_spec.max_long == 2560u32
+    assert mac_spec.max_short == 1440u32
+    assert mac_spec.avg_bitrate_bps == 7500000i32
+
+    let mac_h264 = ffmpeg_blood.transcode_native.resolve_spec(
+        ffmpeg_blood.transcode_native.Preset.TwoK,
+        .Some(ffmpeg_blood.transcode_native.CodecChoice.H264),
+    )
+    assert mac_h264.avg_bitrate_bps == 11000000i32
+
+    let cell_spec = ffmpeg_blood.transcode_native.resolve_spec(
+        ffmpeg_blood.transcode_native.Preset.Cell, .None,
+    )
+    assert cell_spec.max_long == 1280u32
+    assert cell_spec.max_short == 720u32
+    assert cell_spec.max_fps == 30u32
+    assert cell_spec.avg_bitrate_bps == 850000i32
+}
+
+test "transcode_native fit_even_dimensions and fps capping never upscale" {
+    // 4K -> 1080p
+    assert ffmpeg_blood.transcode_native.fit_even_dimensions(3840u32, 2160u32, 1920u32, 1080u32) == (1920u32, 1080u32)
+    // Never upscale 720p -> 2K
+    assert ffmpeg_blood.transcode_native.fit_even_dimensions(1280u32, 720u32, 2560u32, 1440u32) == (1280u32, 720u32)
+    // Portrait orientation preserved
+    assert ffmpeg_blood.transcode_native.fit_even_dimensions(2160u32, 3840u32, 1920u32, 1080u32) == (1080u32, 1920u32)
+    // Odd dimensions forced even
+    let (ew, eh) = ffmpeg_blood.transcode_native.fit_even_dimensions(1281u32, 721u32, 1920u32, 1080u32)
+    assert (ew & 1u32) == 0u32
+    assert (eh & 1u32) == 0u32
+    assert ew == 1280u32
+    assert eh == 720u32
+    // FPS capping never upscales
+    assert ffmpeg_blood.transcode_native.target_fps_for(120.0, 60u32) == 60.0
+    assert ffmpeg_blood.transcode_native.target_fps_for(60.0, 30u32) == 30.0
+    assert ffmpeg_blood.transcode_native.target_fps_for(24.0, 60u32) == 24.0
+}
+
+test "transcode_native cli parser handles flags and rejects invalid combos" {
+    match ffmpeg_blood.transcode_native.parse_mobile_video_args(["--help"]) {
+        ffmpeg_blood.transcode_native.CliParseResult.Help => {}
+        _ => { assert false }
+    }
+    match ffmpeg_blood.transcode_native.parse_mobile_video_args([
+        "--preset", "2k", "--codec", "hevc10", "--metrics", "--json", "--force", "--out", "out.mp4", "in.mp4",
+    ]) {
+        ffmpeg_blood.transcode_native.CliParseResult.Ok(o) => {
+            assert o.preset == ffmpeg_blood.transcode_native.Preset.TwoK
+            assert o.codec_override == .Some(ffmpeg_blood.transcode_native.CodecChoice.Hevc10)
+            assert o.metrics
+            assert o.json
+            assert o.force
+            assert o.out_path == "out.mp4"
+            assert o.inputs.len() == 1u64
+        }
+        _ => { assert false }
+    }
+    match ffmpeg_blood.transcode_native.parse_mobile_video_args(["--preset", "auto", "--out", "x.mp4", "a.mp4"]) {
+        ffmpeg_blood.transcode_native.CliParseResult.Err(_) => {}
+        _ => { assert false }
+    }
+    match ffmpeg_blood.transcode_native.parse_mobile_video_args(["--in-place", "--out", "x.mp4", "a.mp4"]) {
+        ffmpeg_blood.transcode_native.CliParseResult.Err(_) => {}
+        _ => { assert false }
+    }
+    match ffmpeg_blood.transcode_native.parse_mobile_video_args(["--bogus", "a.mp4"]) {
+        ffmpeg_blood.transcode_native.CliParseResult.Err(_) => {}
+        _ => { assert false }
+    }
+}
+
+test "planner detect_native_transcode matches clean transcodes and guards complex flags" {
+    let vt = ffmpeg_blood.sys_native.Backend.VideoToolbox
+    let .Some(nt) = ffmpeg_blood.planner.detect_native_transcode(
+        ["-y", "-i", "in.mp4", "-vf", "scale=1280:720,fps=30", "-c:v", "libx265", "-b:v", "2.2M", "-movflags", "+faststart", "-tag:v", "hvc1", "-an", "out.mp4"],
+        vt,
+    ) else { assert false; return }
+    assert nt.input == "in.mp4"
+    assert nt.output == "out.mp4"
+    assert nt.max_w == 1280u32
+    assert nt.max_h == 720u32
+    assert nt.max_fps == 30u32
+    assert nt.is_hevc
+    assert nt.bitrate_bps == 2200000i32
+    assert nt.drop_audio
+    assert nt.overwrite
+
+    // Reject -n, lossless -crf 0, complex filters, software backend, pipes
+    assert ffmpeg_blood.planner.detect_native_transcode(
+        ["-n", "-i", "in.mp4", "-c:v", "libx264", "out.mp4"], vt,
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_native_transcode(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "-crf", "0", "out.mp4"], vt,
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_native_transcode(
+        ["-y", "-i", "in.mp4", "-vf", "eq=contrast=1.2", "-c:v", "libx264", "out.mp4"], vt,
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_native_transcode(
+        ["-y", "-i", "in.mp4", "-c:v", "libx264", "out.mp4"],
+        ffmpeg_blood.sys_native.Backend.Software,
+    ).is_none()
+    assert ffmpeg_blood.planner.detect_native_transcode(
+        ["-y", "-i", "pipe:0", "-c:v", "libx264", "out.mp4"], vt,
+    ).is_none()
+}
+
+test "transcode_native end-to-end VideoToolbox transcode faststart bt709 and metrics" {
+    provide { std.sys.Host, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode } {
+        if ffmpeg_blood.media_cli.MacMedia.available() == 0i32 {
+            return
+        }
+        let dir = "/tmp/fb_transcode_test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let png = "${dir}/frame.png"
+        let src = "${dir}/src.mp4"
+        let out_hevc = "${dir}/out_hevc.mp4"
+        let out_h264 = "${dir}/out_h264.mp4"
+
+        // Create a clean synthetic 320x180 RGB gradient PNG via pure-Blood image_sheet
+        let w: u32 = 320u32
+        let h: u32 = 180u32
+        let px: Vec<u8> = []
+        let yy: u32 = 0u32
+        while yy < h {
+            let xx: u32 = 0u32
+            while xx < w {
+                px.push(((xx * 255u32) / w).to_u8())
+                px.push(((yy * 255u32) / h).to_u8())
+                px.push((((xx ^ yy) * 17u32) & 255u32).to_u8())
+                px.push(255u8)
+                xx = xx + 1u32
+            }
+            yy = yy + 1u32
+        }
+        let img = ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: true, pixels: px }
+        assert ffmpeg_blood.image_sheet.write_image_file(png, img, true, .None)
+
+        let frames: i32 = 0i32
+        let dur_s: f64 = 0.0
+        let err_buf = std.bytes.Bytes.zeroed(256u64)
+        let rc = ffmpeg_blood.media_cli.MacMedia.stitch_mp4(
+            png, src, 30.0, 0.5, 320i32, 180i32, mut frames, mut dur_s, mut err_buf.slice_mut(0u64, 256u64),
+        )
+        assert rc == 0i32
+
+        let hevc_spec = ffmpeg_blood.transcode_native.resolve_spec(
+            ffmpeg_blood.transcode_native.Preset.Iphone, .None,
+        )
+        let o1 = ffmpeg_blood.transcode_native.transcode_single(src, out_hevc, hevc_spec, true, true, false)
+        assert o1.ok
+        assert o1.faststart
+        assert o1.moov_offset > 0i64 && o1.moov_offset <= 64i64
+        assert o1.out_w == 320u32
+        assert o1.out_h == 180u32
+        assert o1.codec_tag == "hvc1"
+        assert o1.color_primaries == "bt709"
+        assert o1.has_metrics
+        assert o1.ssim_all > 0.90
+        let j1 = ffmpeg_blood.transcode_native.format_outcome_json(o1)
+        assert j1.contains("\"codec_tag\":\"hvc1\"")
+        assert j1.contains("\"faststart\":true")
+        assert j1.contains("\"ssim\":")
+
+        let h264_spec = ffmpeg_blood.transcode_native.resolve_spec(
+            ffmpeg_blood.transcode_native.Preset.Crisp, .None,
+        )
+        let o2 = ffmpeg_blood.transcode_native.transcode_single(src, out_h264, h264_spec, true, false, false)
+        assert o2.ok
+        assert o2.faststart
+        assert o2.codec_tag == "avc1"
+        assert o2.color_primaries == "bt709"
+
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(png)
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(src)
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(out_hevc)
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(out_h264)
+    }
+}

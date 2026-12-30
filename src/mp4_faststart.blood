@@ -243,6 +243,34 @@ pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Return `(moov_offset, mdat_offset)` for an MP4/MOV file without reading `mdat`.
+pub fn inspect_moov_mdat(path: str) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(fd) = fd_opt else { return (.None, .None) }
+    let file_size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let boxes_opt: Option<Vec<TopBox>> = if file_size >= 8u64 { scan_top_boxes(fd, file_size) } else { .None }
+    let _ = close_fd_quiet(move fd)
+    let .Some(boxes) = boxes_opt else { return (.None, .None) }
+    let moov_off: Option<u64> = .None
+    let mdat_off: Option<u64> = .None
+    for b in boxes {
+        if tag_eq(b.kind, 109u8, 111u8, 111u8, 118u8) && moov_off.is_none() {
+            moov_off = .Some(b.offset)
+        } else if tag_eq(b.kind, 109u8, 100u8, 97u8, 116u8) && mdat_off.is_none() {
+            mdat_off = .Some(b.offset)
+        }
+    }
+    (moov_off, mdat_off)
+}
+
 /// Pure-Blood `+faststart` MP4/MOV remuxer.
 /// Returns `true` if handled natively with valid relocated output, or `false` to fall back
 /// transparently to real `ffmpeg`.
