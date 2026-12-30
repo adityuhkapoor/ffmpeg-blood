@@ -1,0 +1,947 @@
+namespace ffmpeg_blood.media_cli
+
+// High-level native media CLI subcommands and drop-in ffmpeg audio/frame shim
+// backed by pure-Blood parsers (`probe_native`) + Apple Silicon AVFoundation /
+// VideoToolbox / CoreGraphics / ImageIO (`c/macos_media.m`, ZERO ffmpeg subprocesses).
+
+pub shareable extern service MacMedia {
+    fn available() -> i32 = "fb_media_available";
+    fn probe(
+        path: [u8],
+        mut out_duration_s: f64,
+        mut out_width: i32,
+        mut out_height: i32,
+        mut out_has_video: i32,
+        mut out_has_audio: i32,
+        mut out_vcodec: [u8],
+        mut out_acodec: [u8],
+    ) -> i32 = "fb_media_probe";
+    fn extract_frames(
+        path: [u8],
+        out_dir: [u8],
+        count: i32,
+        max_dim: i32,
+        quality: i32,
+        mut out_duration_s: f64,
+        mut out_count: i32,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_extract_frames";
+    fn extract_single_frame(
+        path: [u8],
+        out_path: [u8],
+        timestamp_s: f64,
+        max_dim: i32,
+        quality: i32,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_extract_single_frame";
+    fn extract_audio_wav(
+        path: [u8],
+        out_wav: [u8],
+        sample_rate: i32,
+        channels: i32,
+        max_sec: f64,
+        mut out_bytes: u64,
+        mut out_duration_s: f64,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_extract_audio_wav";
+    fn convert_image(
+        in_path: [u8],
+        out_path: [u8],
+        max_dim: i32,
+        quality: i32,
+        mut out_w: i32,
+        mut out_h: i32,
+        mut out_bytes: u64,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_convert_image";
+    fn stitch_mp4(
+        list: [u8],
+        out_path: [u8],
+        fps: f64,
+        hold_sec: f64,
+        width: i32,
+        height: i32,
+        mut out_frames: i32,
+        mut out_duration_s: f64,
+        mut out_err: [u8],
+    ) -> i32 = "fb_media_stitch_mp4";
+}
+
+pub struct MediaProbeResult {
+    pub path: str,
+    pub size_bytes: u64,
+    pub duration_s: f64,
+    pub width: i32,
+    pub height: i32,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub video_codec: str,
+    pub audio_codec: str,
+}
+
+pub struct AudioExtractShim {
+    pub input: str,
+    pub output: str,
+    pub sample_rate: i32,
+    pub channels: i32,
+    pub max_sec: f64,
+    pub overwrite: bool,
+}
+
+pub struct SingleFrameShim {
+    pub input: str,
+    pub output: str,
+    pub timestamp_s: f64,
+    pub max_dim: i32,
+    pub quality: i32,
+    pub overwrite: bool,
+}
+
+priv fn cstr_from_buf(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n = n + 1u64
+    }
+    if n == 0u64 { return "" }
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_i32_or(s: str, fallback: i32) -> i32 {
+    let v = try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return fallback }
+    v.to_i32()
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => fallback }
+}
+
+/// Format a floating-point number to 3 decimal places without trailing garbage.
+pub fn fmt_f64_3(v: f64) -> str {
+    let clean = if v < 0.0 { 0.0 } else { v }
+    let scaled = (clean * 1000.0 + 0.5).to_i64()
+    let whole = scaled / 1000i64
+    let frac = scaled % 1000i64
+    let f_s = if frac < 10i64 {
+        "00${frac}"
+    } else if frac < 100i64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${f_s}"
+}
+
+/// Compute uniformly spaced frame timestamps, skipping lead-in/out 5% when duration >= 2.0s.
+pub fn compute_frame_timestamps(duration_s: f64, max_frames: u64) -> Vec<f64> {
+    let cap: u64 = if max_frames < 1u64 { 1u64 } else { max_frames }
+    let out: Vec<f64> = []
+    if duration_s <= 0.0 {
+        out.push(0.0)
+        return out
+    }
+    if duration_s < 1.5 || cap == 1u64 {
+        out.push(duration_s * 0.5)
+        return out
+    }
+    let start = if duration_s >= 2.0 { duration_s * 0.05 } else { 0.0 }
+    let end = if duration_s >= 2.0 { duration_s * 0.95 } else { duration_s }
+    let target = if duration_s >= 2.0 {
+        cap
+    } else if cap < 2u64 {
+        cap
+    } else {
+        2u64
+    }
+    if target <= 1u64 || end <= start {
+        out.push(duration_s * 0.5)
+        return out
+    }
+    let step = (end - start) / (target - 1u64).to_f64()
+    let i: u64 = 0u64
+    while i < target {
+        out.push(start + step * i.to_f64())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Glob wildcard matcher supporting `*` and `?` (case-sensitive).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: i64 = -1i64
+    let star_ti: u64 = 0u64
+    let plen = pattern.len()
+    let tlen = text.len()
+    while ti < tlen {
+        if pi < plen && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < plen && pattern.byte(pi) == 42u8 {
+            star_pi = pi.to_i64()
+            star_ti = ti
+            pi = pi + 1u64
+        } else if star_pi >= 0i64 {
+            pi = (star_pi + 1i64).to_u64()
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == plen
+}
+
+pub fn is_image_filename(name: str) -> bool {
+    let low = ffmpeg_blood.planner.to_ascii_lower(name)
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+        || low.ends_with(".webp") || low.ends_with(".heic") || low.ends_with(".heif")
+        || low.ends_with(".tif") || low.ends_with(".tiff")
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j] < xs[j - 1u64] {
+            let tmp = xs[j - 1u64].clone()
+            xs[j - 1u64] = xs[j].clone()
+            xs[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn split_dir_pattern(target: str) -> (str, str) {
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_sep < 0i64 {
+        return (".", target.clone())
+    }
+    if last_sep == 0i64 {
+        return ("/", target[1u64..target.len()].clone())
+    }
+    (target[0u64..last_sep.to_u64()].clone(), target[(last_sep + 1i64).to_u64()..target.len()].clone())
+}
+
+pub fn collect_stitch_inputs(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let has_glob = target.contains("*") || target.contains("?")
+    if !has_glob {
+        let dir_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(target)?) } catch { std.sys.IoError { .. } => .None }
+        if dir_opt is .Some(entries) {
+            let names: Vec<str> = []
+            for e in entries {
+                if is_image_filename(e.name) {
+                    names.push(e.name.clone())
+                }
+            }
+            sort_strings(mut names)
+            for name in names {
+                out.push(std.path.join(target, name))
+            }
+            return out
+        }
+        if is_image_filename(target) {
+            out.push(target.clone())
+        }
+        return out
+    }
+    let (dir, pat) = split_dir_pattern(target)
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for e in entries {
+        if glob_match(pat, e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    sort_strings(mut names)
+    for name in names {
+        out.push(std.path.join(dir, name))
+    }
+    out
+}
+
+pub fn format_ffprobe_json(info: MediaProbeResult) -> str {
+    let dur_str = fmt_f64_3(info.duration_s)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"streams\":[")
+    let emitted: u64 = 0u64
+    if info.has_video {
+        let vc = if info.video_codec.is_empty() { "unknown" } else { info.video_codec }
+        out.push_str("{\"index\":0,\"codec_type\":\"video\",\"codec_name\":")
+        out.push_str(std.json.encode(vc))
+        out.push_str(",\"width\":")
+        out.push_u64(if info.width > 0i32 { info.width.to_u64() } else { 0u64 })
+        out.push_str(",\"height\":")
+        out.push_u64(if info.height > 0i32 { info.height.to_u64() } else { 0u64 })
+        if info.duration_s > 0.0 {
+            out.push_str(",\"duration\":")
+            out.push_str(std.json.encode(dur_str))
+        }
+        out.push_byte('}')
+        emitted = emitted + 1u64
+    }
+    if info.has_audio {
+        if emitted > 0u64 { out.push_byte(',') }
+        let ac = if info.audio_codec.is_empty() { "unknown" } else { info.audio_codec }
+        out.push_str("{\"index\":")
+        out.push_u64(emitted)
+        out.push_str(",\"codec_type\":\"audio\",\"codec_name\":")
+        out.push_str(std.json.encode(ac))
+        if info.duration_s > 0.0 {
+            out.push_str(",\"duration\":")
+            out.push_str(std.json.encode(dur_str))
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"format\":{\"filename\":")
+    out.push_str(std.json.encode(info.path))
+    out.push_str(",\"size\":")
+    out.push_str(std.json.encode("${info.size_bytes}"))
+    if info.duration_s > 0.0 {
+        out.push_str(",\"duration\":")
+        out.push_str(std.json.encode(dur_str))
+    }
+    out.push_str("}}")
+    try { out.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn probe_path_native(path: str) -> Option<MediaProbeResult>
+    needs { std.sys.Fs, MacMedia }
+{
+    let size_bytes = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let inspected = ffmpeg_blood.probe_native.inspect_file_with_reason(path)
+    if inspected.0 is .Some(info) {
+        let dur_s = info.duration_us.to_f64() / 1000000.0
+        let width: i32 = 0i32
+        let height: i32 = 0i32
+        let has_video = false
+        let has_audio = false
+        let vcodec = ""
+        let acodec = ""
+        for st in info.streams {
+            if st.codec_type == "video" && !has_video {
+                has_video = true
+                width = st.width.to_i32()
+                height = st.height.to_i32()
+                vcodec = st.codec_name.clone()
+                if dur_s <= 0.0 && st.duration_us > 0u64 {
+                    dur_s = st.duration_us.to_f64() / 1000000.0
+                }
+            } else if st.codec_type == "audio" && !has_audio {
+                has_audio = true
+                acodec = st.codec_name.clone()
+                if dur_s <= 0.0 && st.duration_us > 0u64 {
+                    dur_s = st.duration_us.to_f64() / 1000000.0
+                }
+            }
+        }
+        return .Some(MediaProbeResult {
+            path: path.clone(),
+            size_bytes: if info.size_bytes > 0u64 { info.size_bytes } else { size_bytes },
+            duration_s: dur_s,
+            width,
+            height,
+            has_video,
+            has_audio,
+            video_codec: vcodec,
+            audio_codec: acodec,
+        })
+    }
+
+    if MacMedia.available() == 0i32 {
+        return .None
+    }
+    let dur_s: f64 = 0.0
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let hv: i32 = 0i32
+    let ha: i32 = 0i32
+    let vc_buf = std.bytes.Bytes.zeroed(32u64)
+    let ac_buf = std.bytes.Bytes.zeroed(32u64)
+    let rc = MacMedia.probe(
+        path,
+        mut dur_s,
+        mut w,
+        mut h,
+        mut hv,
+        mut ha,
+        mut vc_buf.slice_mut(0u64, 32u64),
+        mut ac_buf.slice_mut(0u64, 32u64),
+    )
+    if rc != 0i32 {
+        return .None
+    }
+    .Some(MediaProbeResult {
+        path: path.clone(),
+        size_bytes,
+        duration_s: dur_s,
+        width: w,
+        height: h,
+        has_video: hv != 0i32,
+        has_audio: ha != 0i32,
+        video_codec: cstr_from_buf(vc_buf.view_of()),
+        audio_codec: cstr_from_buf(ac_buf.view_of()),
+    })
+}
+
+pub fn run_probe_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio, MacMedia } {
+    let as_json = false
+    let path = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if !a.starts_with("-") && path.is_empty() {
+            path = a.clone()
+        }
+        i = i + 1u64
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood probe <file> [--json]")
+        return 1i32
+    }
+    let .Some(info) = probe_path_native(path) else {
+        println_out("{\"ok\":false,\"error\":\"failed to probe media\"}")
+        return 1i32
+    }
+    if as_json {
+        println_out(format_ffprobe_json(info))
+    } else {
+        let vc = if info.has_video { "${info.video_codec} ${info.width}x${info.height}" } else { "none" }
+        let ac = if info.has_audio { info.audio_codec } else { "none" }
+        println_out("path=${info.path} size=${info.size_bytes} duration=${fmt_f64_3(info.duration_s)}s video=${vc} audio=${ac}")
+    }
+    0i32
+}
+
+pub fn run_frames_cmd(args: Vec<str>) -> i32 needs { std.sys.Stdio, std.sys.Clock, MacMedia } {
+    let input = ""
+    let out_dir = ""
+    let count: i32 = 6i32
+    let max_dim: i32 = 1024i32
+    let quality: i32 = 85i32
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out-dir" && i + 1u64 < args.len() {
+            i = i + 1u64
+            out_dir = args[i].clone()
+        } else if (a == "--count" || a == "-n") && i + 1u64 < args.len() {
+            i = i + 1u64
+            count = parse_i32_or(args[i], 6i32)
+        } else if a == "--max-dim" && i + 1u64 < args.len() {
+            i = i + 1u64
+            max_dim = parse_i32_or(args[i], 1024i32)
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i = i + 1u64
+            quality = parse_i32_or(args[i], 85i32)
+        } else if a == "--json" {
+            as_json = true
+        } else if !a.starts_with("-") && input.is_empty() {
+            input = a.clone()
+        }
+        i = i + 1u64
+    }
+    if input.is_empty() || out_dir.is_empty() {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood frames <video> --out-dir <dir> [--count 6] [--max-dim 1024] [--quality 85] [--json]")
+        return 1i32
+    }
+    if MacMedia.available() == 0i32 {
+        println_out("{\"ok\":false,\"error\":\"AVFoundation media shim unavailable on this platform\"}")
+        return 1i32
+    }
+    let t0 = std.sys.Clock.now()
+    let dur_s: f64 = 0.0
+    let written: i32 = 0i32
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = MacMedia.extract_frames(
+        input,
+        out_dir,
+        count,
+        max_dim,
+        quality,
+        mut dur_s,
+        mut written,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if rc != 0i32 {
+        let err_s = cstr_from_buf(err_buf.view_of())
+        println_out("{\"ok\":false,\"error\":${std.json.encode(err_s)}}")
+        return 1i32
+    }
+    let frames_json = std.bytes.Bytes.with_capacity(256u64)
+    frames_json.push_byte('[')
+    let fi: i32 = 0i32
+    while fi < written {
+        if fi > 0i32 { frames_json.push_byte(',') }
+        let fname = if fi < 10i32 { "frame_0${fi}.jpg" } else { "frame_${fi}.jpg" }
+        let full = std.path.join(out_dir, fname)
+        frames_json.push_str(std.json.encode(full))
+        fi = fi + 1i32
+    }
+    frames_json.push_byte(']')
+    let fj = try { frames_json.into_str()? } catch { std.Malformed { .. } => "[]" }
+    if as_json {
+        println_out("{\"ok\":true,\"input\":${std.json.encode(input)},\"out_dir\":${std.json.encode(out_dir)},\"duration_s\":${fmt_f64_3(dur_s)},\"count\":${written},\"elapsed_ms\":${fmt_f64_3(elapsed_ms)},\"frames\":${fj}}")
+    } else {
+        println_out("extracted ${written} frame(s) from ${input} (${fmt_f64_3(dur_s)}s) -> ${out_dir} in ${fmt_f64_3(elapsed_ms)}ms")
+    }
+    0i32
+}
+
+pub fn run_audio_cmd(args: Vec<str>) -> i32 needs { std.sys.Stdio, std.sys.Clock, MacMedia } {
+    let input = ""
+    let output = ""
+    let rate: i32 = 16000i32
+    let channels: i32 = 1i32
+    let max_sec: f64 = 90.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i = i + 1u64
+            output = args[i].clone()
+        } else if (a == "--rate" || a == "-ar") && i + 1u64 < args.len() {
+            i = i + 1u64
+            rate = parse_i32_or(args[i], 16000i32)
+        } else if (a == "--channels" || a == "-ac") && i + 1u64 < args.len() {
+            i = i + 1u64
+            channels = parse_i32_or(args[i], 1i32)
+        } else if (a == "--max-sec" || a == "-t") && i + 1u64 < args.len() {
+            i = i + 1u64
+            max_sec = parse_f64_or(args[i], 90.0)
+        } else if !a.starts_with("-") {
+            if input.is_empty() { input = a.clone() }
+            else if output.is_empty() { output = a.clone() }
+        }
+        i = i + 1u64
+    }
+    if input.is_empty() || output.is_empty() {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood audio <video> -o <out.wav> [--rate 16000] [--channels 1] [--max-sec 90]")
+        return 1i32
+    }
+    if MacMedia.available() == 0i32 {
+        println_out("{\"ok\":false,\"error\":\"AVFoundation media shim unavailable on this platform\"}")
+        return 1i32
+    }
+    let t0 = std.sys.Clock.now()
+    let bytes: u64 = 0u64
+    let dur_s: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = MacMedia.extract_audio_wav(
+        input,
+        output,
+        rate,
+        channels,
+        max_sec,
+        mut bytes,
+        mut dur_s,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if rc != 0i32 {
+        let err_s = cstr_from_buf(err_buf.view_of())
+        println_out("{\"ok\":false,\"error\":${std.json.encode(err_s)}}")
+        return 1i32
+    }
+    println_out("{\"ok\":true,\"output\":${std.json.encode(output)},\"bytes\":${bytes},\"duration_s\":${fmt_f64_3(dur_s)},\"rate\":${rate},\"channels\":${channels},\"elapsed_ms\":${fmt_f64_3(elapsed_ms)}}")
+    0i32
+}
+
+pub fn run_convert_cmd(args: Vec<str>) -> i32 needs { std.sys.Stdio, std.sys.Clock, MacMedia } {
+    let input = ""
+    let output = ""
+    let max_dim: i32 = 1280i32
+    let quality: i32 = 85i32
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i = i + 1u64
+            output = args[i].clone()
+        } else if a == "--max-dim" && i + 1u64 < args.len() {
+            i = i + 1u64
+            max_dim = parse_i32_or(args[i], 1280i32)
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            i = i + 1u64
+            quality = parse_i32_or(args[i], 85i32)
+        } else if !a.starts_with("-") {
+            if input.is_empty() { input = a.clone() }
+            else if output.is_empty() { output = a.clone() }
+        }
+        i = i + 1u64
+    }
+    if input.is_empty() || output.is_empty() {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood convert <in_image> -o <out.jpg> [--max-dim 1280] [--quality 85]")
+        return 1i32
+    }
+    if MacMedia.available() == 0i32 {
+        println_out("{\"ok\":false,\"error\":\"ImageIO media shim unavailable on this platform\"}")
+        return 1i32
+    }
+    let t0 = std.sys.Clock.now()
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let bytes: u64 = 0u64
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = MacMedia.convert_image(
+        input,
+        output,
+        max_dim,
+        quality,
+        mut w,
+        mut h,
+        mut bytes,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if rc != 0i32 {
+        let err_s = cstr_from_buf(err_buf.view_of())
+        println_out("{\"ok\":false,\"error\":${std.json.encode(err_s)}}")
+        return 1i32
+    }
+    println_out("{\"ok\":true,\"output\":${std.json.encode(output)},\"width\":${w},\"height\":${h},\"bytes\":${bytes},\"elapsed_ms\":${fmt_f64_3(elapsed_ms)}}")
+    0i32
+}
+
+pub fn run_stitch_cmd(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, MacMedia } {
+    let target = ""
+    let output = ""
+    let fps: f64 = 1.0
+    let hold_sec: f64 = 1.5
+    let width: i32 = 1280i32
+    let height: i32 = 960i32
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i = i + 1u64
+            output = args[i].clone()
+        } else if a == "--fps" && i + 1u64 < args.len() {
+            i = i + 1u64
+            fps = parse_f64_or(args[i], 1.0)
+        } else if a == "--hold-sec" && i + 1u64 < args.len() {
+            i = i + 1u64
+            hold_sec = parse_f64_or(args[i], 1.5)
+        } else if a == "--width" && i + 1u64 < args.len() {
+            i = i + 1u64
+            width = parse_i32_or(args[i], 1280i32)
+        } else if a == "--height" && i + 1u64 < args.len() {
+            i = i + 1u64
+            height = parse_i32_or(args[i], 960i32)
+        } else if !a.starts_with("-") {
+            if target.is_empty() { target = a.clone() }
+            else if output.is_empty() { output = a.clone() }
+        }
+        i = i + 1u64
+    }
+    if target.is_empty() || output.is_empty() {
+        std.sys.Stdio.eprintln("usage: ffmpeg-blood stitch <dir_or_glob> -o <out.mp4> [--fps 1] [--hold-sec 1.5] [--width 1280] [--height 960]")
+        return 1i32
+    }
+    if MacMedia.available() == 0i32 {
+        println_out("{\"ok\":false,\"error\":\"AVFoundation media shim unavailable on this platform\"}")
+        return 1i32
+    }
+    let inputs = collect_stitch_inputs(target)
+    if inputs.is_empty() {
+        println_out("{\"ok\":false,\"error\":\"no matching input images\"}")
+        return 1i32
+    }
+    let list_str = std.text.join(inputs, "\n")
+    let t0 = std.sys.Clock.now()
+    let frames: i32 = 0i32
+    let dur_s: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let rc = MacMedia.stitch_mp4(
+        list_str,
+        output,
+        fps,
+        hold_sec,
+        width,
+        height,
+        mut frames,
+        mut dur_s,
+        mut err_buf.slice_mut(0u64, 256u64),
+    )
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if rc != 0i32 {
+        let err_s = cstr_from_buf(err_buf.view_of())
+        println_out("{\"ok\":false,\"error\":${std.json.encode(err_s)}}")
+        return 1i32
+    }
+    let size_bytes = try { std.sys.Fs.stat(output)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    println_out("{\"ok\":true,\"output\":${std.json.encode(output)},\"images\":${inputs.len()},\"frames\":${frames},\"duration_s\":${fmt_f64_3(dur_s)},\"bytes\":${size_bytes},\"elapsed_ms\":${fmt_f64_3(elapsed_ms)}}")
+    0i32
+}
+
+/// Match simple drop-in ffmpeg audio-to-WAV extractions such as:
+///   ffmpeg -y -nostdin -loglevel error -i in.mp4 -t 90 -vn -ac 1 -ar 16000 -f wav out.wav
+pub fn parse_audio_extract_shim_args(args: Vec<str>) -> Option<AudioExtractShim> {
+    let input = ""
+    let output = ""
+    let rate: i32 = 16000i32
+    let channels: i32 = 1i32
+    let max_sec: f64 = 0.0
+    let has_vn = false
+    let is_wav = false
+    let overwrite = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-y" {
+            overwrite = true
+        } else if a == "-n" {
+            overwrite = false
+        } else if a == "-nostdin" || a == "-vn" {
+            if a == "-vn" { has_vn = true }
+        } else if (a == "-loglevel" || a == "-v") && i + 1u64 < args.len() {
+            i = i + 1u64
+        } else if a == "-i" && i + 1u64 < args.len() {
+            i = i + 1u64
+            if !input.is_empty() { return .None }
+            input = args[i].clone()
+        } else if a == "-t" && i + 1u64 < args.len() {
+            i = i + 1u64
+            max_sec = parse_f64_or(args[i], 0.0)
+        } else if a == "-ac" && i + 1u64 < args.len() {
+            i = i + 1u64
+            channels = parse_i32_or(args[i], 1i32)
+        } else if a == "-ar" && i + 1u64 < args.len() {
+            i = i + 1u64
+            rate = parse_i32_or(args[i], 16000i32)
+        } else if a == "-f" && i + 1u64 < args.len() {
+            i = i + 1u64
+            if ffmpeg_blood.planner.to_ascii_lower(args[i]) != "wav" {
+                return .None
+            }
+            is_wav = true
+        } else if (a == "-c:a" || a == "-acodec") && i + 1u64 < args.len() {
+            i = i + 1u64
+            if ffmpeg_blood.planner.to_ascii_lower(args[i]) != "pcm_s16le" {
+                return .None
+            }
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if !output.is_empty() { return .None }
+            output = a.clone()
+        }
+        i = i + 1u64
+    }
+    if input.is_empty() || output.is_empty() || !has_vn {
+        return .None
+    }
+    let out_low = ffmpeg_blood.planner.to_ascii_lower(output)
+    if !is_wav && !out_low.ends_with(".wav") {
+        return .None
+    }
+    if input.contains("://") || output == "-" || output.starts_with("pipe:") {
+        return .None
+    }
+    let in_low = ffmpeg_blood.planner.to_ascii_lower(input)
+    if in_low.ends_with(".wav") || in_low.ends_with(".aiff") {
+        return .None
+    }
+    .Some(AudioExtractShim {
+        input,
+        output,
+        sample_rate: rate,
+        channels,
+        max_sec: if max_sec > 0.0 { max_sec } else { 3600.0 },
+        overwrite,
+    })
+}
+
+priv fn parse_scale_min_iw(vf: str) -> i32 {
+    let low = ffmpeg_blood.planner.to_ascii_lower(vf)
+    let prefix = "scale='min("
+    let idx = if low.starts_with(prefix) {
+        prefix.len()
+    } else if low.starts_with("scale=min(") {
+        10u64
+    } else {
+        return 0i32
+    }
+    let d_end = idx
+    while d_end < low.len() && low.byte(d_end) >= 48u8 && low.byte(d_end) <= 57u8 {
+        d_end = d_end + 1u64
+    }
+    if d_end == idx { return 0i32 }
+    parse_i32_or(low[idx..d_end], 0i32)
+}
+
+/// Match simple drop-in single-frame JPEG extractions such as:
+///   ffmpeg -y -nostdin -loglevel error -ss 1.0 -i in.mp4 -frames:v 1 -vf scale='min(1024,iw)':-2 -q:v 3 out.jpg
+pub fn parse_single_frame_shim_args(args: Vec<str>) -> Option<SingleFrameShim> {
+    let input = ""
+    let output = ""
+    let ts: f64 = 0.0
+    let max_dim: i32 = 0i32
+    let quality: i32 = 88i32
+    let one_frame = false
+    let overwrite = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-y" {
+            overwrite = true
+        } else if a == "-n" {
+            overwrite = false
+        } else if a == "-nostdin" {
+            // ok
+        } else if (a == "-loglevel" || a == "-v") && i + 1u64 < args.len() {
+            i = i + 1u64
+        } else if a == "-ss" && i + 1u64 < args.len() {
+            i = i + 1u64
+            ts = parse_f64_or(args[i], 0.0)
+        } else if a == "-i" && i + 1u64 < args.len() {
+            i = i + 1u64
+            if !input.is_empty() { return .None }
+            input = args[i].clone()
+        } else if (a == "-frames:v" || a == "-vframes") && i + 1u64 < args.len() {
+            i = i + 1u64
+            if parse_u64_or(args[i], 0u64) != 1u64 { return .None }
+            one_frame = true
+        } else if a == "-vf" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let md = parse_scale_min_iw(args[i])
+            if md <= 0i32 { return .None }
+            max_dim = md
+        } else if (a == "-q:v" || a == "-qscale:v") && i + 1u64 < args.len() {
+            i = i + 1u64
+            let qv = parse_i32_or(args[i], 3i32)
+            // Rough ffmpeg q:v (2..31) -> JPEG quality (95..35)
+            let mapped = 100i32 - (qv * 3i32)
+            quality = if mapped < 35i32 { 35i32 } else if mapped > 95i32 { 95i32 } else { mapped }
+        } else if a.starts_with("-") {
+            return .None
+        } else {
+            if !output.is_empty() { return .None }
+            output = a.clone()
+        }
+        i = i + 1u64
+    }
+    if input.is_empty() || output.is_empty() || !one_frame {
+        return .None
+    }
+    let out_low = ffmpeg_blood.planner.to_ascii_lower(output)
+    if !out_low.ends_with(".jpg") && !out_low.ends_with(".jpeg") {
+        return .None
+    }
+    if input.contains("://") || output == "-" || output.starts_with("pipe:") {
+        return .None
+    }
+    .Some(SingleFrameShim {
+        input,
+        output,
+        timestamp_s: ts,
+        max_dim,
+        quality,
+        overwrite,
+    })
+}
+
+pub fn try_audio_extract_shim(args: Vec<str>) -> bool needs { std.sys.Fs, MacMedia } {
+    if MacMedia.available() == 0i32 { return false }
+    let .Some(op) = parse_audio_extract_shim_args(args) else { return false }
+    if !op.overwrite {
+        let exists = try { std.sys.Fs.exists(op.output)? } catch { std.sys.IoError { .. } => true }
+        if exists { return false }
+    }
+    let bytes: u64 = 0u64
+    let dur_s: f64 = 0.0
+    let err_buf = std.bytes.Bytes.zeroed(128u64)
+    let rc = MacMedia.extract_audio_wav(
+        op.input,
+        op.output,
+        op.sample_rate,
+        op.channels,
+        op.max_sec,
+        mut bytes,
+        mut dur_s,
+        mut err_buf.slice_mut(0u64, 128u64),
+    )
+    rc == 0i32 && bytes > 44u64
+}
+
+pub fn try_single_frame_shim(args: Vec<str>) -> bool needs { std.sys.Fs, MacMedia } {
+    if MacMedia.available() == 0i32 { return false }
+    let .Some(op) = parse_single_frame_shim_args(args) else { return false }
+    if !op.overwrite {
+        let exists = try { std.sys.Fs.exists(op.output)? } catch { std.sys.IoError { .. } => true }
+        if exists { return false }
+    }
+    let in_low = ffmpeg_blood.planner.to_ascii_lower(op.input)
+    let err_buf = std.bytes.Bytes.zeroed(128u64)
+    if in_low.ends_with(".heic") || in_low.ends_with(".heif") || in_low.ends_with(".webp") {
+        let w: i32 = 0i32
+        let h: i32 = 0i32
+        let bytes: u64 = 0u64
+        let rc = MacMedia.convert_image(
+            op.input,
+            op.output,
+            op.max_dim,
+            op.quality,
+            mut w,
+            mut h,
+            mut bytes,
+            mut err_buf.slice_mut(0u64, 128u64),
+        )
+        return rc == 0i32 && bytes > 0u64
+    }
+    let rc = MacMedia.extract_single_frame(
+        op.input,
+        op.output,
+        op.timestamp_s,
+        op.max_dim,
+        op.quality,
+        mut err_buf.slice_mut(0u64, 128u64),
+    )
+    rc == 0i32
+}
+
+pub fn print_native_help() needs { std.sys.Stdio } {
+    println_out("ffmpeg-blood 0.1.0 — pure Blood + Apple Silicon native media CLI & drop-in ffmpeg/ffprobe")
+    println_out("")
+    println_out("NATIVE SUBCOMMANDS:")
+    println_out("  ffmpeg-blood probe <file> [--json]")
+    println_out("  ffmpeg-blood frames <video> --out-dir <dir> [--count 6] [--max-dim 1024] [--quality 85] [--json]")
+    println_out("  ffmpeg-blood audio <video> -o <out.wav> [--rate 16000] [--channels 1] [--max-sec 90]")
+    println_out("  ffmpeg-blood convert <in_image> -o <out.jpg> [--max-dim 1280] [--quality 85]")
+    println_out("  ffmpeg-blood stitch <dir_or_glob> -o <out.mp4> [--fps 1] [--hold-sec 1.5] [--width 1280] [--height 960]")
+    println_out("  ffmpeg-blood gap-report | fallback-stats [--json] [--clear] | gaps")
+    println_out("  ffmpeg-blood --compare | --diff | --framehash | --probe ...")
+    println_out("  ffmpeg-blood --version | --help | --ffmpeg-blood-info")
+    println_out("")
+    println_out("DROP-IN COMPATIBILITY:")
+    println_out("  ffmpeg ...   / ffprobe ... / ffprobe-blood ...")
+}

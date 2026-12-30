@@ -3373,3 +3373,81 @@ test "planner distinguishes 10bit from non_420_pix_fmt and metric framemd5 handl
         "-v", "error", "-y", "-i", "frame.png", "-pix_fmt", "rgb24", "-f", "framemd5", "-",
     ]).is_some()
 }
+
+test "media_cli frame timestamps, glob matcher, ffprobe json, and shim parsers" {
+    let t0 = ffmpeg_blood.media_cli.compute_frame_timestamps(0.0, 6u64)
+    assert t0.len() == 1u64
+    assert t0[0u64] == 0.0
+
+    let t_short = ffmpeg_blood.media_cli.compute_frame_timestamps(1.0, 6u64)
+    assert t_short.len() == 1u64
+    assert t_short[0u64] == 0.5
+
+    let t_mid = ffmpeg_blood.media_cli.compute_frame_timestamps(1.8, 6u64)
+    assert t_mid.len() == 2u64
+
+    let t_long = ffmpeg_blood.media_cli.compute_frame_timestamps(10.0, 5u64)
+    assert t_long.len() == 5u64
+    assert t_long[0u64] > 0.49 && t_long[0u64] < 0.51
+    assert t_long[4u64] > 9.49 && t_long[4u64] < 9.51
+
+    assert ffmpeg_blood.media_cli.glob_match("*.png", "frame_01.png")
+    assert ffmpeg_blood.media_cli.glob_match("frame_??.jpg", "frame_02.jpg")
+    assert !ffmpeg_blood.media_cli.glob_match("frame_??.jpg", "frame_123.jpg")
+    assert !ffmpeg_blood.media_cli.glob_match("*.png", "clip.mp4")
+
+    let probe = ffmpeg_blood.media_cli.MediaProbeResult {
+        path: "clip.mp4",
+        size_bytes: 12345u64,
+        duration_s: 3.5,
+        width: 1280i32,
+        height: 720i32,
+        has_video: true,
+        has_audio: true,
+        video_codec: "h264",
+        audio_codec: "aac",
+    }
+    let j = ffmpeg_blood.media_cli.format_ffprobe_json(probe)
+    assert j.contains("\"duration\":\"3.500\"")
+    assert j.contains("\"codec_type\":\"video\"")
+    assert j.contains("\"codec_name\":\"h264\"")
+    assert j.contains("\"width\":1280")
+    assert j.contains("\"height\":720")
+    assert j.contains("\"codec_type\":\"audio\"")
+    assert j.contains("\"codec_name\":\"aac\"")
+
+    let .Some(a_op) = ffmpeg_blood.media_cli.parse_audio_extract_shim_args([
+        "-y", "-nostdin", "-loglevel", "error", "-i", "in.mp4",
+        "-t", "90", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "out.wav",
+    ]) else { assert false; return }
+    assert a_op.input == "in.mp4"
+    assert a_op.output == "out.wav"
+    assert a_op.sample_rate == 16000i32
+    assert a_op.channels == 1i32
+    assert a_op.max_sec == 90.0
+    assert a_op.overwrite
+
+    // Reject unsupported audio filters
+    assert ffmpeg_blood.media_cli.parse_audio_extract_shim_args([
+        "-y", "-i", "in.mp4", "-vn", "-af", "atempo=1.5", "-f", "wav", "out.wav",
+    ]).is_none()
+
+    let .Some(f_op) = ffmpeg_blood.media_cli.parse_single_frame_shim_args([
+        "-y", "-nostdin", "-loglevel", "error", "-ss", "1.25", "-i", "in.mp4",
+        "-frames:v", "1", "-vf", "scale='min(1024,iw)':-2", "-q:v", "3", "out.jpg",
+    ]) else { assert false; return }
+    assert f_op.input == "in.mp4"
+    assert f_op.output == "out.jpg"
+    assert f_op.timestamp_s == 1.25
+    assert f_op.max_dim == 1024i32
+    assert f_op.overwrite
+
+    // Accept -vframes 1 as alias
+    assert ffmpeg_blood.media_cli.parse_single_frame_shim_args([
+        "-i", "in.mp4", "-ss", "1.0", "-vframes", "1", "out.jpg",
+    ]).is_some()
+    // Reject complex filter expressions
+    assert ffmpeg_blood.media_cli.parse_single_frame_shim_args([
+        "-i", "in.mp4", "-frames:v", "1", "-vf", "eq=contrast=1.5", "out.jpg",
+    ]).is_none()
+}

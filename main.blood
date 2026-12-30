@@ -244,7 +244,7 @@ priv fn is_fallback_stats_cmd(args: Vec<str>) -> bool {
 }
 
 priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys, ffmpeg_blood.media_cli.MacMedia }
 {
     let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
 
@@ -343,6 +343,34 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
                 }
             }
         }
+        // Fallback to native AVFoundation/ImageIO probe for clean JSON format/stream queries
+        // when pure-Blood probe_native cannot parse the container (e.g. exotic MOV/HEIC/HEIF).
+        if !query.show_packets && !query.show_frames && !query.count_frames
+            && query.output_format == ffmpeg_blood.probe_native.OutputFormat.Json
+            && query.format_fields.is_empty() && query.stream_fields.is_empty()
+            && query.select_stream.is_none()
+            && ffmpeg_blood.media_cli.MacMedia.available() != 0i32
+        {
+            if ffmpeg_blood.media_cli.probe_path_native(query.path) is .Some(mres) {
+                let json_out = ffmpeg_blood.media_cli.format_ffprobe_json(mres)
+                let out_b = std.bytes.Bytes.with_capacity(json_out.len() + 1u64)
+                out_b.push_str(json_out)
+                out_b.push_byte(10u8)
+                let ok = try {
+                    std.sys.Stdio.write_out(out_b.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if ok {
+                    if trace {
+                        let us = timer.elapsed_ns() / 1000u64
+                        std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffprobe fastpath=avfoundation-probe elapsed_us=$us")
+                    }
+                    return 0i32
+                }
+            }
+        }
     }
 
     let elapsed_ms = timer.elapsed_ms()
@@ -376,8 +404,16 @@ priv fn resolve_backend(force_sw: bool) -> ffmpeg_blood.sys_native.Backend
     ffmpeg_blood.sys_native.detect_backend()
 }
 
+priv fn invoked_as_ffmpeg_blood() -> bool needs { std.sys.Env } {
+    let argv0_opt = std.os.argv0_bytes()
+    let .Some(b) = argv0_opt else { return false }
+    let s = std.text.from_utf8_lossy(b.view_of())
+    let lower = ffmpeg_blood.planner.to_ascii_lower(s)
+    lower.ends_with("ffmpeg-blood") || lower.ends_with("ffmpeg-blood.exe")
+}
+
 priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastpath: bool) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys, ffmpeg_blood.video_frames.VtDecode }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ffmpeg_blood.sys_native.NativeSys, ffmpeg_blood.video_frames.VtDecode, ffmpeg_blood.media_cli.MacMedia }
 {
     let real_ffmpeg = discover_real_binary("FFMPEG_REAL", "ffmpeg")
     let real_ffprobe = discover_real_binary("FFPROBE_REAL", "ffprobe")
@@ -386,6 +422,53 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
 
     if is_fallback_stats_cmd(args) {
         return run_fallback_stats_cmd(args)
+    }
+
+    if args.len() >= 1u64 {
+        let cmd0 = args[0u64]
+        if cmd0 == "fallback-stats" || cmd0 == "gaps" || cmd0 == "gap-report" {
+            let synth: Vec<str> = ["--fallback-stats"]
+            let ai: u64 = 1u64
+            while ai < args.len() {
+                if args[ai] == "--json" || args[ai] == "--clear" {
+                    synth.push(args[ai].clone())
+                }
+                ai = ai + 1u64
+            }
+            return run_fallback_stats_cmd(synth)
+        }
+        if cmd0 == "probe" {
+            return ffmpeg_blood.media_cli.run_probe_cmd(args)
+        }
+        if cmd0 == "frames" {
+            return ffmpeg_blood.media_cli.run_frames_cmd(args)
+        }
+        if cmd0 == "audio" {
+            return ffmpeg_blood.media_cli.run_audio_cmd(args)
+        }
+        if cmd0 == "convert" {
+            return ffmpeg_blood.media_cli.run_convert_cmd(args)
+        }
+        if cmd0 == "stitch" {
+            return ffmpeg_blood.media_cli.run_stitch_cmd(args)
+        }
+    }
+
+    if args.len() == 1u64 && invoked_as_ffmpeg_blood() {
+        let f0 = args[0u64]
+        if f0 == "--version" {
+            let ok = try {
+                std.sys.Stdio.write_out("ffmpeg-blood $VERSION (Blood 0.0.26, AVFoundation/VideoToolbox native media CLI)\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if ok { 0i32 } else { 1i32 }
+        }
+        if f0 == "--help" {
+            ffmpeg_blood.media_cli.print_native_help()
+            return 0i32
+        }
     }
 
     if args.len() == 1u64 && (args[0u64] == "--ffmpeg-blood-info" || args[0u64] == "--apple-silicon-info") {
@@ -629,6 +712,16 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
                 timer.elapsed_ms(),
             )
             already_logged_fallback = true
+        } else if ffmpeg_blood.media_cli.try_audio_extract_shim(args) {
+            if trace {
+                std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=avfoundation-audio-wav")
+            }
+            return 0i32
+        } else if ffmpeg_blood.media_cli.try_single_frame_shim(args) {
+            if trace {
+                std.sys.Stdio.eprintln("[ffmpeg-blood] mode=ffmpeg fastpath=avfoundation-single-frame")
+            }
+            return 0i32
         }
     }
 
@@ -743,7 +836,7 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
 }
 
 pub fn main() {
-    provide { std.sys.Host, ffmpeg_blood.sys_native.NativeSys, ffmpeg_blood.video_frames.VtDecode } {
+    provide { std.sys.Host, ffmpeg_blood.sys_native.NativeSys, ffmpeg_blood.video_frames.VtDecode, ffmpeg_blood.media_cli.MacMedia } {
         let args = std.os.args()
         let trace = env_flag("FFMPEG_BLOOD_TRACE", "FFMPEG_DEBUG")
         let passthrough = env_flag("FFMPEG_BLOOD_PASSTHROUGH", "FFMPEG_RAW")
