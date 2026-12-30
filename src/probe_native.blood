@@ -90,6 +90,72 @@ pub struct ProbeQuery {
     pub output_format: OutputFormat,
     pub noprint_wrappers: bool,
     pub nokey: bool,
+    pub skip_frame_nokey: bool,
+}
+
+const FOURCC_COLR: u32 = 0x636F6C72u32 // "colr"
+const FOURCC_NCLC: u32 = 0x6E636C63u32 // "nclc"
+const FOURCC_NCLX: u32 = 0x6E636C78u32 // "nclx"
+const FOURCC_SUBT: u32 = 0x73756274u32 // "subt"
+const FOURCC_SBTL: u32 = 0x7362746Cu32 // "sbtl"
+const FOURCC_TEXT: u32 = 0x74657874u32 // "text"
+const FOURCC_RIFF: u32 = 0x52494646u32 // "RIFF"
+const FOURCC_WAVE: u32 = 0x57415645u32 // "WAVE"
+const FOURCC_FMT_: u32 = 0x666D7420u32 // "fmt "
+const FOURCC_DATA: u32 = 0x64617461u32 // "data"
+const FOURCC_VP8X: u32 = 0x56503858u32 // "VP8X"
+const FOURCC_VP8_: u32 = 0x56503820u32 // "VP8 "
+const FOURCC_VP8L: u32 = 0x5650384Cu32 // "VP8L"
+
+const BUF_WIN_CAP: u64 = 65536u64
+
+priv struct BufWindow {
+    file_size: u64,
+    start: u64,
+    len: u64,
+    buf: std.bytes.Bytes,
+}
+
+priv fn bw_new(file_size: u64) -> BufWindow {
+    BufWindow {
+        file_size,
+        start: 0u64,
+        len: 0u64,
+        buf: std.bytes.Bytes.with_capacity(BUF_WIN_CAP),
+    }
+}
+
+priv fn bw_ensure(mut w: BufWindow, fd: std.os.Fd, pos: u64, need: u64) -> Option<u64> needs { std.sys.Fs } {
+    if pos >= w.file_size || need > BUF_WIN_CAP || pos + need > w.file_size {
+        return .None
+    }
+    if pos >= w.start && pos + need <= w.start + w.len {
+        return .Some(pos - w.start)
+    }
+    let avail = w.file_size - pos
+    let want: u64 = if avail < BUF_WIN_CAP { avail } else { BUF_WIN_CAP }
+    let to_read: u64 = if want < need { need } else { want }
+    w.buf.clear()
+    let n = try {
+        std.sys.Fs.read_at(fd, pos, to_read, mut w.buf)?
+    } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    if n < need {
+        w.start = 0u64
+        w.len = 0u64
+        return .None
+    }
+    w.start = pos
+    w.len = n
+    .Some(0u64)
+}
+
+priv fn u32_be4(d: [u8], at: u64) -> u32 {
+    ((d[at].to_u32()) << 24u32)
+        | ((d[at + 1u64].to_u32()) << 16u32)
+        | ((d[at + 2u64].to_u32()) << 8u32)
+        | d[at + 3u64].to_u32()
 }
 
 priv fn u16_be(d: [u8], at: u64) -> u64 {
@@ -569,13 +635,13 @@ priv fn parse_mp4a_child_boxes_profile(d: [u8], start: u64, end: u64) -> str {
     while cp + 8u64 <= end {
         let csz = u32_be(d, cp)
         if csz < 8u64 || cp + csz > end { break }
-        let ck = tag4(d, cp + 4u64)
-        if ck == "esds" {
+        let ck = u32_be4(d, cp + 4u64)
+        if ck == ffmpeg_blood.isobmff.BOX_ESDS {
             let prof = parse_esds_aac_profile(d, cp + 8u64, cp + csz)
             if !prof.is_empty() {
                 return prof
             }
-        } else if ck == "wave" {
+        } else if ck == ffmpeg_blood.isobmff.BOX_WAVE {
             // QuickTime MOV nests esds inside a wave atom
             let prof = parse_mp4a_child_boxes_profile(d, cp + 8u64, cp + csz)
             if !prof.is_empty() {
@@ -645,11 +711,11 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
             size32
         }
         if bsize < hdr || pos + bsize > end { break }
-        let kind = tag4(d, pos + 4u64)
+        let kind = u32_be4(d, pos + 4u64)
         let bstart = pos + hdr
         let bend = pos + bsize
 
-        if kind == "tkhd" && bstart + 4u64 <= bend {
+        if kind == ffmpeg_blood.isobmff.BOX_TKHD && bstart + 4u64 <= bend {
             let ver = d[bstart]
             if ver == 0u8 && bstart + 84u64 <= bend {
                 tkhd_dur = u32_be(d, bstart + 20u64)
@@ -660,7 +726,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                 tkhd_w = u32_be(d, bstart + 88u64) >> 16u64
                 tkhd_h = u32_be(d, bstart + 92u64) >> 16u64
             }
-        } else if kind == "edts" {
+        } else if kind == ffmpeg_blood.isobmff.BOX_EDTS {
             let ep = bstart
             while ep + 8u64 <= bend {
                 let esz32 = u32_be(d, ep)
@@ -675,7 +741,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                     esz32
                 }
                 if esz < ehdr || ep + esz > bend { break }
-                if tag4(d, ep + 4u64) == "elst" {
+                if u32_be4(d, ep + 4u64) == ffmpeg_blood.isobmff.BOX_ELST {
                     let es = ep + ehdr
                     let ee = ep + esz
                     if es + 8u64 <= ee {
@@ -714,7 +780,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                 }
                 ep = ep + esz
             }
-        } else if kind == "mdia" {
+        } else if kind == ffmpeg_blood.isobmff.BOX_MDIA {
             let mp = bstart
             while mp + 8u64 <= bend {
                 let msz32 = u32_be(d, mp)
@@ -729,11 +795,11 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                     msz32
                 }
                 if msz < mhdr || mp + msz > bend { break }
-                let mkind = tag4(d, mp + 4u64)
+                let mkind = u32_be4(d, mp + 4u64)
                 let ms = mp + mhdr
                 let me = mp + msz
 
-                if mkind == "mdhd" && ms + 4u64 <= me {
+                if mkind == ffmpeg_blood.isobmff.BOX_MDHD && ms + 4u64 <= me {
                     let ver = d[ms]
                     if ver == 0u8 && ms + 20u64 <= me {
                         mdhd_timescale = u32_be(d, ms + 12u64)
@@ -742,18 +808,18 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                         mdhd_timescale = u32_be(d, ms + 20u64)
                         mdhd_dur = u64_be(d, ms + 24u64)
                     }
-                } else if mkind == "hdlr" && ms + 12u64 <= me {
-                    let h = tag4(d, ms + 8u64)
-                    if h == "vide" {
+                } else if mkind == ffmpeg_blood.isobmff.BOX_HDLR && ms + 12u64 <= me {
+                    let h = u32_be4(d, ms + 8u64)
+                    if h == ffmpeg_blood.isobmff.HDL_VIDE {
                         codec_type = "video"
-                    } else if h == "soun" {
+                    } else if h == ffmpeg_blood.isobmff.HDL_SOUN {
                         codec_type = "audio"
-                    } else if h == "subt" || h == "sbtl" || h == "text" {
+                    } else if h == FOURCC_SUBT || h == FOURCC_SBTL || h == FOURCC_TEXT {
                         codec_type = "subtitle"
                     } else {
                         codec_type = "data"
                     }
-                } else if mkind == "minf" {
+                } else if mkind == ffmpeg_blood.isobmff.BOX_MINF {
                     let np = ms
                     while np + 8u64 <= me {
                         let nsz32 = u32_be(d, np)
@@ -764,8 +830,8 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                             u64_be(d, np + 8u64)
                         } else { nsz32 }
                         if nsz < nhdr || np + nsz > me { break }
-                        let nkind = tag4(d, np + 4u64)
-                        if nkind == "stbl" {
+                        let nkind = u32_be4(d, np + 4u64)
+                        if nkind == ffmpeg_blood.isobmff.BOX_STBL {
                             let sp = np + nhdr
                             let se = np + nsz
                             while sp + 8u64 <= se {
@@ -777,17 +843,18 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                     u64_be(d, sp + 8u64)
                                 } else { ssz32 }
                                 if ssz < shdr || sp + ssz > se { break }
-                                let skind = tag4(d, sp + 4u64)
+                                let skind = u32_be4(d, sp + 4u64)
                                 let ss = sp + shdr
                                 let send = sp + ssz
 
-                                if skind == "stsd" && ss + 16u64 <= send {
+                                if skind == ffmpeg_blood.isobmff.BOX_STSD && ss + 16u64 <= send {
                                     let entry_size = u32_be(d, ss + 8u64)
                                     let entry_end = if ss + 8u64 + entry_size <= send {
                                         ss + 8u64 + entry_size
                                     } else {
                                         send
                                     }
+                                    let fourcc_u32 = u32_be4(d, ss + 12u64)
                                     let fourcc = tag4(d, ss + 12u64)
                                     codec_tag = fourcc.clone()
                                     codec_tag_hex = tag4_hex_le(d, ss + 12u64)
@@ -808,30 +875,30 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         while cp + 8u64 <= entry_end {
                                             let csz = u32_be(d, cp)
                                             if csz < 8u64 || cp + csz > entry_end { break }
-                                            let ck = tag4(d, cp + 4u64)
-                                            if ck == "avcC" {
+                                            let ck = u32_be4(d, cp + 4u64)
+                                            if ck == ffmpeg_blood.isobmff.BOX_AVCC {
                                                 pix_fmt = parse_avcc_pix_fmt(d, cp + 8u64, cp + csz)
                                                 if csz >= 15u64 && d[cp + 8u64] == 1u8 {
                                                     cfg.profile = avc_profile(d[cp + 9u64], d[cp + 10u64])
                                                     cfg.level = d[cp + 11u64].to_u64()
                                                 }
-                                            } else if ck == "hvcC" {
+                                            } else if ck == ffmpeg_blood.isobmff.BOX_HVCC {
                                                 let hevc = parse_hvcc_info(d, cp + 8u64, cp + csz)
                                                 pix_fmt = hevc.0
                                                 cfg.profile = hevc.1
                                                 cfg.level = hevc.2
-                                            } else if ck == "av1C" {
+                                            } else if ck == ffmpeg_blood.isobmff.BOX_AV1C {
                                                 let av1 = parse_av1c_info(d, cp + 8u64, cp + csz)
                                                 pix_fmt = av1.0
                                                 cfg.profile = av1.1
                                                 cfg.level = av1.2
-                                            } else if ck == "colr" && csz >= 18u64 {
-                                                let kind = tag4(d, cp + 8u64)
-                                                if kind == "nclc" || (kind == "nclx" && csz >= 19u64) {
+                                            } else if ck == FOURCC_COLR && csz >= 18u64 {
+                                                let ckind = u32_be4(d, cp + 8u64)
+                                                if ckind == FOURCC_NCLC || (ckind == FOURCC_NCLX && csz >= 19u64) {
                                                     cfg.color_primaries = color_name(u16_be(d, cp + 12u64), "primaries")
                                                     cfg.color_transfer = color_name(u16_be(d, cp + 14u64), "transfer")
                                                     cfg.color_space = color_name(u16_be(d, cp + 16u64), "matrix")
-                                                    if kind == "nclx" {
+                                                    if ckind == FOURCC_NCLX {
                                                         cfg.color_range = if (d[cp + 18u64] & 128u8) != 0u8 { "pc" } else { "tv" }
                                                     }
                                                 }
@@ -843,7 +910,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         let a_ver = u16_be(d, es + 16u64)
                                         channels = u16_be(d, es + 24u64)
                                         sample_rate = u32_be(d, es + 32u64) >> 16u64
-                                        if fourcc == "mp4a" {
+                                        if fourcc_u32 == ffmpeg_blood.isobmff.CODEC_MP4A {
                                             let child_off: u64 = if a_ver == 1u64 {
                                                 52u64
                                             } else if a_ver == 2u64 {
@@ -858,7 +925,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                             audio_profile = default_audio_profile_for_codec(codec_name)
                                         }
                                     }
-                                } else if skind == "stts" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STTS && ss + 8u64 <= send {
                                     let entries = u32_be(d, ss + 4u64)
                                     let ei: u64 = 0u64
                                     while ei < entries && ss + 8u64 + (ei + 1u64) * 8u64 <= send {
@@ -874,7 +941,7 @@ priv fn parse_trak(d: [u8], start: u64, end: u64, stream_index: u64, movie_times
                                         stts_deltas.push(del)
                                         ei = ei + 1u64
                                     }
-                                } else if skind == "stsz" && ss + 12u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STSZ && ss + 12u64 <= send {
                                     let fixed_sz = u32_be(d, ss + 4u64)
                                     let count = u32_be(d, ss + 8u64)
                                     stsz_count = count
@@ -1045,7 +1112,7 @@ priv fn scan_isobmff_layout(fd: std.os.Fd, file_size: u64) -> Option<IsobmffLayo
         }
         let view = hdr_buf.view_of()
         let size32 = u32_be(view, 0u64)
-        let kind = tag4(view, 4u64)
+        let kind = u32_be4(view, 4u64)
         let hdr_size: u64 = 8u64
         let box_size: u64 = if size32 == 0u64 {
             file_size - pos
@@ -1061,17 +1128,17 @@ priv fn scan_isobmff_layout(fd: std.os.Fd, file_size: u64) -> Option<IsobmffLayo
         if box_size < hdr_size || pos + box_size > file_size {
             return .None
         }
-        if kind == "moov" {
+        if kind == ffmpeg_blood.isobmff.BOX_MOOV {
             has_moov = true
             moov_offset = pos
             moov_size = box_size
             moov_hdr = hdr_size
-        } else if kind == "mdat" {
+        } else if kind == ffmpeg_blood.isobmff.BOX_MDAT {
             if !has_mdat {
                 has_mdat = true
                 first_mdat_offset = pos
             }
-        } else if kind == "moof" {
+        } else if kind == ffmpeg_blood.isobmff.BOX_MOOF {
             has_moof = true
         }
         pos = pos + box_size
@@ -1125,10 +1192,10 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
             u64_be(d, pos + 8u64)
         } else { sz32 }
         if sz < hdr || pos + sz > layout.moov_size { break }
-        let kind = tag4(d, pos + 4u64)
+        let kind = u32_be4(d, pos + 4u64)
         let bs = pos + hdr
         let be = pos + sz
-        if kind == "mvhd" && bs + 4u64 <= be {
+        if kind == ffmpeg_blood.isobmff.BOX_MVHD && bs + 4u64 <= be {
             let ver = d[bs]
             if ver == 0u8 && bs + 20u64 <= be {
                 mvhd_timescale = u32_be(d, bs + 12u64)
@@ -1152,8 +1219,8 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
             u64_be(d, pos + 8u64)
         } else { sz32 }
         if sz < hdr || pos + sz > layout.moov_size { break }
-        let kind = tag4(d, pos + 4u64)
-        if kind == "trak" {
+        let kind = u32_be4(d, pos + 4u64)
+        if kind == ffmpeg_blood.isobmff.BOX_TRAK {
             if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale, !layout.has_moof) is .Some(st) {
                 streams.push(move st)
             }
@@ -1209,11 +1276,10 @@ priv fn probe_isobmff(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaI
 // ---------- WAV (RIFF/WAVE) Parser ----------
 
 priv fn probe_wav(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo> needs { std.sys.Fs } {
-    let hdr = std.bytes.Bytes.with_capacity(12u64)
-    let n = try { std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr)? } catch { std.sys.IoError { .. } => 0u64 }
-    if n < 12u64 { return .None }
-    let hv = hdr.view_of()
-    if tag4(hv, 0u64) != "RIFF" || tag4(hv, 8u64) != "WAVE" {
+    let bw = bw_new(file_size)
+    let .Some(h_off) = bw_ensure(mut bw, fd, 0u64, 12u64) else { return .None }
+    let hv = bw.buf.view_of()
+    if u32_be4(hv, h_off) != FOURCC_RIFF || u32_be4(hv, h_off + 8u64) != FOURCC_WAVE {
         return .None
     }
 
@@ -1226,29 +1292,24 @@ priv fn probe_wav(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
     let got_fmt = false
     let got_data = false
 
-    let chunk_hdr = std.bytes.Bytes.with_capacity(24u64)
     let pos: u64 = 12u64
     let steps: u64 = 0u64
     while pos + 8u64 <= file_size && steps < 64u64 {
-        chunk_hdr.clear()
-        let cn = try { std.sys.Fs.read_at(fd, pos, 8u64, mut chunk_hdr)? } catch { std.sys.IoError { .. } => 0u64 }
-        if cn < 8u64 { break }
-        let cv = chunk_hdr.view_of()
-        let cid = tag4(cv, 0u64)
-        let csz = u32_le(cv, 4u64)
+        let .Some(c_off) = bw_ensure(mut bw, fd, pos, 8u64) else { break }
+        let cv = bw.buf.view_of()
+        let cid = u32_be4(cv, c_off)
+        let csz = u32_le(cv, c_off + 4u64)
 
-        if cid == "fmt " && csz >= 16u64 && pos + 8u64 + 16u64 <= file_size {
-            chunk_hdr.clear()
-            let fn_n = try { std.sys.Fs.read_at(fd, pos + 8u64, 16u64, mut chunk_hdr)? } catch { std.sys.IoError { .. } => 0u64 }
-            if fn_n < 16u64 { return .None }
-            let fv = chunk_hdr.view_of()
-            audio_fmt = u16_le(fv, 0u64)
-            channels = u16_le(fv, 2u64)
-            sample_rate = u32_le(fv, 4u64)
-            byte_rate = u32_le(fv, 8u64)
-            bits_per_sample = u16_le(fv, 14u64)
+        if cid == FOURCC_FMT_ && csz >= 16u64 && pos + 8u64 + 16u64 <= file_size {
+            let .Some(f_off) = bw_ensure(mut bw, fd, pos + 8u64, 16u64) else { return .None }
+            let fv = bw.buf.view_of()
+            audio_fmt = u16_le(fv, f_off)
+            channels = u16_le(fv, f_off + 2u64)
+            sample_rate = u32_le(fv, f_off + 4u64)
+            byte_rate = u32_le(fv, f_off + 8u64)
+            bits_per_sample = u16_le(fv, f_off + 14u64)
             got_fmt = true
-        } else if cid == "data" {
+        } else if cid == FOURCC_DATA {
             data_size = csz
             got_data = true
         }
@@ -1406,25 +1467,21 @@ priv fn probe_png(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo>
 
 priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo> needs { std.sys.Fs } {
     if file_size < 12u64 { return .None }
+    let bw = bw_new(file_size)
     let pos: u64 = 2u64
-    let b2 = std.bytes.Bytes.with_capacity(2u64)
     let steps: u64 = 0u64
 
     while pos + 2u64 <= file_size && steps < 256u64 {
         steps = steps + 1u64
-        // Read marker prefix + code (skip 0xFF fill bytes)
-        b2.clear()
-        let n = try { std.sys.Fs.read_at(fd, pos, 2u64, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n < 2u64 { return .None }
-        let v = b2.view_of()
-        if v[0u64] != 255u8 { return .None }
-        let marker = v[1u64]
+        // Read marker prefix + code (skip 0xFF fill bytes) from 64 KiB buffered window
+        let .Some(m_off) = bw_ensure(mut bw, fd, pos, 2u64) else { return .None }
+        let v = bw.buf.view_of()
+        if v[m_off] != 255u8 { return .None }
+        let marker = v[m_off + 1u64]
         pos = pos + 2u64
         while marker == 255u8 && pos < file_size {
-            b2.clear()
-            let mn = try { std.sys.Fs.read_at(fd, pos, 1u64, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
-            if mn < 1u64 { return .None }
-            marker = b2.view_of()[0u64]
+            let .Some(f_off) = bw_ensure(mut bw, fd, pos, 1u64) else { return .None }
+            marker = bw.buf.view_of()[f_off]
             pos = pos + 1u64
         }
 
@@ -1438,33 +1495,29 @@ priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
         }
 
         if pos + 2u64 > file_size { return .None }
-        b2.clear()
-        let ln = try { std.sys.Fs.read_at(fd, pos, 2u64, mut b2)? } catch { std.sys.IoError { .. } => 0u64 }
-        if ln < 2u64 { return .None }
-        let seg_len = u16_be(b2.view_of(), 0u64)
+        let .Some(l_off) = bw_ensure(mut bw, fd, pos, 2u64) else { return .None }
+        let seg_len = u16_be(bw.buf.view_of(), l_off)
         if seg_len < 2u64 || pos + seg_len > file_size { return .None }
 
         // SOF0 (0xC0), SOF1 (0xC1), SOF2 (0xC2)
         if marker == 192u8 || marker == 193u8 || marker == 194u8 {
             let pay_len = seg_len - 2u64
             if pay_len < 6u64 || pay_len > 1024u64 { return .None }
-            let pay = std.bytes.Bytes.with_capacity(pay_len)
-            let pn = try { std.sys.Fs.read_at(fd, pos + 2u64, pay_len, mut pay)? } catch { std.sys.IoError { .. } => 0u64 }
-            if pn < 6u64 { return .None }
-            let pv = pay.view_of()
-            let height = u16_be(pv, 1u64)
-            let width = u16_be(pv, 3u64)
-            let ncomp = pv[5u64]
+            let .Some(p_off) = bw_ensure(mut bw, fd, pos + 2u64, pay_len) else { return .None }
+            let pv = bw.buf.view_of()
+            let height = u16_be(pv, p_off + 1u64)
+            let width = u16_be(pv, p_off + 3u64)
+            let ncomp = pv[p_off + 5u64]
             if width == 0u64 || height == 0u64 { return .None }
 
             let pix_fmt = if ncomp == 1u8 {
                 "gray"
-            } else if ncomp == 3u8 && pn >= 15u64 {
-                let y_hv = pv[7u64]
+            } else if ncomp == 3u8 && pay_len >= 15u64 {
+                let y_hv = pv[p_off + 7u64]
                 let hy = y_hv >> 4u8
                 let vy = y_hv & 15u8
-                let cb_hv = pv[10u64]
-                let cr_hv = pv[13u64]
+                let cb_hv = pv[p_off + 10u64]
+                let cr_hv = pv[p_off + 13u64]
                 if cb_hv == 17u8 && cr_hv == 17u8 {
                     if hy == 2u8 && vy == 2u8 {
                         "yuvj420p"
@@ -1532,32 +1585,28 @@ priv fn probe_jpeg(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
 
 priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo> needs { std.sys.Fs } {
     if file_size < 20u64 { return .None }
-    let hdr = std.bytes.Bytes.with_capacity(16u64)
+    let bw = bw_new(file_size)
     let pos: u64 = 12u64
     let steps: u64 = 0u64
 
     while pos + 8u64 <= file_size && steps < 64u64 {
         steps = steps + 1u64
-        hdr.clear()
-        let n = try { std.sys.Fs.read_at(fd, pos, 8u64, mut hdr)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n < 8u64 { return .None }
-        let hv = hdr.view_of()
-        let cid = tag4(hv, 0u64)
-        let csz = u32_le(hv, 4u64)
+        let .Some(h_off) = bw_ensure(mut bw, fd, pos, 8u64) else { return .None }
+        let hv = bw.buf.view_of()
+        let cid = u32_be4(hv, h_off)
+        let csz = u32_le(hv, h_off + 4u64)
         let pay_off = pos + 8u64
         if pay_off + csz > file_size { return .None }
 
-        if cid == "VP8X" && csz >= 10u64 {
-            let pbuf = std.bytes.Bytes.with_capacity(10u64)
-            let pn = try { std.sys.Fs.read_at(fd, pay_off, 10u64, mut pbuf)? } catch { std.sys.IoError { .. } => 0u64 }
-            if pn < 10u64 { return .None }
-            let pv = pbuf.view_of()
-            let flags = pv[0u64]
+        if cid == FOURCC_VP8X && csz >= 10u64 {
+            let .Some(p_off) = bw_ensure(mut bw, fd, pay_off, 10u64) else { return .None }
+            let pv = bw.buf.view_of()
+            let flags = pv[p_off]
             // Animated WebP: let real ffprobe handle animation frames/duration
             if (flags & 2u8) != 0u8 { return .None }
             let has_alpha = (flags & 16u8) != 0u8
-            let width = u24_le(pv, 4u64) + 1u64
-            let height = u24_le(pv, 7u64) + 1u64
+            let width = u24_le(pv, p_off + 4u64) + 1u64
+            let height = u24_le(pv, p_off + 7u64) + 1u64
             let pix_fmt = if has_alpha { "yuva420p" } else { "yuv420p" }
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
@@ -1596,17 +1645,15 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                 faststart: .None,
                 streams,
             })
-        } else if cid == "VP8 " && csz >= 10u64 {
-            let pbuf = std.bytes.Bytes.with_capacity(10u64)
-            let pn = try { std.sys.Fs.read_at(fd, pay_off, 10u64, mut pbuf)? } catch { std.sys.IoError { .. } => 0u64 }
-            if pn < 10u64 { return .None }
-            let pv = pbuf.view_of()
+        } else if cid == FOURCC_VP8_ && csz >= 10u64 {
+            let .Some(p_off) = bw_ensure(mut bw, fd, pay_off, 10u64) else { return .None }
+            let pv = bw.buf.view_of()
             // Start code: 0x9D 0x01 0x2A
-            if pv[3u64] != 157u8 || pv[4u64] != 1u8 || pv[5u64] != 42u8 {
+            if pv[p_off + 3u64] != 157u8 || pv[p_off + 4u64] != 1u8 || pv[p_off + 5u64] != 42u8 {
                 return .None
             }
-            let width = u16_le(pv, 6u64) & 16383u64
-            let height = u16_le(pv, 8u64) & 16383u64
+            let width = u16_le(pv, p_off + 6u64) & 16383u64
+            let height = u16_le(pv, p_off + 8u64) & 16383u64
             if width == 0u64 || height == 0u64 { return .None }
             let streams: Vec<StreamInfo> = [
                 StreamInfo {
@@ -1645,13 +1692,11 @@ priv fn probe_webp(fd: std.os.Fd, path: str, file_size: u64) -> Option<MediaInfo
                 faststart: .None,
                 streams,
             })
-        } else if cid == "VP8L" && csz >= 5u64 {
-            let pbuf = std.bytes.Bytes.with_capacity(5u64)
-            let pn = try { std.sys.Fs.read_at(fd, pay_off, 5u64, mut pbuf)? } catch { std.sys.IoError { .. } => 0u64 }
-            if pn < 5u64 { return .None }
-            let pv = pbuf.view_of()
-            if pv[0u64] != 47u8 { return .None } // 0x2F signature
-            let bits = u32_le(pv, 1u64)
+        } else if cid == FOURCC_VP8L && csz >= 5u64 {
+            let .Some(p_off) = bw_ensure(mut bw, fd, pay_off, 5u64) else { return .None }
+            let pv = bw.buf.view_of()
+            if pv[p_off] != 47u8 { return .None } // 0x2F signature
+            let bits = u32_le(pv, p_off + 1u64)
             let width = (bits & 16383u64) + 1u64
             let height = ((bits >> 14u64) & 16383u64) + 1u64
             let streams: Vec<StreamInfo> = [
@@ -2818,6 +2863,7 @@ priv fn parse_trak_packets(
     end: u64,
     stream_index: u64,
     file_size: u64,
+    nokey_only: bool,
     mut out_packets: Vec<PacketInfo>,
 ) -> Option<bool> {
     let is_video = false
@@ -2844,7 +2890,7 @@ priv fn parse_trak_packets(
 
     let stsz_const: u64 = 0u64
     let stsz_count: u64 = 0u64
-    let stsz_sizes: Vec<u64> = []
+    let stsz_off: u64 = 0u64
     let has_stsz = false
 
     let chunk_offsets: Vec<u64> = []
@@ -2864,11 +2910,11 @@ priv fn parse_trak_packets(
             size32
         }
         if bsize < hdr || pos + bsize > end { return .None }
-        let kind = tag4(d, pos + 4u64)
+        let kind = u32_be4(d, pos + 4u64)
         let bstart = pos + hdr
         let bend = pos + bsize
 
-        if kind == "edts" {
+        if kind == ffmpeg_blood.isobmff.BOX_EDTS {
             let ep = bstart
             while ep + 8u64 <= bend {
                 let esz32 = u32_be(d, ep)
@@ -2879,7 +2925,7 @@ priv fn parse_trak_packets(
                     u64_be(d, ep + 8u64)
                 } else { esz32 }
                 if esz < ehdr || ep + esz > bend { return .None }
-                if tag4(d, ep + 4u64) == "elst" {
+                if u32_be4(d, ep + 4u64) == ffmpeg_blood.isobmff.BOX_ELST {
                     let es = ep + ehdr
                     let ee = ep + esz
                     if es + 8u64 <= ee {
@@ -2914,7 +2960,7 @@ priv fn parse_trak_packets(
                 }
                 ep = ep + esz
             }
-        } else if kind == "mdia" {
+        } else if kind == ffmpeg_blood.isobmff.BOX_MDIA {
             let mp = bstart
             while mp + 8u64 <= bend {
                 let msz32 = u32_be(d, mp)
@@ -2925,21 +2971,20 @@ priv fn parse_trak_packets(
                     u64_be(d, mp + 8u64)
                 } else { msz32 }
                 if msz < mhdr || mp + msz > bend { return .None }
-                let mkind = tag4(d, mp + 4u64)
+                let mkind = u32_be4(d, mp + 4u64)
                 let ms = mp + mhdr
                 let me = mp + msz
 
-                if mkind == "mdhd" && ms + 4u64 <= me {
+                if mkind == ffmpeg_blood.isobmff.BOX_MDHD && ms + 4u64 <= me {
                     let ver = d[ms]
                     if ver == 0u8 && ms + 20u64 <= me {
                         timescale = u32_be(d, ms + 12u64)
                     } else if ver == 1u8 && ms + 32u64 <= me {
                         timescale = u32_be(d, ms + 20u64)
                     }
-                } else if mkind == "hdlr" && ms + 12u64 <= me {
-                    let h = tag4(d, ms + 8u64)
-                    is_video = h == "vide"
-                } else if mkind == "minf" {
+                } else if mkind == ffmpeg_blood.isobmff.BOX_HDLR && ms + 12u64 <= me {
+                    is_video = u32_be4(d, ms + 8u64) == ffmpeg_blood.isobmff.HDL_VIDE
+                } else if mkind == ffmpeg_blood.isobmff.BOX_MINF {
                     let np = ms
                     while np + 8u64 <= me {
                         let nsz32 = u32_be(d, np)
@@ -2950,7 +2995,7 @@ priv fn parse_trak_packets(
                             u64_be(d, np + 8u64)
                         } else { nsz32 }
                         if nsz < nhdr || np + nsz > me { return .None }
-                        if tag4(d, np + 4u64) == "stbl" {
+                        if u32_be4(d, np + 4u64) == ffmpeg_blood.isobmff.BOX_STBL {
                             let sp = np + nhdr
                             let se = np + nsz
                             while sp + 8u64 <= se {
@@ -2962,11 +3007,11 @@ priv fn parse_trak_packets(
                                     u64_be(d, sp + 8u64)
                                 } else { ssz32 }
                                 if ssz < shdr || sp + ssz > se { return .None }
-                                let skind = tag4(d, sp + 4u64)
+                                let skind = u32_be4(d, sp + 4u64)
                                 let ss = sp + shdr
                                 let send = sp + ssz
 
-                                if skind == "stts" && ss + 8u64 <= send {
+                                if skind == ffmpeg_blood.isobmff.BOX_STTS && ss + 8u64 <= send {
                                     let cnt = u32_be(d, ss + 4u64)
                                     if ss + 8u64 + cnt * 8u64 > send { return .None }
                                     let ei: u64 = 0u64
@@ -2977,7 +3022,7 @@ priv fn parse_trak_packets(
                                         ei = ei + 1u64
                                     }
                                     has_stts = true
-                                } else if skind == "ctts" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_CTTS && ss + 8u64 <= send {
                                     let ver = d[ss]
                                     if ver > 1u8 { return .None }
                                     ctts_v1 = ver == 1u8
@@ -2991,7 +3036,7 @@ priv fn parse_trak_packets(
                                         ei = ei + 1u64
                                     }
                                     has_ctts = true
-                                } else if skind == "stss" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STSS && ss + 8u64 <= send {
                                     let cnt = u32_be(d, ss + 4u64)
                                     if ss + 8u64 + cnt * 4u64 > send { return .None }
                                     let ei: u64 = 0u64
@@ -3000,7 +3045,7 @@ priv fn parse_trak_packets(
                                         ei = ei + 1u64
                                     }
                                     has_stss = true
-                                } else if skind == "stsc" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STSC && ss + 8u64 <= send {
                                     let cnt = u32_be(d, ss + 4u64)
                                     if ss + 8u64 + cnt * 12u64 > send { return .None }
                                     let ei: u64 = 0u64
@@ -3014,21 +3059,17 @@ priv fn parse_trak_packets(
                                         ei = ei + 1u64
                                     }
                                     has_stsc = true
-                                } else if skind == "stsz" && ss + 12u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STSZ && ss + 12u64 <= send {
                                     let fixed_sz = u32_be(d, ss + 4u64)
                                     let cnt = u32_be(d, ss + 8u64)
                                     stsz_const = fixed_sz
                                     stsz_count = cnt
-                                    if fixed_sz == 0u64 {
-                                        if ss + 12u64 + cnt * 4u64 > send { return .None }
-                                        let ei: u64 = 0u64
-                                        while ei < cnt {
-                                            stsz_sizes.push(u32_be(d, ss + 12u64 + ei * 4u64))
-                                            ei = ei + 1u64
-                                        }
+                                    stsz_off = ss + 12u64
+                                    if fixed_sz == 0u64 && stsz_off + cnt * 4u64 > send {
+                                        return .None
                                     }
                                     has_stsz = true
-                                } else if skind == "stco" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_STCO && ss + 8u64 <= send {
                                     if has_chunks { return .None }
                                     let cnt = u32_be(d, ss + 4u64)
                                     if ss + 8u64 + cnt * 4u64 > send { return .None }
@@ -3038,7 +3079,7 @@ priv fn parse_trak_packets(
                                         ei = ei + 1u64
                                     }
                                     has_chunks = true
-                                } else if skind == "co64" && ss + 8u64 <= send {
+                                } else if skind == ffmpeg_blood.isobmff.BOX_CO64 && ss + 8u64 <= send {
                                     if has_chunks { return .None }
                                     let cnt = u32_be(d, ss + 4u64)
                                     if ss + 8u64 + cnt * 8u64 > send { return .None }
@@ -3070,63 +3111,70 @@ priv fn parse_trak_packets(
     if stsz_count == 0u64 || stsc_first.is_empty() || chunk_offsets.is_empty() {
         return .None
     }
-    if out_packets.len() + stsz_count > 500000u64 {
+    if !nokey_only && out_packets.len() + stsz_count > 500000u64 {
         return .None
     }
 
-    let deltas: Vec<u64> = Vec.with_capacity(stsz_count)
-    let ti: u64 = 0u64
-    while ti < stts_counts.len() {
-        let rc = stts_counts[ti]
-        let rd = stts_deltas[ti]
-        let ri: u64 = 0u64
-        while ri < rc {
-            if deltas.len() >= stsz_count { return .None }
-            deltas.push(rd)
-            ri = ri + 1u64
-        }
-        ti = ti + 1u64
+    // Validate RLE stts/ctts totals match stsz_count WITHOUT expanding per-sample Vecs!
+    let stts_total: u64 = 0u64
+    let ti_chk: u64 = 0u64
+    while ti_chk < stts_counts.len() {
+        stts_total = stts_total + stts_counts[ti_chk]
+        ti_chk = ti_chk + 1u64
     }
-    if deltas.len() != stsz_count {
+    if stts_total != stsz_count {
         return .None
     }
+    let first_delta: u64 = if !stts_deltas.is_empty() { stts_deltas[0u64] } else { 0u64 }
 
-    let cts_vec: Vec<i64> = []
     if has_ctts {
-        let ci: u64 = 0u64
-        while ci < ctts_counts.len() {
-            let rc = ctts_counts[ci]
-            let raw_o = ctts_offs[ci]
-            let off_i64: i64 = if ctts_v1 { sign_ext_i32(raw_o) } else { raw_o.to_i64() }
-            let ri: u64 = 0u64
-            while ri < rc {
-                if cts_vec.len() >= stsz_count { return .None }
-                cts_vec.push(off_i64)
-                ri = ri + 1u64
-            }
-            ci = ci + 1u64
+        let ctts_total: u64 = 0u64
+        let ci_chk: u64 = 0u64
+        while ci_chk < ctts_counts.len() {
+            ctts_total = ctts_total + ctts_counts[ci_chk]
+            ci_chk = ci_chk + 1u64
         }
-        if cts_vec.len() != stsz_count {
+        if ctts_total != stsz_count {
             return .None
         }
     }
 
-    let sync_flags: Vec<bool> = Vec.with_capacity(stsz_count)
-    let si: u64 = 0u64
-    while si < stsz_count {
-        sync_flags.push(!has_stss)
-        si = si + 1u64
-    }
-    if has_stss {
-        let ki: u64 = 0u64
-        while ki < stss_indices.len() {
-            let one_based = stss_indices[ki]
-            if one_based >= 1u64 && one_based <= stsz_count {
-                sync_flags[one_based - 1u64] = true
+    // Verify whether stss is strictly non-decreasing for O(1) cursor check;
+    // fall back to a compact sorted check if unsorted.
+    let stss_sorted = true
+    if has_stss && stss_indices.len() > 1u64 {
+        let ksi: u64 = 1u64
+        while ksi < stss_indices.len() {
+            if stss_indices[ksi] < stss_indices[ksi - 1u64] {
+                stss_sorted = false
+                break
             }
-            ki = ki + 1u64
+            ksi = ksi + 1u64
         }
     }
+    let sync_fallback: Vec<bool> = []
+    if has_stss && !stss_sorted {
+        let sfi: u64 = 0u64
+        while sfi < stsz_count {
+            sync_fallback.push(false)
+            sfi = sfi + 1u64
+        }
+        let sfi2: u64 = 0u64
+        while sfi2 < stss_indices.len() {
+            let ob = stss_indices[sfi2]
+            if ob >= 1u64 && ob <= stsz_count {
+                sync_fallback[ob - 1u64] = true
+            }
+            sfi2 = sfi2 + 1u64
+        }
+    }
+
+    // Zero-expansion O(1) amortized RLE SampleCursor traversal!
+    let stts_run: u64 = 0u64
+    let stts_rem: u64 = if !stts_counts.is_empty() { stts_counts[0u64] } else { 0u64 }
+    let ctts_run: u64 = 0u64
+    let ctts_rem: u64 = if has_ctts && !ctts_counts.is_empty() { ctts_counts[0u64] } else { 0u64 }
+    let stss_pos: u64 = 0u64
 
     let raw_dts: i64 = 0i64
     let sample_idx: u64 = 0u64
@@ -3141,31 +3189,71 @@ priv fn parse_trak_packets(
         let cur_off = chunk_offsets[ci]
         let k: u64 = 0u64
         while k < spc && sample_idx < stsz_count {
-            let sz = if stsz_const > 0u64 { stsz_const } else { stsz_sizes[sample_idx] }
+            let sz = if stsz_const > 0u64 { stsz_const } else { u32_be(d, stsz_off + sample_idx * 4u64) }
             if cur_off + sz > file_size { return .None }
-            let dur = deltas[sample_idx]
-            let dts = raw_dts - elst_media_time
-            let c_off: i64 = if has_ctts { cts_vec[sample_idx] } else { 0i64 }
-            let pts = dts + c_off
-            let is_discard = !is_video && has_elst && elst_media_time > 0i64 && pts < 0i64
-            let is_tail_skip = !is_video
-                && has_elst
-                && elst_media_time > 0i64
-                && sample_idx + 1u64 == stsz_count
-                && stsz_count > 1u64
-                && dur < deltas[0u64]
-            out_packets.push(PacketInfo {
-                stream_index,
-                pts,
-                dts,
-                duration: dur,
-                size: sz,
-                pos: cur_off,
-                timescale,
-                is_key: sync_flags[sample_idx],
-                is_discard,
-                has_side_data: is_discard || is_tail_skip,
-            })
+
+            // Duration from RLE stts
+            while stts_rem == 0u64 && stts_run + 1u64 < stts_counts.len() {
+                stts_run = stts_run + 1u64
+                stts_rem = stts_counts[stts_run]
+            }
+            let dur = stts_deltas[stts_run]
+            if stts_rem > 0u64 { stts_rem = stts_rem - 1u64 }
+
+            // Composition offset from RLE ctts
+            let c_off: i64 = 0i64
+            if has_ctts {
+                while ctts_rem == 0u64 && ctts_run + 1u64 < ctts_counts.len() {
+                    ctts_run = ctts_run + 1u64
+                    ctts_rem = ctts_counts[ctts_run]
+                }
+                let raw_o = ctts_offs[ctts_run]
+                c_off = if ctts_v1 { sign_ext_i32(raw_o) } else { raw_o.to_i64() }
+                if ctts_rem > 0u64 { ctts_rem = ctts_rem - 1u64 }
+            }
+
+            // Keyframe check
+            let is_key = !has_stss
+            if has_stss {
+                if stss_sorted {
+                    let one_based = sample_idx + 1u64
+                    while stss_pos < stss_indices.len() && stss_indices[stss_pos] < one_based {
+                        stss_pos = stss_pos + 1u64
+                    }
+                    if stss_pos < stss_indices.len() && stss_indices[stss_pos] == one_based {
+                        is_key = true
+                    }
+                } else {
+                    is_key = sync_fallback[sample_idx]
+                }
+            }
+
+            // Early keyframe filtering: skip non-keyframe allocations completely!
+            if !nokey_only || is_key {
+                if out_packets.len() >= 500000u64 { return .None }
+                let dts = raw_dts - elst_media_time
+                let pts = dts + c_off
+                let is_discard = !is_video && has_elst && elst_media_time > 0i64 && pts < 0i64
+                let is_tail_skip = !is_video
+                    && has_elst
+                    && elst_media_time > 0i64
+                    && sample_idx + 1u64 == stsz_count
+                    && stsz_count > 1u64
+                    && dur < first_delta
+                out_packets.push(PacketInfo {
+                    stream_index,
+                    pts,
+                    dts,
+                    duration: dur,
+                    size: sz,
+                    pos: cur_off,
+                    timescale,
+                    is_key,
+                    is_discard,
+                    has_side_data: is_discard || is_tail_skip,
+                })
+            }
+
             raw_dts = raw_dts + dur.to_i64()
             cur_off = cur_off + sz
             sample_idx = sample_idx + 1u64
@@ -3235,10 +3323,11 @@ priv fn sort_packets_by_pos(mut pkts: Vec<PacketInfo>) {
 }
 
 /// Inspect a non-fragmented MP4/MOV file's packet table natively in pure Blood (zero subprocesses).
-/// Returns `(Some((info, packets)), "")` on success, or `(.None, reason)` to fall back safely.
-pub fn inspect_mp4_packets_with_reason(
+/// When `nokey_only` is true, non-keyframes are filtered out during RLE traversal with zero wasted allocations.
+pub fn inspect_mp4_packets_filtered_with_reason(
     path: str,
     select_stream: Option<str>,
+    nokey_only: bool,
 ) -> (Option<(MediaInfo, Vec<PacketInfo>)>, str) needs { std.sys.Fs } {
     let fd_opt: Option<std.os.Fd> = try {
         Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
@@ -3263,8 +3352,12 @@ pub fn inspect_mp4_packets_with_reason(
         let _ = close_fd_quiet(move fd)
         return (.None, "too_small")
     }
-    let box_kind = tag4(magic.view_of(), 4u64)
-    if box_kind != "ftyp" && box_kind != "moov" && box_kind != "mdat" && box_kind != "wide" && box_kind != "free" {
+    let box_kind = u32_be4(magic.view_of(), 4u64)
+    if box_kind != ffmpeg_blood.isobmff.BOX_FTYP
+        && box_kind != ffmpeg_blood.isobmff.BOX_MOOV
+        && box_kind != ffmpeg_blood.isobmff.BOX_MDAT
+        && box_kind != ffmpeg_blood.isobmff.BOX_WIDE
+        && box_kind != ffmpeg_blood.isobmff.BOX_FREE {
         let _ = close_fd_quiet(move fd)
         return (.None, "unsupported_container")
     }
@@ -3296,7 +3389,7 @@ pub fn inspect_mp4_packets_with_reason(
         return (.None, "parse_failed")
     }
     let moov_box = boxes[mi]
-    if moov_box.size > 33554432u64 {
+    if moov_box.size > ffmpeg_blood.isobmff.MAX_MOOV_BYTES {
         let _ = close_fd_quiet(move fd)
         return (.None, "moov_too_large")
     }
@@ -3315,6 +3408,8 @@ pub fn inspect_mp4_packets_with_reason(
     let d = moov_buf.view_of()
     let mvhd_timescale: u64 = 0u64
     let mvhd_dur: u64 = 0u64
+    let trak_starts: Vec<u64> = []
+    let trak_ends: Vec<u64> = []
     let pos = moov_box.header_size
     while pos + 8u64 <= moov_box.size {
         let sz32 = u32_be(d, pos)
@@ -3325,12 +3420,12 @@ pub fn inspect_mp4_packets_with_reason(
             u64_be(d, pos + 8u64)
         } else { sz32 }
         if sz < hdr || pos + sz > moov_box.size { break }
-        let kind = tag4(d, pos + 4u64)
+        let kind = u32_be4(d, pos + 4u64)
         let bs = pos + hdr
         let be = pos + sz
-        if kind == "mvex" {
+        if kind == ffmpeg_blood.isobmff.BOX_MVEX {
             return (.None, "fragmented_mp4")
-        } else if kind == "mvhd" && bs + 4u64 <= be {
+        } else if kind == ffmpeg_blood.isobmff.BOX_MVHD && bs + 4u64 <= be {
             let ver = d[bs]
             if ver == 0u8 && bs + 20u64 <= be {
                 mvhd_timescale = u32_be(d, bs + 12u64)
@@ -3339,31 +3434,24 @@ pub fn inspect_mp4_packets_with_reason(
                 mvhd_timescale = u32_be(d, bs + 20u64)
                 mvhd_dur = u64_be(d, bs + 24u64)
             }
+        } else if kind == ffmpeg_blood.isobmff.BOX_TRAK {
+            trak_starts.push(bs)
+            trak_ends.push(be)
         }
         pos = be
     }
 
     let streams: Vec<StreamInfo> = []
-    let trak_starts: Vec<u64> = []
-    let trak_ends: Vec<u64> = []
-    pos = moov_box.header_size
-    while pos + 8u64 <= moov_box.size {
-        let sz32 = u32_be(d, pos)
-        let hdr: u64 = 8u64
-        let sz: u64 = if sz32 == 0u64 { moov_box.size - pos } else if sz32 == 1u64 {
-            if pos + 16u64 > moov_box.size { break }
-            hdr = 16u64
-            u64_be(d, pos + 8u64)
-        } else { sz32 }
-        if sz < hdr || pos + sz > moov_box.size { break }
-        if tag4(d, pos + 4u64) == "trak" {
-            if parse_trak(d, pos + hdr, pos + sz, streams.len(), mvhd_timescale, true) is .Some(st) {
-                streams.push(move st)
-                trak_starts.push(pos + hdr)
-                trak_ends.push(pos + sz)
-            }
+    let matched_starts: Vec<u64> = []
+    let matched_ends: Vec<u64> = []
+    let ti: u64 = 0u64
+    while ti < trak_starts.len() {
+        if parse_trak(d, trak_starts[ti], trak_ends[ti], streams.len(), mvhd_timescale, true) is .Some(st) {
+            streams.push(move st)
+            matched_starts.push(trak_starts[ti])
+            matched_ends.push(trak_ends[ti])
         }
-        pos = pos + sz
+        ti = ti + 1u64
     }
 
     if streams.is_empty() {
@@ -3376,7 +3464,7 @@ pub fn inspect_mp4_packets_with_reason(
     while si < streams.len() {
         if stream_matches_selector(streams, si, select_stream) {
             matched_count = matched_count + 1u64
-            if parse_trak_packets(d, trak_starts[si], trak_ends[si], si, file_size, mut packets).is_none() {
+            if parse_trak_packets(d, matched_starts[si], matched_ends[si], si, file_size, nokey_only, mut packets).is_none() {
                 return (.None, "packet_parse_failed")
             }
         }
@@ -3417,6 +3505,15 @@ pub fn inspect_mp4_packets_with_reason(
         streams,
     }
     (.Some((info, packets)), "")
+}
+
+/// Inspect a non-fragmented MP4/MOV file's packet table natively in pure Blood (zero subprocesses).
+/// Returns `(Some((info, packets)), "")` on success, or `(.None, reason)` to fall back safely.
+pub fn inspect_mp4_packets_with_reason(
+    path: str,
+    select_stream: Option<str>,
+) -> (Option<(MediaInfo, Vec<PacketInfo>)>, str) needs { std.sys.Fs } {
+    inspect_mp4_packets_filtered_with_reason(path, select_stream, false)
 }
 
 priv fn sort_packets_by_pts(mut pkts: Vec<PacketInfo>) {
@@ -3474,12 +3571,13 @@ priv fn sort_packets_by_pts(mut pkts: Vec<PacketInfo>) {
 
 /// Inspect a non-fragmented MP4/MOV file's presentation-order video frame table natively
 /// from `stts`/`ctts`/`stss`/`elst`/`mdhd` (zero subprocess spawn, zero pixel decode).
-/// Falls back cleanly for non-video streams, fragmented MP4s, negative pre-roll PTS, or clipping edit lists.
-pub fn inspect_mp4_frames_with_reason(
+/// When `nokey_only` is true, skips non-keyframes during RLE traversal (`-skip_frame nokey`).
+pub fn inspect_mp4_frames_filtered_with_reason(
     path: str,
     select_stream: Option<str>,
+    nokey_only: bool,
 ) -> (Option<(MediaInfo, Vec<PacketInfo>)>, str) needs { std.sys.Fs } {
-    let inspected = inspect_mp4_packets_with_reason(path, select_stream)
+    let inspected = inspect_mp4_packets_filtered_with_reason(path, select_stream, nokey_only)
     let .Some(pair) = inspected.0 else {
         return (.None, inspected.1)
     }
@@ -3514,6 +3612,13 @@ pub fn inspect_mp4_frames_with_reason(
     (.Some((info, frames)), "")
 }
 
+pub fn inspect_mp4_frames_with_reason(
+    path: str,
+    select_stream: Option<str>,
+) -> (Option<(MediaInfo, Vec<PacketInfo>)>, str) needs { std.sys.Fs } {
+    inspect_mp4_frames_filtered_with_reason(path, select_stream, false)
+}
+
 pub struct ProbeParseResult {
     pub query: Option<ProbeQuery>,
     pub fallback_reason: str,
@@ -3540,6 +3645,7 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
     let output_format = OutputFormat.Default
     let noprint_wrappers = false
     let nokey = false
+    let skip_frame_nokey = false
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -3548,6 +3654,16 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
             i = i + 1u64
         } else if (a == "-v" || a == "-loglevel") && i + 1u64 < args.len() {
             i = i + 2u64
+        } else if a == "-skip_frame" && i + 1u64 < args.len() {
+            let sf = args[i + 1u64]
+            if sf == "nokey" {
+                skip_frame_nokey = true
+                i = i + 2u64
+            } else if sf == "default" || sf == "none" {
+                i = i + 2u64
+            } else {
+                return ProbeParseResult { query: .None, fallback_reason: "unsupported_flag" }
+            }
         } else if a == "-show_format" {
             show_format = true
             i = i + 1u64
@@ -3715,6 +3831,7 @@ pub fn parse_ffprobe_args_with_reason(args: Vec<str>) -> ProbeParseResult {
             output_format,
             noprint_wrappers,
             nokey,
+            skip_frame_nokey,
         }),
         fallback_reason: "",
     }

@@ -1,0 +1,959 @@
+namespace ffmpeg_blood.adaptive_hls
+
+// Pure-Blood Adaptive HLS v7 / CMAF (fMP4) Packager — ZERO external dependencies.
+//
+// Given one or more MP4 renditions (e.g. 2k60 HEVC + 1080p60 HEVC + 720p60 H.264),
+// emits a standards-compliant adaptive stream directly in milliseconds:
+//   - `<out_dir>/master.m3u8`        (HLS v7 master playlist w/ CODECS, RESOLUTION, FRAME-RATE, BANDWIDTH, AVERAGE-BANDWIDTH)
+//   - `<out_dir>/<variant>/init.mp4` (CMAF initialization segment: ftyp + moov w/ verbatim stsd + mvex/trex)
+//   - `<out_dir>/<variant>/seg_NNNN.m4s` (keyframe-aligned moof/mdat fragments)
+//     OR `<out_dir>/<variant>/stream.mp4` with `#EXT-X-BYTERANGE` in `--byte-range` mode
+//   - `<out_dir>/<variant>/index.m3u8` (VOD variant playlist with `#EXT-X-MAP`, `#EXT-X-INDEPENDENT-SEGMENTS`)
+//
+// Compatible with Safari, macOS QuickTime, iOS AVPlayer, hls.js, and ffprobe.
+
+pub struct PackOptions {
+    pub target_seg_us: u64,   // e.g. 2_000_000 (2s)
+    pub byte_range: bool,     // single stream.mp4 + EXT-X-BYTERANGE vs seg_NNNN.m4s files
+}
+
+pub struct VariantResult {
+    pub name: str,
+    pub playlist_rel: str,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u64,
+    pub fps_den: u64,
+    pub codecs: str,
+    pub avg_bandwidth_bps: u64,
+    pub peak_bandwidth_bps: u64,
+    pub segment_count: u64,
+    pub total_bytes: u64,
+    pub init_bytes: u64,
+    pub duration_us: u64,
+    pub has_audio: bool,
+    pub byte_range: bool,
+}
+
+pub struct LadderResult {
+    pub out_dir: str,
+    pub master_playlist: str,
+    pub variants: Vec<VariantResult>,
+}
+
+// ---------- Box building helpers (exact size patching) ----------
+
+priv fn begin_box(mut buf: std.bytes.Bytes, tag: u32) -> u64 {
+    let off = buf.len()
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(tag)
+    off
+}
+
+priv fn end_box(mut buf: std.bytes.Bytes, off: u64) {
+    let size = (buf.len() - off).to_u32()
+    let slice = buf.slice_mut(off, off + 4u64)
+    ffmpeg_blood.isobmff.put_u32_be(mut slice, 0u64, size)
+}
+
+priv fn push_empty_fullbox(mut buf: std.bytes.Bytes, tag: u32) {
+    let off = begin_box(mut buf, tag)
+    buf.push_u32_be(0u32) // version + flags
+    buf.push_u32_be(0u32) // entry_count = 0
+    end_box(mut buf, off)
+}
+
+priv fn push_empty_stsz(mut buf: std.bytes.Bytes) {
+    let off = begin_box(mut buf, ffmpeg_blood.isobmff.BOX_STSZ)
+    buf.push_u32_be(0u32) // version + flags
+    buf.push_u32_be(0u32) // sample_size = 0
+    buf.push_u32_be(0u32) // sample_count = 0
+    end_box(mut buf, off)
+}
+
+priv fn push_identity_matrix(mut buf: std.bytes.Bytes) {
+    buf.push_u32_be(0x00010000u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0x00010000u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(0x40000000u32)
+}
+
+// ---------- Formatting helpers ----------
+
+pub fn fmt_fixed_us(us: u64, decimals: u64) -> str {
+    let secs = us / 1000000u64
+    let frac_us = us % 1000000u64
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u64(secs)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div: u64 = 100000u64
+        let i: u64 = 0u64
+        while i < decimals && div >= 1u64 {
+            let digit = (frac_us / div) % 10u64
+            out.push_byte((48u64 + digit).to_u8())
+            div = div / 10u64
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0.000000" }
+}
+
+pub fn fmt_fps_3dp(num: u64, den: u64) -> str {
+    if den == 0u64 {
+        return "30.000"
+    }
+    let scaled = (num * 1000u64 + den / 2u64) / den
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    out.push_byte((48u64 + (frac / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (frac / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + frac % 10u64).to_u8())
+    try { out.to_str()? } catch { std.Malformed { .. } => "30.000" }
+}
+
+priv fn fmt_seg_name(idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_str("seg_")
+    if idx < 10u64 {
+        out.push_str("000")
+    } else if idx < 100u64 {
+        out.push_str("00")
+    } else if idx < 1000u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(idx)
+    out.push_str(".m4s")
+    try { out.to_str()? } catch { std.Malformed { .. } => "seg_0000.m4s" }
+}
+
+// ---------- CMAF init.mp4 builder ----------
+
+/// Zero out duration inside a copied `tkhd` or `mdhd` box (required for fragmented MP4).
+priv fn zero_header_duration(mut box_bytes: [u8], is_tkhd: bool) {
+    if box_bytes.len() < 12u64 {
+        return
+    }
+    let sz32 = ffmpeg_blood.isobmff.read_u32_be(box_bytes, 0u64).to_u64()
+    let hdr: u64 = if sz32 == 1u64 { 16u64 } else { 8u64 }
+    if hdr + 4u64 > box_bytes.len() {
+        return
+    }
+    let ver = box_bytes[hdr]
+    if is_tkhd {
+        if ver == 0u8 && hdr + 24u64 <= box_bytes.len() {
+            ffmpeg_blood.isobmff.put_u32_be(mut box_bytes, hdr + 20u64, 0u32)
+        } else if ver == 1u8 && hdr + 36u64 <= box_bytes.len() {
+            ffmpeg_blood.isobmff.put_u64_be(mut box_bytes, hdr + 28u64, 0u64)
+        }
+    } else {
+        // mdhd
+        if ver == 0u8 && hdr + 20u64 <= box_bytes.len() {
+            ffmpeg_blood.isobmff.put_u32_be(mut box_bytes, hdr + 16u64, 0u32)
+        } else if ver == 1u8 && hdr + 32u64 <= box_bytes.len() {
+            ffmpeg_blood.isobmff.put_u64_be(mut box_bytes, hdr + 24u64, 0u64)
+        }
+    }
+}
+
+/// Build a standards-compliant CMAF initialization segment (`ftyp` + `moov` w/ `mvex`/`trex`).
+/// Copies `tkhd`, `hdlr`, and `stsd` verbatim from the source `moov` so codec parameter sets
+/// (`avcC`, `hvcC`, `av1C`, `colr`, `pasp`, `esds`) are 100% lossless!
+pub fn build_cmaf_init_mp4(analysis: ffmpeg_blood.isobmff.MediaAnalysis) -> std.bytes.Bytes {
+    let moov_view = analysis.moov_bytes.view_of()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+
+    // ftyp: major=iso6, minor=512, compatible=[iso6, isom, mp41, cmfc]
+    let ftyp = begin_box(mut out, ffmpeg_blood.isobmff.BOX_FTYP)
+    out.push_u32_be(0x69736F36u32) // "iso6"
+    out.push_u32_be(512u32)
+    out.push_u32_be(0x69736F36u32) // "iso6"
+    out.push_u32_be(0x69736F6Du32) // "isom"
+    out.push_u32_be(0x6D703431u32) // "mp41"
+    out.push_u32_be(0x636D6663u32) // "cmfc"
+    end_box(mut out, ftyp)
+
+    let moov = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MOOV)
+
+    // mvhd (version 0, duration = 0 for fragmented MP4)
+    let max_tid: u32 = 0u32
+    let ti: u64 = 0u64
+    while ti < analysis.tracks.len() {
+        if analysis.tracks[ti].track_id > max_tid {
+            max_tid = analysis.tracks[ti].track_id
+        }
+        ti = ti + 1u64
+    }
+    let mvhd = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MVHD)
+    out.push_u32_be(0u32) // version 0, flags 0
+    out.push_u32_be(0u32) // creation_time
+    out.push_u32_be(0u32) // modification_time
+    out.push_u32_be(if analysis.mvhd_timescale > 0u32 { analysis.mvhd_timescale } else { 1000u32 })
+    out.push_u32_be(0u32) // duration = 0
+    out.push_u32_be(0x00010000u32) // rate = 1.0
+    out.push_u16_be(0x0100u16)     // volume = 1.0
+    out.push_u16_be(0u16)          // reserved
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    push_identity_matrix(mut out)
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        out.push_u32_be(0u32) // pre_defined[6]
+        pi = pi + 1u64
+    }
+    out.push_u32_be(max_tid + 1u32) // next_track_id
+    end_box(mut out, mvhd)
+
+    // Tracks
+    let k: u64 = 0u64
+    while k < analysis.tracks.len() {
+        let tr = analysis.tracks[k]
+        let trak = begin_box(mut out, ffmpeg_blood.isobmff.BOX_TRAK)
+
+        // Verbatim tkhd with duration zeroed
+        let tkhd_start = out.len()
+        out.push_bytes(moov_view[tr.tkhd_offset..(tr.tkhd_offset + tr.tkhd_size)])
+        let tkhd_end = out.len()
+        zero_header_duration(mut out.slice_mut(tkhd_start, tkhd_end), true)
+
+        let mdia = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MDIA)
+
+        // mdhd (version 0, duration = 0, language = 'und')
+        let mdhd = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MDHD)
+        out.push_u32_be(0u32) // version 0, flags 0
+        out.push_u32_be(0u32) // creation_time
+        out.push_u32_be(0u32) // modification_time
+        out.push_u32_be(tr.timescale)
+        out.push_u32_be(0u32) // duration = 0
+        out.push_u16_be(0x55C4u16) // 'und'
+        out.push_u16_be(0u16)      // pre_defined
+        end_box(mut out, mdhd)
+
+        // Verbatim hdlr
+        out.push_bytes(moov_view[tr.hdlr_offset..(tr.hdlr_offset + tr.hdlr_size)])
+
+        let minf = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MINF)
+        if tr.handler == ffmpeg_blood.isobmff.HDL_VIDE {
+            let vmhd = begin_box(mut out, ffmpeg_blood.isobmff.BOX_VMHD)
+            out.push_u32_be(1u32) // version 0, flags 1
+            out.push_u16_be(0u16) // graphicsmode
+            out.push_u16_be(0u16) // opcolor[0]
+            out.push_u16_be(0u16) // opcolor[1]
+            out.push_u16_be(0u16) // opcolor[2]
+            end_box(mut out, vmhd)
+        } else {
+            let smhd = begin_box(mut out, ffmpeg_blood.isobmff.BOX_SMHD)
+            out.push_u32_be(0u32) // version 0, flags 0
+            out.push_u16_be(0u16) // balance
+            out.push_u16_be(0u16) // reserved
+            end_box(mut out, smhd)
+        }
+
+        // dinf / dref / url (self-contained)
+        let dinf = begin_box(mut out, ffmpeg_blood.isobmff.BOX_DINF)
+        let dref = begin_box(mut out, 0x64726566u32) // "dref"
+        out.push_u32_be(0u32)
+        out.push_u32_be(1u32)
+        let url = begin_box(mut out, 0x75726C20u32) // "url "
+        out.push_u32_be(1u32) // flag = self-contained
+        end_box(mut out, url)
+        end_box(mut out, dref)
+        end_box(mut out, dinf)
+
+        // stbl: verbatim stsd + empty stts, stsc, stsz, stco
+        let stbl = begin_box(mut out, ffmpeg_blood.isobmff.BOX_STBL)
+        out.push_bytes(moov_view[tr.stsd_offset..(tr.stsd_offset + tr.stsd_size)])
+        push_empty_fullbox(mut out, ffmpeg_blood.isobmff.BOX_STTS)
+        push_empty_fullbox(mut out, ffmpeg_blood.isobmff.BOX_STSC)
+        push_empty_stsz(mut out)
+        push_empty_fullbox(mut out, ffmpeg_blood.isobmff.BOX_STCO)
+        end_box(mut out, stbl)
+
+        end_box(mut out, minf)
+        end_box(mut out, mdia)
+        end_box(mut out, trak)
+        k = k + 1u64
+    }
+
+    // mvex / trex (one per track)
+    let mvex = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MVEX)
+    let mi: u64 = 0u64
+    while mi < analysis.tracks.len() {
+        let trex = begin_box(mut out, 0x74726578u32) // "trex"
+        out.push_u32_be(0u32) // version 0, flags 0
+        out.push_u32_be(analysis.tracks[mi].track_id)
+        out.push_u32_be(1u32) // default_sample_description_index
+        out.push_u32_be(0u32) // default_sample_duration
+        out.push_u32_be(0u32) // default_sample_size
+        out.push_u32_be(0u32) // default_sample_flags
+        end_box(mut out, trex)
+        mi = mi + 1u64
+    }
+    end_box(mut out, mvex)
+
+    end_box(mut out, moov)
+    out
+}
+
+// ---------- Segment moof + mdat builder ----------
+
+pub struct TrackFragment {
+    pub track_id: u32,
+    pub is_video: bool,
+    pub has_ctts: bool,
+    pub use_signed_cts: bool,
+    pub base_dts: u64,
+    pub samples: Vec<ffmpeg_blood.isobmff.SampleStep>,
+}
+
+priv fn push_trun_into(mut buf: std.bytes.Bytes, tf: TrackFragment) -> u64 {
+    let flags: u32 = 0x000001u32 | 0x000100u32 | 0x000200u32 // data_offset | duration | size
+    if tf.is_video {
+        flags = flags | 0x000400u32 // sample_flags
+    }
+    if tf.has_ctts {
+        flags = flags | 0x000800u32 // composition_time_offset
+    }
+    let version: u8 = if tf.has_ctts && tf.use_signed_cts { 1u8 } else { 0u8 }
+    let off = begin_box(mut buf, 0x7472756Eu32) // "trun"
+    buf.push_u32_be(((version.to_u32()) << 24u32) | flags)
+    buf.push_u32_be(tf.samples.len().to_u32())
+    let data_offset_pos = buf.len()
+    buf.push_u32_be(0u32) // placeholder patched after moof size is finalized
+
+    let i: u64 = 0u64
+    while i < tf.samples.len() {
+        let s = tf.samples[i]
+        buf.push_u32_be(s.duration)
+        buf.push_u32_be(s.size)
+        if tf.is_video {
+            let sflags: u32 = if s.is_key { 0x02000000u32 } else { 0x01010000u32 }
+            buf.push_u32_be(sflags)
+        }
+        if tf.has_ctts {
+            buf.push_u32_be(s.cts_offset.to_u32())
+        }
+        i = i + 1u64
+    }
+    end_box(mut buf, off)
+    data_offset_pos
+}
+
+/// Build the `moof` box + `mdat` 8-byte header for a segment's track fragments.
+/// Returns `(moof_plus_mdat_hdr, total_payload_bytes)`.
+pub fn build_segment_moof_and_mdat_hdr(seq_num: u32, frags: [TrackFragment]) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let moof_off = begin_box(mut out, ffmpeg_blood.isobmff.BOX_MOOF)
+
+    let mfhd = begin_box(mut out, 0x6D666864u32) // "mfhd"
+    out.push_u32_be(0u32)
+    out.push_u32_be(seq_num)
+    end_box(mut out, mfhd)
+
+    let data_off_positions: Vec<u64> = []
+    let track_payload_sizes: Vec<u64> = []
+    let total_payload: u64 = 0u64
+
+    let fi: u64 = 0u64
+    while fi < frags.len() {
+        let tf = frags[fi]
+        let traf = begin_box(mut out, 0x74726166u32) // "traf"
+
+        let tfhd = begin_box(mut out, 0x74666864u32) // "tfhd"
+        out.push_u32_be(0x00020000u32) // default-base-is-moof
+        out.push_u32_be(tf.track_id)
+        end_box(mut out, tfhd)
+
+        let tfdt = begin_box(mut out, 0x74666474u32) // "tfdt"
+        out.push_u32_be(0x01000000u32) // version 1 (64-bit baseMediaDecodeTime)
+        out.push_u64_be(tf.base_dts)
+        end_box(mut out, tfdt)
+
+        let dop = push_trun_into(mut out, tf)
+        data_off_positions.push(dop)
+
+        let pbytes: u64 = 0u64
+        let si: u64 = 0u64
+        while si < tf.samples.len() {
+            pbytes = pbytes + tf.samples[si].size.to_u64()
+            si = si + 1u64
+        }
+        track_payload_sizes.push(pbytes)
+        total_payload = total_payload + pbytes
+
+        end_box(mut out, traf)
+        fi = fi + 1u64
+    }
+
+    end_box(mut out, moof_off)
+    let moof_size = out.len()
+    let mdat_hdr_size: u64 = 8u64
+
+    // Patch exact trun data_offset values relative to start of moof
+    let running_off = moof_size + mdat_hdr_size
+    let pi: u64 = 0u64
+    while pi < data_off_positions.len() {
+        let pos = data_off_positions[pi]
+        let slice = out.slice_mut(pos, pos + 4u64)
+        ffmpeg_blood.isobmff.put_u32_be(mut slice, 0u64, running_off.to_u32())
+        running_off = running_off + track_payload_sizes[pi]
+        pi = pi + 1u64
+    }
+
+    // Append mdat 8-byte header
+    out.push_u32_be((mdat_hdr_size + total_payload).to_u32())
+    out.push_u32_be(ffmpeg_blood.isobmff.BOX_MDAT)
+    (out, total_payload)
+}
+
+/// Coalesced sample copy from an open MP4 file: merges contiguous samples into single `read_at`+`write_all`!
+priv fn copy_samples_coalesced(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    samples: [ffmpeg_blood.isobmff.SampleStep],
+) -> bool needs { std.sys.Fs } {
+    if samples.is_empty() {
+        return true
+    }
+    let run_off = samples[0u64].file_offset
+    let run_len = samples[0u64].size.to_u64()
+    let i: u64 = 1u64
+    while i < samples.len() {
+        let s = samples[i]
+        if s.file_offset == run_off + run_len {
+            run_len = run_len + s.size.to_u64()
+        } else {
+            if !ffmpeg_blood.isobmff.copy_range(src_fd, dst_fd, run_off, run_len) {
+                return false
+            }
+            run_off = s.file_offset
+            run_len = s.size.to_u64()
+        }
+        i = i + 1u64
+    }
+    ffmpeg_blood.isobmff.copy_range(src_fd, dst_fd, run_off, run_len)
+}
+
+// ---------- In-memory packager (great for tests & small clips) ----------
+
+pub struct PackedSegment {
+    pub index: u64,
+    pub duration_us: u64,
+    pub bytes: std.bytes.Bytes,
+}
+
+pub struct PackedVariantMemory {
+    pub init_mp4: std.bytes.Bytes,
+    pub segments: Vec<PackedSegment>,
+    pub index_m3u8: str,
+    pub codecs: str,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u64,
+    pub fps_den: u64,
+    pub avg_bandwidth_bps: u64,
+    pub peak_bandwidth_bps: u64,
+    pub duration_us: u64,
+    pub has_audio: bool,
+}
+
+priv fn collect_variant_codecs(analysis: ffmpeg_blood.isobmff.MediaAnalysis) -> str {
+    let parts: Vec<str> = []
+    if analysis.video_index is .Some(vi) {
+        parts.push(analysis.tracks[vi].rfc6381_codec.clone())
+    }
+    if analysis.audio_index is .Some(ai) {
+        parts.push(analysis.tracks[ai].rfc6381_codec.clone())
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn write_variant_m3u8(
+    seg_durs_us: [u64],
+    seg_sizes: [u64],
+    init_len: u64,
+    byte_range: bool,
+) -> (str, u64, u64) {
+    let max_dur_us: u64 = 0u64
+    let max_seg_bps: u64 = 0u64
+    let total_dur_us: u64 = 0u64
+    let total_bytes: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < seg_durs_us.len() {
+        let d = seg_durs_us[i]
+        let sz = seg_sizes[i]
+        if d > max_dur_us { max_dur_us = d }
+        if d > 0u64 {
+            let bps = (sz * 8u64 * 1000000u64) / d
+            if bps > max_seg_bps { max_seg_bps = bps }
+        }
+        total_dur_us = total_dur_us + d
+        total_bytes = total_bytes + sz
+        i = i + 1u64
+    }
+    let avg_bps: u64 = if total_dur_us > 0u64 {
+        let secs_x1000 = total_dur_us / 1000u64
+        if secs_x1000 > 0u64 { (total_bytes * 8000u64) / secs_x1000 } else { 0u64 }
+    } else {
+        0u64
+    }
+    let target_dur_s = (max_dur_us + 999999u64) / 1000000u64
+    if target_dur_s == 0u64 { target_dur_s = 1u64 }
+
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${target_dur_s}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    if byte_range {
+        out.push("#EXT-X-MAP:URI=\"stream.mp4\",BYTERANGE=\"${init_len}@0\"\n")
+        let cur_off = init_len
+        let si: u64 = 0u64
+        while si < seg_durs_us.len() {
+            let dur_s = fmt_fixed_us(seg_durs_us[si], 6u64)
+            let sz = seg_sizes[si]
+            out.push("#EXTINF:${dur_s},\n#EXT-X-BYTERANGE:${sz}@${cur_off}\nstream.mp4\n")
+            cur_off = cur_off + sz
+            si = si + 1u64
+        }
+    } else {
+        out.push("#EXT-X-MAP:URI=\"init.mp4\"\n")
+        let si: u64 = 0u64
+        while si < seg_durs_us.len() {
+            let dur_s = fmt_fixed_us(seg_durs_us[si], 6u64)
+            let name = fmt_seg_name(si)
+            out.push("#EXTINF:${dur_s},\n${name}\n")
+            si = si + 1u64
+        }
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    (out, avg_bps, max_seg_bps)
+}
+
+/// Package an in-memory MP4 into CMAF `init.mp4` + `.m4s` segments + `index.m3u8` (zero I/O!).
+pub fn package_mp4_slice(data: [u8], opts: PackOptions) -> Option<PackedVariantMemory> {
+    let .Some(analysis) = ffmpeg_blood.isobmff.analyze_slice(data) else { return .None }
+    if analysis.has_moof { return .None }
+    let .Some(vi) = analysis.video_index else { return .None }
+    let vtr = analysis.tracks[vi]
+    let moov_view = analysis.moov_bytes.view_of()
+    let bounds = ffmpeg_blood.isobmff.compute_segment_boundaries(analysis.gop, vtr.timescale, opts.target_seg_us)
+    if bounds.is_empty() { return .None }
+
+    let init_mp4 = build_cmaf_init_mp4(analysis)
+    let vcur = ffmpeg_blood.isobmff.cursor_new(vtr)
+    let has_audio = analysis.audio_index.is_some()
+    let acur_opt: Option<ffmpeg_blood.isobmff.SampleCursor> = match analysis.audio_index {
+        .Some(ai) => .Some(ffmpeg_blood.isobmff.cursor_new(analysis.tracks[ai])),
+        .None => .None,
+    }
+    let pending_audio: Option<ffmpeg_blood.isobmff.SampleStep> = .None
+
+    let segments: Vec<PackedSegment> = []
+    let seg_durs: Vec<u64> = []
+    let seg_sizes: Vec<u64> = []
+
+    let si: u64 = 0u64
+    while si < bounds.len() {
+        let b = bounds[si]
+        let is_last = si + 1u64 == bounds.len()
+        let seg_end_us = ffmpeg_blood.isobmff.ticks_to_us(b.start_dts + b.duration_ticks, vtr.timescale.to_u64())
+
+        // Video samples for this segment
+        let vsamples: Vec<ffmpeg_blood.isobmff.SampleStep> = []
+        let v_base_dts: u64 = 0u64
+        let v_first = true
+        while vsamples.len() < (b.end_sample - b.start_sample) {
+            let .Some(step) = ffmpeg_blood.isobmff.cursor_next(mut vcur, vtr, moov_view) else { break }
+            if v_first {
+                v_base_dts = step.dts
+                v_first = false
+            }
+            vsamples.push(step)
+        }
+        let frags: Vec<TrackFragment> = [
+            TrackFragment {
+                track_id: vtr.track_id,
+                is_video: true,
+                has_ctts: vtr.has_ctts,
+                use_signed_cts: vtr.ctts_v1 || vtr.min_cts_offset < 0i64,
+                base_dts: v_base_dts,
+                samples: vsamples,
+            }
+        ]
+
+        // Audio samples aligned to this segment's presentation boundary
+        if analysis.audio_index is .Some(ai) {
+            let atr = analysis.tracks[ai]
+            if acur_opt is .Some(acur_copy) {
+                let acur = acur_copy
+                let asamples: Vec<ffmpeg_blood.isobmff.SampleStep> = []
+                let a_base_dts: u64 = 0u64
+                let a_first = true
+                if pending_audio is .Some(pa) {
+                    a_base_dts = pa.dts
+                    a_first = false
+                    asamples.push(pa)
+                    pending_audio = .None
+                }
+                loop {
+                    let .Some(astep) = ffmpeg_blood.isobmff.cursor_next(mut acur, atr, moov_view) else { break }
+                    let a_us = ffmpeg_blood.isobmff.ticks_to_us(astep.dts, atr.timescale.to_u64())
+                    if !is_last && a_us >= seg_end_us {
+                        pending_audio = .Some(astep)
+                        break
+                    }
+                    if a_first {
+                        a_base_dts = astep.dts
+                        a_first = false
+                    }
+                    asamples.push(astep)
+                }
+                if !asamples.is_empty() {
+                    frags.push(TrackFragment {
+                        track_id: atr.track_id,
+                        is_video: false,
+                        has_ctts: false,
+                        use_signed_cts: false,
+                        base_dts: a_base_dts,
+                        samples: asamples,
+                    })
+                }
+                acur_opt = .Some(acur)
+            }
+        }
+
+        let built = build_segment_moof_and_mdat_hdr((si + 1u64).to_u32(), frags.view_of())
+        let seg_buf = built.0
+        let fi: u64 = 0u64
+        while fi < frags.len() {
+            let s_idx: u64 = 0u64
+            while s_idx < frags[fi].samples.len() {
+                let st = frags[fi].samples[s_idx]
+                seg_buf.push_bytes(data[st.file_offset..(st.file_offset + st.size.to_u64())])
+                s_idx = s_idx + 1u64
+            }
+            fi = fi + 1u64
+        }
+
+        seg_durs.push(b.duration_us)
+        seg_sizes.push(seg_buf.len())
+        segments.push(PackedSegment {
+            index: si,
+            duration_us: b.duration_us,
+            bytes: seg_buf,
+        })
+        si = si + 1u64
+    }
+
+    let m3u8_info = write_variant_m3u8(seg_durs.view_of(), seg_sizes.view_of(), init_mp4.len(), opts.byte_range)
+    let peak = if analysis.gop.peak_1s_bitrate_bps > m3u8_info.2 {
+        analysis.gop.peak_1s_bitrate_bps
+    } else {
+        m3u8_info.2
+    }
+
+    .Some(PackedVariantMemory {
+        init_mp4,
+        segments,
+        index_m3u8: m3u8_info.0,
+        codecs: collect_variant_codecs(analysis),
+        width: vtr.width,
+        height: vtr.height,
+        fps_num: vtr.fps_num,
+        fps_den: vtr.fps_den,
+        avg_bandwidth_bps: m3u8_info.1,
+        peak_bandwidth_bps: peak,
+        duration_us: analysis.duration_us,
+        has_audio,
+    })
+}
+
+// ---------- Disk-streaming variant packager ----------
+
+priv fn write_segment_to_fd(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    hdr_bytes: [u8],
+    frags: [TrackFragment],
+) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.write_all(dst_fd, hdr_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let fi: u64 = 0u64
+    while fi < frags.len() && ok {
+        ok = copy_samples_coalesced(src_fd, dst_fd, frags[fi].samples.view_of())
+        fi = fi + 1u64
+    }
+    ok
+}
+
+priv fn write_segment_file(
+    src_fd: std.os.Fd,
+    seg_path: str,
+    hdr_bytes: [u8],
+    frags: [TrackFragment],
+) -> bool needs { std.sys.Fs } {
+    let dfd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(seg_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(dfd) = dfd_opt else { return false }
+    let ok = write_segment_to_fd(src_fd, dfd, hdr_bytes, frags)
+    let _ = ffmpeg_blood.isobmff.close_fd_quiet(move dfd)
+    ok
+}
+
+/// Package an MP4 file directly to a variant directory (`init.mp4` + `seg_NNNN.m4s` or `stream.mp4` + `index.m3u8`).
+pub fn package_mp4_to_dir(
+    input_path: str,
+    variant_name: str,
+    out_variant_dir: str,
+    opts: PackOptions,
+) -> Option<VariantResult> needs { std.sys.Fs } {
+    let .Some(analysis) = ffmpeg_blood.isobmff.analyze_file(input_path) else { return .None }
+    if analysis.has_moof { return .None }
+    let .Some(vi) = analysis.video_index else { return .None }
+    let vtr = analysis.tracks[vi]
+    let moov_view = analysis.moov_bytes.view_of()
+    let bounds = ffmpeg_blood.isobmff.compute_segment_boundaries(analysis.gop, vtr.timescale, opts.target_seg_us)
+    if bounds.is_empty() { return .None }
+
+    try { std.sys.Fs.make_dir_all(out_variant_dir)? } catch { std.sys.IoError { .. } => { return .None } }
+
+    let src_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(input_path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(src_fd) = src_opt else { return .None }
+
+    let init_mp4 = build_cmaf_init_mp4(analysis)
+    let init_len = init_mp4.len()
+
+    let stream_path = "${out_variant_dir}/stream.mp4"
+    let stream_fd_opt: Option<std.os.Fd> = if opts.byte_range {
+        let open_res: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Fs.open(stream_path, std.sys.OpenHow.Truncate)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(sfd) = open_res else {
+            let _ = ffmpeg_blood.isobmff.close_fd_quiet(move src_fd)
+            return .None
+        }
+        let wrote_init = try {
+            std.sys.Fs.write_all(sfd, init_mp4.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_init {
+            let _ = ffmpeg_blood.isobmff.close_fd_quiet(move sfd)
+            let _ = ffmpeg_blood.isobmff.close_fd_quiet(move src_fd)
+            return .None
+        }
+        .Some(sfd)
+    } else {
+        let init_path = "${out_variant_dir}/init.mp4"
+        let wrote_init = try {
+            std.sys.Fs.write_atomic(init_path, init_mp4.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote_init {
+            let _ = ffmpeg_blood.isobmff.close_fd_quiet(move src_fd)
+            return .None
+        }
+        .None
+    }
+
+    let vcur = ffmpeg_blood.isobmff.cursor_new(vtr)
+    let has_audio = analysis.audio_index.is_some()
+    let acur_opt: Option<ffmpeg_blood.isobmff.SampleCursor> = match analysis.audio_index {
+        .Some(ai) => .Some(ffmpeg_blood.isobmff.cursor_new(analysis.tracks[ai])),
+        .None => .None,
+    }
+    let pending_audio: Option<ffmpeg_blood.isobmff.SampleStep> = .None
+    let seg_durs: Vec<u64> = []
+    let seg_sizes: Vec<u64> = []
+    let total_bytes: u64 = init_len
+    let ok = true
+
+    let si: u64 = 0u64
+    while si < bounds.len() && ok {
+        let b = bounds[si]
+        let is_last = si + 1u64 == bounds.len()
+        let seg_end_us = ffmpeg_blood.isobmff.ticks_to_us(b.start_dts + b.duration_ticks, vtr.timescale.to_u64())
+
+        let vsamples: Vec<ffmpeg_blood.isobmff.SampleStep> = []
+        let v_base_dts: u64 = 0u64
+        let v_first = true
+        while vsamples.len() < (b.end_sample - b.start_sample) {
+            let .Some(step) = ffmpeg_blood.isobmff.cursor_next(mut vcur, vtr, moov_view) else { break }
+            if v_first {
+                v_base_dts = step.dts
+                v_first = false
+            }
+            vsamples.push(step)
+        }
+        let frags: Vec<TrackFragment> = [
+            TrackFragment {
+                track_id: vtr.track_id,
+                is_video: true,
+                has_ctts: vtr.has_ctts,
+                use_signed_cts: vtr.ctts_v1 || vtr.min_cts_offset < 0i64,
+                base_dts: v_base_dts,
+                samples: vsamples,
+            }
+        ]
+
+        if analysis.audio_index is .Some(ai) {
+            let atr = analysis.tracks[ai]
+            if acur_opt is .Some(acur_copy) {
+                let acur = acur_copy
+                let asamples: Vec<ffmpeg_blood.isobmff.SampleStep> = []
+                let a_base_dts: u64 = 0u64
+                let a_first = true
+                if pending_audio is .Some(pa) {
+                    a_base_dts = pa.dts
+                    a_first = false
+                    asamples.push(pa)
+                    pending_audio = .None
+                }
+                loop {
+                    let .Some(astep) = ffmpeg_blood.isobmff.cursor_next(mut acur, atr, moov_view) else { break }
+                    let a_us = ffmpeg_blood.isobmff.ticks_to_us(astep.dts, atr.timescale.to_u64())
+                    if !is_last && a_us >= seg_end_us {
+                        pending_audio = .Some(astep)
+                        break
+                    }
+                    if a_first {
+                        a_base_dts = astep.dts
+                        a_first = false
+                    }
+                    asamples.push(astep)
+                }
+                if !asamples.is_empty() {
+                    frags.push(TrackFragment {
+                        track_id: atr.track_id,
+                        is_video: false,
+                        has_ctts: false,
+                        use_signed_cts: false,
+                        base_dts: a_base_dts,
+                        samples: asamples,
+                    })
+                }
+                acur_opt = .Some(acur)
+            }
+        }
+
+        let built = build_segment_moof_and_mdat_hdr((si + 1u64).to_u32(), frags.view_of())
+        let hdr_bytes = built.0
+        let payload_len = built.1
+        let seg_total = hdr_bytes.len() + payload_len
+
+        stream_fd_opt = match stream_fd_opt {
+            .Some(sfd) => {
+                ok = write_segment_to_fd(src_fd, sfd, hdr_bytes.view_of(), frags.view_of())
+                .Some(sfd)
+            }
+            .None => {
+                let seg_path = "${out_variant_dir}/${fmt_seg_name(si)}"
+                ok = write_segment_file(src_fd, seg_path, hdr_bytes.view_of(), frags.view_of())
+                .None
+            }
+        }
+
+        seg_durs.push(b.duration_us)
+        seg_sizes.push(seg_total)
+        total_bytes = total_bytes + seg_total
+        si = si + 1u64
+    }
+
+    match stream_fd_opt {
+        .Some(sfd) => { let _ = ffmpeg_blood.isobmff.close_fd_quiet(move sfd) }
+        .None => {}
+    }
+    let _ = ffmpeg_blood.isobmff.close_fd_quiet(move src_fd)
+    if !ok {
+        return .None
+    }
+
+    let m3u8_info = write_variant_m3u8(seg_durs.view_of(), seg_sizes.view_of(), init_len, opts.byte_range)
+    let index_path = "${out_variant_dir}/index.m3u8"
+    let wrote_idx = try {
+        std.sys.Fs.write_atomic(index_path, std.bytes.of_str(m3u8_info.0).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_idx {
+        return .None
+    }
+
+    let peak = if analysis.gop.peak_1s_bitrate_bps > m3u8_info.2 {
+        analysis.gop.peak_1s_bitrate_bps
+    } else {
+        m3u8_info.2
+    }
+
+    .Some(VariantResult {
+        name: variant_name.clone(),
+        playlist_rel: "${variant_name}/index.m3u8",
+        width: vtr.width,
+        height: vtr.height,
+        fps_num: vtr.fps_num,
+        fps_den: vtr.fps_den,
+        codecs: collect_variant_codecs(analysis),
+        avg_bandwidth_bps: m3u8_info.1,
+        peak_bandwidth_bps: peak,
+        segment_count: bounds.len(),
+        total_bytes,
+        init_bytes: init_len,
+        duration_us: analysis.duration_us,
+        has_audio,
+        byte_range: opts.byte_range,
+    })
+}
+
+/// Build an HLS v7 `master.m3u8` from packaged variant results (ordered descending by resolution/bandwidth
+/// so players like QuickTime & AVPlayer immediately recognize the crispest tier alongside adaptive fallbacks).
+pub fn build_master_m3u8(variants: [VariantResult]) -> str {
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    let i: u64 = 0u64
+    while i < variants.len() {
+        let v = variants[i]
+        let peak = if v.peak_bandwidth_bps > 0u64 { v.peak_bandwidth_bps } else { v.avg_bandwidth_bps }
+        let avg = if v.avg_bandwidth_bps > 0u64 { v.avg_bandwidth_bps } else { peak }
+        let fps_s = fmt_fps_3dp(v.fps_num, v.fps_den)
+        out.push("#EXT-X-STREAM-INF:BANDWIDTH=${peak},AVERAGE-BANDWIDTH=${avg},RESOLUTION=${v.width}x${v.height},FRAME-RATE=${fps_s},CODECS=\"${v.codecs}\"\n")
+        out.push("${v.playlist_rel}\n")
+        i = i + 1u64
+    }
+    out
+}
+
+/// Write `master.m3u8` into `out_dir`.
+pub fn write_master_playlist(out_dir: str, variants: [VariantResult]) -> Option<str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => { return .None } }
+    let master_path = "${out_dir}/master.m3u8"
+    let content = build_master_m3u8(variants)
+    let ok = try {
+        std.sys.Fs.write_atomic(master_path, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { .Some(master_path) } else { .None }
+}

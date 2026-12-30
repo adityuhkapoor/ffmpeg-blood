@@ -117,8 +117,7 @@ priv fn abs_diff_u8(a: u8, b: u8) -> u32 {
 }
 
 priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
-    let s = "$v"
-    out.push_str(s)
+    out.push_u64(v)
 }
 
 /// Format an `f64` with exactly 6 fractional digits (`inf`, `-inf`, `nan` for non-finite).
@@ -418,11 +417,9 @@ pub fn compute_ssim_plane(a: [u8], b: [u8], width: u32, height: u32) -> f64 {
             }
         }
 
-        let swap_i: u64 = 0u64
-        while swap_i < bw {
-            prev[swap_i] = curr[swap_i]
-            swap_i = swap_i + 1u64
-        }
+        let swap_tmp = move prev
+        prev = move curr
+        curr = move swap_tmp
         by = by + 1u64
     }
 
@@ -433,7 +430,26 @@ pub fn compute_ssim_plane(a: [u8], b: [u8], width: u32, height: u32) -> f64 {
     }
 }
 
-/// Compute BT.709 Y-luma SSIM in `[0.0, 1.0]` between two same-size images.
+priv fn zero_block4_row(bw: u64) -> Vec<Block4Sums> {
+    let row: Vec<Block4Sums> = Vec.with_capacity(bw)
+    let k: u64 = 0u64
+    while k < bw {
+        row.push(Block4Sums { s1: 0u64, s2: 0u64, ss: 0u64, s12: 0u64 })
+        k = k + 1u64
+    }
+    row
+}
+
+priv fn ssim_combine_2x2(b00: Block4Sums, b01: Block4Sums, b10: Block4Sums, b11: Block4Sums) -> f64 {
+    let s1 = b00.s1 + b01.s1 + b10.s1 + b11.s1
+    let s2 = b00.s2 + b01.s2 + b10.s2 + b11.s2
+    let ss = b00.ss + b01.ss + b10.ss + b11.ss
+    let s12 = b00.s12 + b01.s12 + b10.s12 + b11.s12
+    ssim_end_window(s1, s2, ss, s12, 64.0)
+}
+
+/// Compute BT.709 Y-luma SSIM in `[0.0, 1.0]` using a single-pass streaming 4x4 accumulator
+/// (zero full-frame planar allocation!).
 pub fn compute_ssim_y(
     a: ffmpeg_blood.image_sheet.Image,
     b: ffmpeg_blood.image_sheet.Image,
@@ -443,79 +459,243 @@ pub fn compute_ssim_y(
     }
     let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
     let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
-    let count = a.width.to_u64() * a.height.to_u64()
-    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+    let w = a.width.to_u64()
+    let h = a.height.to_u64()
+    let count = w * h
+    let pa = a.pixels.view_of()
+    let pb = b.pixels.view_of()
+    if pa.len() < count * ch_a || pb.len() < count * ch_b {
         return .None
     }
-    let ya: Vec<u8> = Vec.with_capacity(count)
-    let yb: Vec<u8> = Vec.with_capacity(count)
-    let i: u64 = 0u64
-    let ia: u64 = 0u64
-    let ib: u64 = 0u64
-    while i < count {
-        ya.push(bt709_y_u8(a.pixels[ia], a.pixels[ia + 1u64], a.pixels[ia + 2u64]))
-        yb.push(bt709_y_u8(b.pixels[ib], b.pixels[ib + 1u64], b.pixels[ib + 2u64]))
-        i = i + 1u64
-        ia = ia + ch_a
-        ib = ib + ch_b
+
+    if w < 8u64 || h < 8u64 {
+        let s1: u64 = 0u64
+        let s2: u64 = 0u64
+        let ss: u64 = 0u64
+        let s12: u64 = 0u64
+        let i: u64 = 0u64
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        while i < count {
+            let x = bt709_y_u8(pa[ia], pa[ia + 1u64], pa[ia + 2u64]).to_u64()
+            let y = bt709_y_u8(pb[ib], pb[ib + 1u64], pb[ib + 2u64]).to_u64()
+            s1 = s1 + x
+            s2 = s2 + y
+            ss = ss + x * x + y * y
+            s12 = s12 + x * y
+            i = i + 1u64
+            ia = ia + ch_a
+            ib = ib + ch_b
+        }
+        return .Some(ssim_end_window(s1, s2, ss, s12, count.to_f64()))
     }
-    .Some(compute_ssim_plane(ya.view_of(), yb.view_of(), a.width, a.height))
+
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let prev = zero_block4_row(bw)
+    let curr = zero_block4_row(bw)
+    let mssim: f64 = 0.0
+    let win_count: u64 = 0u64
+
+    let by: u64 = 0u64
+    while by < bh {
+        let row_y0 = by * 4u64
+        let bx: u64 = 0u64
+        while bx < bw {
+            let col_x0 = bx * 4u64
+            let s1: u64 = 0u64
+            let s2: u64 = 0u64
+            let ss: u64 = 0u64
+            let s12: u64 = 0u64
+            let dy: u64 = 0u64
+            while dy < 4u64 {
+                let row_px = (row_y0 + dy) * w + col_x0
+                let ia = row_px * ch_a
+                let ib = row_px * ch_b
+                let dx: u64 = 0u64
+                while dx < 4u64 {
+                    let x = bt709_y_u8(pa[ia], pa[ia + 1u64], pa[ia + 2u64]).to_u64()
+                    let y = bt709_y_u8(pb[ib], pb[ib + 1u64], pb[ib + 2u64]).to_u64()
+                    s1 = s1 + x
+                    s2 = s2 + y
+                    ss = ss + x * x + y * y
+                    s12 = s12 + x * y
+                    ia = ia + ch_a
+                    ib = ib + ch_b
+                    dx = dx + 1u64
+                }
+                dy = dy + 1u64
+            }
+            curr[bx] = Block4Sums { s1, s2, ss, s12 }
+            bx = bx + 1u64
+        }
+        if by > 0u64 {
+            let wx: u64 = 0u64
+            while wx + 1u64 < bw {
+                mssim = mssim + ssim_combine_2x2(prev[wx], prev[wx + 1u64], curr[wx], curr[wx + 1u64])
+                win_count = win_count + 1u64
+                wx = wx + 1u64
+            }
+        }
+        let swap_tmp = move prev
+        prev = move curr
+        curr = move swap_tmp
+        by = by + 1u64
+    }
+
+    .Some(if win_count == 0u64 { 1.0 } else { mssim / win_count.to_f64() })
 }
 
-/// Compute per-channel R/G/B, overall average, and BT.709 Y-luma SSIM.
+/// Compute per-channel R/G/B, overall average, and BT.709 Y-luma SSIM on interleaved slices
+/// using a single-pass streaming 4x4 `Block4Sums` accumulator (~60-240 KB working set at 4K
+/// instead of 66 MB of planar buffers!).
+pub fn compute_ssim_rgb_slices(
+    pa: [u8],
+    pb: [u8],
+    width: u32,
+    height: u32,
+    ch_a: u64,
+    ch_b: u64,
+) -> Option<SsimStats> {
+    if width == 0u32 || height == 0u32 || ch_a < 3u64 || ch_b < 3u64 {
+        return .None
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let count = w * h
+    if pa.len() < count * ch_a || pb.len() < count * ch_b {
+        return .None
+    }
+
+    if w < 8u64 || h < 8u64 {
+        let r1: u64 = 0u64; let r2: u64 = 0u64; let rss: u64 = 0u64; let r12: u64 = 0u64
+        let g1: u64 = 0u64; let g2: u64 = 0u64; let gss: u64 = 0u64; let g12: u64 = 0u64
+        let b1: u64 = 0u64; let b2: u64 = 0u64; let bss: u64 = 0u64; let b12: u64 = 0u64
+        let y1: u64 = 0u64; let y2: u64 = 0u64; let yss: u64 = 0u64; let y12: u64 = 0u64
+        let i: u64 = 0u64
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        while i < count {
+            let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+            let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+            let ya = bt709_y_u8(ra, ga, ba).to_u64()
+            let yb = bt709_y_u8(rb, gb, bb).to_u64()
+            let ra6 = ra.to_u64(); let rb6 = rb.to_u64()
+            let ga6 = ga.to_u64(); let gb6 = gb.to_u64()
+            let ba6 = ba.to_u64(); let bb6 = bb.to_u64()
+            r1 = r1 + ra6; r2 = r2 + rb6; rss = rss + ra6 * ra6 + rb6 * rb6; r12 = r12 + ra6 * rb6
+            g1 = g1 + ga6; g2 = g2 + gb6; gss = gss + ga6 * ga6 + gb6 * gb6; g12 = g12 + ga6 * gb6
+            b1 = b1 + ba6; b2 = b2 + bb6; bss = bss + ba6 * ba6 + bb6 * bb6; b12 = b12 + ba6 * bb6
+            y1 = y1 + ya;  y2 = y2 + yb;  yss = yss + ya * ya + yb * yb;     y12 = y12 + ya * yb
+            i = i + 1u64
+            ia = ia + ch_a
+            ib = ib + ch_b
+        }
+        let nf = count.to_f64()
+        let sr = ssim_end_window(r1, r2, rss, r12, nf)
+        let sg = ssim_end_window(g1, g2, gss, g12, nf)
+        let sb = ssim_end_window(b1, b2, bss, b12, nf)
+        let sy = ssim_end_window(y1, y2, yss, y12, nf)
+        return .Some(SsimStats { ssim_r: sr, ssim_g: sg, ssim_b: sb, ssim_all: (sr + sg + sb) / 3.0, ssim_y: sy })
+    }
+
+    let bw = w / 4u64
+    let bh = h / 4u64
+    let prev_r = zero_block4_row(bw)
+    let curr_r = zero_block4_row(bw)
+    let prev_g = zero_block4_row(bw)
+    let curr_g = zero_block4_row(bw)
+    let prev_b = zero_block4_row(bw)
+    let curr_b = zero_block4_row(bw)
+    let prev_y = zero_block4_row(bw)
+    let curr_y = zero_block4_row(bw)
+
+    let mr: f64 = 0.0
+    let mg: f64 = 0.0
+    let mb: f64 = 0.0
+    let my: f64 = 0.0
+    let win_count: u64 = 0u64
+
+    let by: u64 = 0u64
+    while by < bh {
+        let row_y0 = by * 4u64
+        let bx: u64 = 0u64
+        while bx < bw {
+            let col_x0 = bx * 4u64
+            let r1: u64 = 0u64; let r2: u64 = 0u64; let rss: u64 = 0u64; let r12: u64 = 0u64
+            let g1: u64 = 0u64; let g2: u64 = 0u64; let gss: u64 = 0u64; let g12: u64 = 0u64
+            let b1: u64 = 0u64; let b2: u64 = 0u64; let bss: u64 = 0u64; let b12: u64 = 0u64
+            let y1: u64 = 0u64; let y2: u64 = 0u64; let yss: u64 = 0u64; let y12: u64 = 0u64
+            let dy: u64 = 0u64
+            while dy < 4u64 {
+                let row_px = (row_y0 + dy) * w + col_x0
+                let ia = row_px * ch_a
+                let ib = row_px * ch_b
+                let dx: u64 = 0u64
+                while dx < 4u64 {
+                    let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+                    let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+                    let ya = bt709_y_u8(ra, ga, ba).to_u64()
+                    let yb = bt709_y_u8(rb, gb, bb).to_u64()
+                    let ra6 = ra.to_u64(); let rb6 = rb.to_u64()
+                    let ga6 = ga.to_u64(); let gb6 = gb.to_u64()
+                    let ba6 = ba.to_u64(); let bb6 = bb.to_u64()
+                    r1 = r1 + ra6; r2 = r2 + rb6; rss = rss + ra6 * ra6 + rb6 * rb6; r12 = r12 + ra6 * rb6
+                    g1 = g1 + ga6; g2 = g2 + gb6; gss = gss + ga6 * ga6 + gb6 * gb6; g12 = g12 + ga6 * gb6
+                    b1 = b1 + ba6; b2 = b2 + bb6; bss = bss + ba6 * ba6 + bb6 * bb6; b12 = b12 + ba6 * bb6
+                    y1 = y1 + ya;  y2 = y2 + yb;  yss = yss + ya * ya + yb * yb;     y12 = y12 + ya * yb
+                    ia = ia + ch_a
+                    ib = ib + ch_b
+                    dx = dx + 1u64
+                }
+                dy = dy + 1u64
+            }
+            curr_r[bx] = Block4Sums { s1: r1, s2: r2, ss: rss, s12: r12 }
+            curr_g[bx] = Block4Sums { s1: g1, s2: g2, ss: gss, s12: g12 }
+            curr_b[bx] = Block4Sums { s1: b1, s2: b2, ss: bss, s12: b12 }
+            curr_y[bx] = Block4Sums { s1: y1, s2: y2, ss: yss, s12: y12 }
+            bx = bx + 1u64
+        }
+        if by > 0u64 {
+            let wx: u64 = 0u64
+            while wx + 1u64 < bw {
+                mr = mr + ssim_combine_2x2(prev_r[wx], prev_r[wx + 1u64], curr_r[wx], curr_r[wx + 1u64])
+                mg = mg + ssim_combine_2x2(prev_g[wx], prev_g[wx + 1u64], curr_g[wx], curr_g[wx + 1u64])
+                mb = mb + ssim_combine_2x2(prev_b[wx], prev_b[wx + 1u64], curr_b[wx], curr_b[wx + 1u64])
+                my = my + ssim_combine_2x2(prev_y[wx], prev_y[wx + 1u64], curr_y[wx], curr_y[wx + 1u64])
+                win_count = win_count + 1u64
+                wx = wx + 1u64
+            }
+        }
+        let tr = move prev_r; prev_r = move curr_r; curr_r = move tr
+        let tg = move prev_g; prev_g = move curr_g; curr_g = move tg
+        let tb = move prev_b; prev_b = move curr_b; curr_b = move tb
+        let ty = move prev_y; prev_y = move curr_y; curr_y = move ty
+        by = by + 1u64
+    }
+
+    if win_count == 0u64 {
+        return .Some(SsimStats { ssim_r: 1.0, ssim_g: 1.0, ssim_b: 1.0, ssim_all: 1.0, ssim_y: 1.0 })
+    }
+    let wf = win_count.to_f64()
+    let sr = mr / wf
+    let sg = mg / wf
+    let sb = mb / wf
+    let sy = my / wf
+    .Some(SsimStats { ssim_r: sr, ssim_g: sg, ssim_b: sb, ssim_all: (sr + sg + sb) / 3.0, ssim_y: sy })
+}
+
+/// Compute per-channel R/G/B, overall average, and BT.709 Y-luma SSIM (streaming, zero planar buffers).
 pub fn compute_ssim_rgb(
     a: ffmpeg_blood.image_sheet.Image,
     b: ffmpeg_blood.image_sheet.Image,
 ) -> Option<SsimStats> {
-    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+    if a.width != b.width || a.height != b.height {
         return .None
     }
     let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
     let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
-    let count = a.width.to_u64() * a.height.to_u64()
-    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
-        return .None
-    }
-
-    let ra_p: Vec<u8> = Vec.with_capacity(count)
-    let ga_p: Vec<u8> = Vec.with_capacity(count)
-    let ba_p: Vec<u8> = Vec.with_capacity(count)
-    let ya_p: Vec<u8> = Vec.with_capacity(count)
-    let rb_p: Vec<u8> = Vec.with_capacity(count)
-    let gb_p: Vec<u8> = Vec.with_capacity(count)
-    let bb_p: Vec<u8> = Vec.with_capacity(count)
-    let yb_p: Vec<u8> = Vec.with_capacity(count)
-
-    let i: u64 = 0u64
-    let ia: u64 = 0u64
-    let ib: u64 = 0u64
-    while i < count {
-        let ra = a.pixels[ia]
-        let ga = a.pixels[ia + 1u64]
-        let ba = a.pixels[ia + 2u64]
-        let rb = b.pixels[ib]
-        let gb = b.pixels[ib + 1u64]
-        let bb = b.pixels[ib + 2u64]
-        ra_p.push(ra)
-        ga_p.push(ga)
-        ba_p.push(ba)
-        ya_p.push(bt709_y_u8(ra, ga, ba))
-        rb_p.push(rb)
-        gb_p.push(gb)
-        bb_p.push(bb)
-        yb_p.push(bt709_y_u8(rb, gb, bb))
-        i = i + 1u64
-        ia = ia + ch_a
-        ib = ib + ch_b
-    }
-
-    let ssim_r = compute_ssim_plane(ra_p.view_of(), rb_p.view_of(), a.width, a.height)
-    let ssim_g = compute_ssim_plane(ga_p.view_of(), gb_p.view_of(), a.width, a.height)
-    let ssim_b = compute_ssim_plane(ba_p.view_of(), bb_p.view_of(), a.width, a.height)
-    let ssim_y = compute_ssim_plane(ya_p.view_of(), yb_p.view_of(), a.width, a.height)
-    let ssim_all = (ssim_r + ssim_g + ssim_b) / 3.0
-
-    .Some(SsimStats { ssim_r, ssim_g, ssim_b, ssim_all, ssim_y })
+    compute_ssim_rgb_slices(a.pixels.view_of(), b.pixels.view_of(), a.width, a.height, ch_a, ch_b)
 }
 
 // ---------- Diff heatmap ----------
@@ -562,18 +742,23 @@ pub fn build_diff_heatmap(
 
 // ---------- High-level comparison & hashing API ----------
 
-/// Compare two decoded same-size images and compute all diff, PSNR, SSIM, and BLAKE3 metrics.
-pub fn compare_images(
-    a: ffmpeg_blood.image_sheet.Image,
-    b: ffmpeg_blood.image_sheet.Image,
+/// Single-pass zero-copy slice comparison: computes diff, PSNR, streaming 4x4 SSIM, and BLAKE3
+/// with ~60-240 KB working set at 4K instead of 66 MB of planar buffers.
+pub fn compare_slices_internal(
+    pa: [u8],
+    pb: [u8],
+    width: u32,
+    height: u32,
+    ch_a: u64,
+    ch_b: u64,
 ) -> Option<CompareReport> {
-    if a.width != b.width || a.height != b.height || a.width == 0u32 || a.height == 0u32 {
+    if width == 0u32 || height == 0u32 || ch_a < 3u64 || ch_b < 3u64 {
         return .None
     }
-    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
-    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
-    let count = a.width.to_u64() * a.height.to_u64()
-    if a.pixels.len() < count * ch_a || b.pixels.len() < count * ch_b {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let count = w * h
+    if pa.len() < count * ch_a || pb.len() < count * ch_b {
         return .None
     }
 
@@ -584,57 +769,231 @@ pub fn compare_images(
     let sse_b: u64 = 0u64
     let sse_y: f64 = 0.0
 
-    let ra_p: Vec<u8> = Vec.with_capacity(count)
-    let ga_p: Vec<u8> = Vec.with_capacity(count)
-    let ba_p: Vec<u8> = Vec.with_capacity(count)
-    let ya_p: Vec<u8> = Vec.with_capacity(count)
-    let rb_p: Vec<u8> = Vec.with_capacity(count)
-    let gb_p: Vec<u8> = Vec.with_capacity(count)
-    let bb_p: Vec<u8> = Vec.with_capacity(count)
-    let yb_p: Vec<u8> = Vec.with_capacity(count)
+    let ssim_r: f64 = 1.0
+    let ssim_g: f64 = 1.0
+    let ssim_b: f64 = 1.0
+    let ssim_y: f64 = 1.0
 
-    let i: u64 = 0u64
-    let ia: u64 = 0u64
-    let ib: u64 = 0u64
-    while i < count {
-        let ra = a.pixels[ia]
-        let ga = a.pixels[ia + 1u64]
-        let ba = a.pixels[ia + 2u64]
-        let rb = b.pixels[ib]
-        let gb = b.pixels[ib + 1u64]
-        let bb = b.pixels[ib + 2u64]
+    if w < 8u64 || h < 8u64 {
+        let r1: u64 = 0u64; let r2: u64 = 0u64; let rss: u64 = 0u64; let r12: u64 = 0u64
+        let g1: u64 = 0u64; let g2: u64 = 0u64; let gss: u64 = 0u64; let g12: u64 = 0u64
+        let b1: u64 = 0u64; let b2: u64 = 0u64; let bss: u64 = 0u64; let b12: u64 = 0u64
+        let y1: u64 = 0u64; let y2: u64 = 0u64; let yss: u64 = 0u64; let y12: u64 = 0u64
+        let i: u64 = 0u64
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        while i < count {
+            let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+            let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+            let ya = bt709_y_u8(ra, ga, ba).to_u64()
+            let yb = bt709_y_u8(rb, gb, bb).to_u64()
+            let ra6 = ra.to_u64(); let rb6 = rb.to_u64()
+            let ga6 = ga.to_u64(); let gb6 = gb.to_u64()
+            let ba6 = ba.to_u64(); let bb6 = bb.to_u64()
+            r1 = r1 + ra6; r2 = r2 + rb6; rss = rss + ra6 * ra6 + rb6 * rb6; r12 = r12 + ra6 * rb6
+            g1 = g1 + ga6; g2 = g2 + gb6; gss = gss + ga6 * ga6 + gb6 * gb6; g12 = g12 + ga6 * gb6
+            b1 = b1 + ba6; b2 = b2 + bb6; bss = bss + ba6 * ba6 + bb6 * bb6; b12 = b12 + ba6 * bb6
+            y1 = y1 + ya;  y2 = y2 + yb;  yss = yss + ya * ya + yb * yb;     y12 = y12 + ya * yb
 
-        ra_p.push(ra)
-        ga_p.push(ga)
-        ba_p.push(ba)
-        ya_p.push(bt709_y_u8(ra, ga, ba))
-        rb_p.push(rb)
-        gb_p.push(gb)
-        bb_p.push(bb)
-        yb_p.push(bt709_y_u8(rb, gb, bb))
+            let dr = abs_diff_u8(ra, rb)
+            let dg = abs_diff_u8(ga, gb)
+            let db = abs_diff_u8(ba, bb)
+            if dr > max_abs { max_abs = dr }
+            if dg > max_abs { max_abs = dg }
+            if db > max_abs { max_abs = db }
+            sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+            let dr64 = dr.to_u64()
+            let dg64 = dg.to_u64()
+            let db64 = db.to_u64()
+            sse_r = sse_r + dr64 * dr64
+            sse_g = sse_g + dg64 * dg64
+            sse_b = sse_b + db64 * db64
+            if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
+                let dy = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+                sse_y = sse_y + dy * dy
+            }
 
-        let dr = abs_diff_u8(ra, rb)
-        let dg = abs_diff_u8(ga, gb)
-        let db = abs_diff_u8(ba, bb)
-        if dr > max_abs { max_abs = dr }
-        if dg > max_abs { max_abs = dg }
-        if db > max_abs { max_abs = db }
-        sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+            i = i + 1u64
+            ia = ia + ch_a
+            ib = ib + ch_b
+        }
+        let nf = count.to_f64()
+        ssim_r = ssim_end_window(r1, r2, rss, r12, nf)
+        ssim_g = ssim_end_window(g1, g2, gss, g12, nf)
+        ssim_b = ssim_end_window(b1, b2, bss, b12, nf)
+        ssim_y = ssim_end_window(y1, y2, yss, y12, nf)
+    } else {
+        let bw = w / 4u64
+        let bh = h / 4u64
+        let aligned_w = bw * 4u64
+        let aligned_h = bh * 4u64
 
-        let dr64 = dr.to_u64()
-        let dg64 = dg.to_u64()
-        let db64 = db.to_u64()
-        sse_r = sse_r + dr64 * dr64
-        sse_g = sse_g + dg64 * dg64
-        sse_b = sse_b + db64 * db64
-        if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
-            let dy = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
-            sse_y = sse_y + dy * dy
+        let prev_r = zero_block4_row(bw)
+        let curr_r = zero_block4_row(bw)
+        let prev_g = zero_block4_row(bw)
+        let curr_g = zero_block4_row(bw)
+        let prev_b = zero_block4_row(bw)
+        let curr_b = zero_block4_row(bw)
+        let prev_y = zero_block4_row(bw)
+        let curr_y = zero_block4_row(bw)
+
+        let mr: f64 = 0.0
+        let mg: f64 = 0.0
+        let mb: f64 = 0.0
+        let my: f64 = 0.0
+        let win_count: u64 = 0u64
+
+        let by: u64 = 0u64
+        while by < bh {
+            let row_y0 = by * 4u64
+            let bx: u64 = 0u64
+            while bx < bw {
+                let col_x0 = bx * 4u64
+                let r1: u64 = 0u64; let r2: u64 = 0u64; let rss: u64 = 0u64; let r12: u64 = 0u64
+                let g1: u64 = 0u64; let g2: u64 = 0u64; let gss: u64 = 0u64; let g12: u64 = 0u64
+                let b1: u64 = 0u64; let b2: u64 = 0u64; let bss: u64 = 0u64; let b12: u64 = 0u64
+                let y1: u64 = 0u64; let y2: u64 = 0u64; let yss: u64 = 0u64; let y12: u64 = 0u64
+                let dy_i: u64 = 0u64
+                while dy_i < 4u64 {
+                    let row_px = (row_y0 + dy_i) * w + col_x0
+                    let ia = row_px * ch_a
+                    let ib = row_px * ch_b
+                    let dx: u64 = 0u64
+                    while dx < 4u64 {
+                        let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+                        let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+                        let ya = bt709_y_u8(ra, ga, ba).to_u64()
+                        let yb = bt709_y_u8(rb, gb, bb).to_u64()
+                        let ra6 = ra.to_u64(); let rb6 = rb.to_u64()
+                        let ga6 = ga.to_u64(); let gb6 = gb.to_u64()
+                        let ba6 = ba.to_u64(); let bb6 = bb.to_u64()
+                        r1 = r1 + ra6; r2 = r2 + rb6; rss = rss + ra6 * ra6 + rb6 * rb6; r12 = r12 + ra6 * rb6
+                        g1 = g1 + ga6; g2 = g2 + gb6; gss = gss + ga6 * ga6 + gb6 * gb6; g12 = g12 + ga6 * gb6
+                        b1 = b1 + ba6; b2 = b2 + bb6; bss = bss + ba6 * ba6 + bb6 * bb6; b12 = b12 + ba6 * bb6
+                        y1 = y1 + ya;  y2 = y2 + yb;  yss = yss + ya * ya + yb * yb;     y12 = y12 + ya * yb
+
+                        let dr = abs_diff_u8(ra, rb)
+                        let dg = abs_diff_u8(ga, gb)
+                        let db = abs_diff_u8(ba, bb)
+                        if dr > max_abs { max_abs = dr }
+                        if dg > max_abs { max_abs = dg }
+                        if db > max_abs { max_abs = db }
+                        sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+                        let dr64 = dr.to_u64()
+                        let dg64 = dg.to_u64()
+                        let db64 = db.to_u64()
+                        sse_r = sse_r + dr64 * dr64
+                        sse_g = sse_g + dg64 * dg64
+                        sse_b = sse_b + db64 * db64
+                        if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
+                            let dyl = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+                            sse_y = sse_y + dyl * dyl
+                        }
+
+                        ia = ia + ch_a
+                        ib = ib + ch_b
+                        dx = dx + 1u64
+                    }
+                    dy_i = dy_i + 1u64
+                }
+                curr_r[bx] = Block4Sums { s1: r1, s2: r2, ss: rss, s12: r12 }
+                curr_g[bx] = Block4Sums { s1: g1, s2: g2, ss: gss, s12: g12 }
+                curr_b[bx] = Block4Sums { s1: b1, s2: b2, ss: bss, s12: b12 }
+                curr_y[bx] = Block4Sums { s1: y1, s2: y2, ss: yss, s12: y12 }
+                bx = bx + 1u64
+            }
+
+            // Right remainder columns (when width % 4 != 0) for diff/PSNR accuracy
+            if aligned_w < w {
+                let dy_i: u64 = 0u64
+                while dy_i < 4u64 {
+                    let row_base = (row_y0 + dy_i) * w
+                    let x = aligned_w
+                    while x < w {
+                        let ia = (row_base + x) * ch_a
+                        let ib = (row_base + x) * ch_b
+                        let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+                        let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+                        let dr = abs_diff_u8(ra, rb)
+                        let dg = abs_diff_u8(ga, gb)
+                        let db = abs_diff_u8(ba, bb)
+                        if dr > max_abs { max_abs = dr }
+                        if dg > max_abs { max_abs = dg }
+                        if db > max_abs { max_abs = db }
+                        sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+                        let dr64 = dr.to_u64()
+                        let dg64 = dg.to_u64()
+                        let db64 = db.to_u64()
+                        sse_r = sse_r + dr64 * dr64
+                        sse_g = sse_g + dg64 * dg64
+                        sse_b = sse_b + db64 * db64
+                        if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
+                            let dyl = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+                            sse_y = sse_y + dyl * dyl
+                        }
+                        x = x + 1u64
+                    }
+                    dy_i = dy_i + 1u64
+                }
+            }
+
+            if by > 0u64 {
+                let wx: u64 = 0u64
+                while wx + 1u64 < bw {
+                    mr = mr + ssim_combine_2x2(prev_r[wx], prev_r[wx + 1u64], curr_r[wx], curr_r[wx + 1u64])
+                    mg = mg + ssim_combine_2x2(prev_g[wx], prev_g[wx + 1u64], curr_g[wx], curr_g[wx + 1u64])
+                    mb = mb + ssim_combine_2x2(prev_b[wx], prev_b[wx + 1u64], curr_b[wx], curr_b[wx + 1u64])
+                    my = my + ssim_combine_2x2(prev_y[wx], prev_y[wx + 1u64], curr_y[wx], curr_y[wx + 1u64])
+                    win_count = win_count + 1u64
+                    wx = wx + 1u64
+                }
+            }
+            let tr = move prev_r; prev_r = move curr_r; curr_r = move tr
+            let tg = move prev_g; prev_g = move curr_g; curr_g = move tg
+            let tb = move prev_b; prev_b = move curr_b; curr_b = move tb
+            let ty = move prev_y; prev_y = move curr_y; curr_y = move ty
+            by = by + 1u64
         }
 
-        i = i + 1u64
-        ia = ia + ch_a
-        ib = ib + ch_b
+        // Bottom remainder rows (when height % 4 != 0) for diff/PSNR accuracy
+        let y = aligned_h
+        while y < h {
+            let row_base = y * w
+            let x: u64 = 0u64
+            while x < w {
+                let ia = (row_base + x) * ch_a
+                let ib = (row_base + x) * ch_b
+                let ra = pa[ia]; let ga = pa[ia + 1u64]; let ba = pa[ia + 2u64]
+                let rb = pb[ib]; let gb = pb[ib + 1u64]; let bb = pb[ib + 2u64]
+                let dr = abs_diff_u8(ra, rb)
+                let dg = abs_diff_u8(ga, gb)
+                let db = abs_diff_u8(ba, bb)
+                if dr > max_abs { max_abs = dr }
+                if dg > max_abs { max_abs = dg }
+                if db > max_abs { max_abs = db }
+                sum_abs = sum_abs + dr.to_u64() + dg.to_u64() + db.to_u64()
+                let dr64 = dr.to_u64()
+                let dg64 = dg.to_u64()
+                let db64 = db.to_u64()
+                sse_r = sse_r + dr64 * dr64
+                sse_g = sse_g + dg64 * dg64
+                sse_b = sse_b + db64 * db64
+                if dr64 != 0u64 || dg64 != 0u64 || db64 != 0u64 {
+                    let dyl = bt709_y_f64(ra, ga, ba) - bt709_y_f64(rb, gb, bb)
+                    sse_y = sse_y + dyl * dyl
+                }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+
+        if win_count > 0u64 {
+            let wf = win_count.to_f64()
+            ssim_r = mr / wf
+            ssim_g = mg / wf
+            ssim_b = mb / wf
+            ssim_y = my / wf
+        }
     }
 
     let cf = count.to_f64()
@@ -644,19 +1003,14 @@ pub fn compare_images(
     let mse_b = sse_b.to_f64() / cf
     let mse = (sse_r + sse_g + sse_b).to_f64() / (cf * 3.0)
     let mse_y = sse_y / cf
-
-    let ssim_r = compute_ssim_plane(ra_p.view_of(), rb_p.view_of(), a.width, a.height)
-    let ssim_g = compute_ssim_plane(ga_p.view_of(), gb_p.view_of(), a.width, a.height)
-    let ssim_b = compute_ssim_plane(ba_p.view_of(), bb_p.view_of(), a.width, a.height)
-    let ssim_y = compute_ssim_plane(ya_p.view_of(), yb_p.view_of(), a.width, a.height)
     let ssim_all = (ssim_r + ssim_g + ssim_b) / 3.0
 
-    let blake3_a = frame_blake3_hex(a.pixels.view_of())
-    let blake3_b = frame_blake3_hex(b.pixels.view_of())
+    let blake3_a = frame_blake3_hex(pa)
+    let blake3_b = frame_blake3_hex(pb)
 
     .Some(CompareReport {
-        width: a.width,
-        height: a.height,
+        width,
+        height,
         identical: max_abs == 0u32,
         max_abs_diff: max_abs,
         mean_abs_diff: mean_abs,
@@ -676,6 +1030,29 @@ pub fn compare_images(
     })
 }
 
+/// Compare two decoded same-size images and compute all diff, PSNR, streaming SSIM, and BLAKE3 metrics.
+pub fn compare_images(
+    a: ffmpeg_blood.image_sheet.Image,
+    b: ffmpeg_blood.image_sheet.Image,
+) -> Option<CompareReport> {
+    if a.width != b.width || a.height != b.height {
+        return .None
+    }
+    let ch_a = ffmpeg_blood.image_sheet.image_channels(a)
+    let ch_b = ffmpeg_blood.image_sheet.image_channels(b)
+    compare_slices_internal(a.pixels.view_of(), b.pixels.view_of(), a.width, a.height, ch_a, ch_b)
+}
+
+/// Zero-copy comparison of two raw packed RGB8 frame slices (no byte-by-byte frame copy!).
+pub fn compare_rgb_slice(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+) -> Option<CompareReport> {
+    compare_slices_internal(a, b, width, height, 3u64, 3u64)
+}
+
 /// Compare two raw packed RGB8 frame buffers (reusable hook for multi-frame video comparison).
 pub fn compare_raw_rgb_frame(
     a: [u8],
@@ -683,21 +1060,7 @@ pub fn compare_raw_rgb_frame(
     width: u32,
     height: u32,
 ) -> Option<CompareReport> {
-    let expected = width.to_u64() * height.to_u64() * 3u64
-    if a.len() < expected || b.len() < expected {
-        return .None
-    }
-    let px_a: Vec<u8> = Vec.with_capacity(expected)
-    let px_b: Vec<u8> = Vec.with_capacity(expected)
-    let i: u64 = 0u64
-    while i < expected {
-        px_a.push(a[i])
-        px_b.push(b[i])
-        i = i + 1u64
-    }
-    let img_a = ffmpeg_blood.image_sheet.Image { width, height, has_alpha: false, pixels: px_a }
-    let img_b = ffmpeg_blood.image_sheet.Image { width, height, has_alpha: false, pixels: px_b }
-    compare_images(img_a, img_b)
+    compare_rgb_slice(a, b, width, height)
 }
 
 /// Compute MD5 + BLAKE3 hashes for a decoded image.
@@ -1014,14 +1377,11 @@ priv fn plane_sse_and_max(a: [u8], b: [u8], off: u64, len: u64) -> (u64, u32) {
     let mx: u32 = 0u32
     let i: u64 = 0u64
     while i < len {
-        let va = a[off + i]
-        let vb = b[off + i]
-        if va != vb {
-            let d = if va > vb { (va - vb).to_u32() } else { (vb - va).to_u32() }
-            if d > mx { mx = d }
-            let d64 = d.to_u64()
-            sse = sse + d64 * d64
-        }
+        let diff = a[off + i].to_i64() - b[off + i].to_i64()
+        let abs_d: u64 = (if diff < 0i64 { -diff } else { diff }).to_u64()
+        sse = sse + abs_d * abs_d
+        let d32 = abs_d.to_u32()
+        mx = if d32 > mx { d32 } else { mx }
         i = i + 1u64
     }
     (sse, mx)
