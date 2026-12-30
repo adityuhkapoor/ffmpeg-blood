@@ -287,9 +287,9 @@ priv fn run_ffprobe_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fast
     if parsed.query is .Some(query) {
         if query.show_packets || query.show_frames {
             let inspected_pkt = if query.show_frames {
-                ffmpeg_blood.probe_native.inspect_mp4_frames_with_reason(query.path, query.select_stream)
+                ffmpeg_blood.probe_native.inspect_mp4_frames_filtered_with_reason(query.path, query.select_stream, query.skip_frame_nokey)
             } else {
-                ffmpeg_blood.probe_native.inspect_mp4_packets_with_reason(query.path, query.select_stream)
+                ffmpeg_blood.probe_native.inspect_mp4_packets_filtered_with_reason(query.path, query.select_stream, query.skip_frame_nokey)
             }
             fallback_reason = inspected_pkt.1
             if inspected_pkt.0 is .Some(pair) {
@@ -466,6 +466,15 @@ priv fn run_ffmpeg_mode(args: Vec<str>, trace: bool, passthrough: bool, no_fastp
             while ti < args.len() {
                 rest.push(args[ti].clone())
                 ti = ti + 1u64
+            }
+            return ffmpeg_blood.transcode_native.run_mobile_video_cli(rest)
+        }
+        if cmd0 == "hls" {
+            let rest: Vec<str> = ["--adaptive"]
+            let hi: u64 = 1u64
+            while hi < args.len() {
+                rest.push(args[hi].clone())
+                hi = hi + 1u64
             }
             return ffmpeg_blood.transcode_native.run_mobile_video_cli(rest)
         }

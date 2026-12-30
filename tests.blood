@@ -580,7 +580,7 @@ test "probe_native supports JPEG, WebP, GIF, FLAC, MP3, OGG and exact fallback r
     assert r_of.query.is_none() && r_of.fallback_reason == "unsupported_of"
 
     let r_flag = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(
-        ["-v", "error", "-skip_frame", "nokey", "-show_frames", "a.mp4"],
+        ["-v", "error", "-skip_frame", "bidir", "-show_frames", "a.mp4"],
     )
     assert r_flag.query.is_none() && r_flag.fallback_reason == "unsupported_flag"
 
@@ -3671,5 +3671,243 @@ test "transcode_native end-to-end VideoToolbox transcode faststart bt709 and met
         let _ = ffmpeg_blood.mp4_faststart.remove_quiet(src)
         let _ = ffmpeg_blood.mp4_faststart.remove_quiet(out_hevc)
         let _ = ffmpeg_blood.mp4_faststart.remove_quiet(out_h264)
+    }
+}
+
+test "mp4_faststart: co64 positive overflow check returns false" {
+    // Minimal moov containing co64 with offset u64::MAX - 4
+    let buf = std.bytes.Bytes.new()
+    // co64 box: size=24, tag="co64", ver+flags=0, count=1, entry=u64::MAX - 4
+    buf.push_u32_be(24u32)
+    buf.push_str("co64")
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(1u32)
+    buf.push_u64_be(18446744073709551611u64)
+
+    let len = buf.len()
+    let slice = buf.slice_mut(0u64, len)
+    assert !ffmpeg_blood.mp4_faststart.patch_moov_offsets(mut slice, 0u64, len, 10i64)
+    // Smaller delta that does not overflow must succeed
+    assert ffmpeg_blood.mp4_faststart.patch_moov_offsets(mut slice, 0u64, len, 4i64)
+    assert ffmpeg_blood.mp4_faststart.read_u64_be(buf.view_of(), 16u64) == 18446744073709551615u64
+}
+
+test "mp4_faststart: multi-mdat split around moov is refused safely" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/fb_test_split_mdat"
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let in_p = "${dir}/split.mp4"
+        let out_p = "${dir}/out.mp4"
+
+        let b = std.bytes.Bytes.new()
+        // ftyp (16 bytes)
+        b.push_u32_be(16u32); b.push_str("ftyp"); b.push_str("isom"); b.push_u32_be(0u32)
+        // mdat #1 (12 bytes)
+        b.push_u32_be(12u32); b.push_str("mdat"); b.push_u32_be(0u32)
+        // moov (8 bytes)
+        b.push_u32_be(8u32); b.push_str("moov")
+        // mdat #2 AFTER moov (12 bytes) — split-mdat!
+        b.push_u32_be(12u32); b.push_str("mdat"); b.push_u32_be(1u32)
+
+        let wrote = try { std.sys.Fs.write_atomic(in_p, b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        assert !ffmpeg_blood.mp4_faststart.run_faststart_remux(in_p, out_p, true)
+
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(in_p)
+        let _ = ffmpeg_blood.mp4_faststart.remove_quiet(out_p)
+    }
+}
+
+test "video_metrics: streaming 4x4 SSIM matches reference plane SSIM identically" {
+    // Use non-multiple-of-4 dimensions (37x29) to exercise both 4x4 blocks AND remainder edges!
+    let w: u32 = 37u32
+    let h: u32 = 29u32
+    let count = w.to_u64() * h.to_u64()
+    let pa: Vec<u8> = Vec.with_capacity(count * 3u64)
+    let pb: Vec<u8> = Vec.with_capacity(count * 3u64)
+    let ra_p: Vec<u8> = Vec.with_capacity(count)
+    let ga_p: Vec<u8> = Vec.with_capacity(count)
+    let ba_p: Vec<u8> = Vec.with_capacity(count)
+    let rb_p: Vec<u8> = Vec.with_capacity(count)
+    let gb_p: Vec<u8> = Vec.with_capacity(count)
+    let bb_p: Vec<u8> = Vec.with_capacity(count)
+
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let r1 = ((x * 7u32 + y * 3u32) & 255u32).to_u8()
+            let g1 = ((x * 5u32 + y * 11u32) & 255u32).to_u8()
+            let b1 = (((x ^ y) * 13u32) & 255u32).to_u8()
+            let r2 = ((r1.to_u32() + ((x + y) & 7u32)) & 255u32).to_u8()
+            let g2 = ((g1.to_u32() + ((x * 2u32 + y) & 5u32)) & 255u32).to_u8()
+            let b2 = ((b1.to_u32() + ((x ^ (y + 1u32)) & 9u32)) & 255u32).to_u8()
+            pa.push(r1); pa.push(g1); pa.push(b1)
+            pb.push(r2); pb.push(g2); pb.push(b2)
+            ra_p.push(r1); ga_p.push(g1); ba_p.push(b1)
+            rb_p.push(r2); gb_p.push(g2); bb_p.push(b2)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+
+    let ref_r = ffmpeg_blood.video_metrics.compute_ssim_plane(ra_p.view_of(), rb_p.view_of(), w, h)
+    let ref_g = ffmpeg_blood.video_metrics.compute_ssim_plane(ga_p.view_of(), gb_p.view_of(), w, h)
+    let ref_b = ffmpeg_blood.video_metrics.compute_ssim_plane(ba_p.view_of(), bb_p.view_of(), w, h)
+    let ref_all = (ref_r + ref_g + ref_b) / 3.0
+
+    // Zero-copy slice API must match reference exactly!
+    let .Some(srep) = ffmpeg_blood.video_metrics.compare_rgb_slice(pa.view_of(), pb.view_of(), w, h) else {
+        assert false; return
+    }
+    assert srep.ssim_r == ref_r
+    assert srep.ssim_g == ref_g
+    assert srep.ssim_b == ref_b
+    assert srep.ssim_all == ref_all
+
+    // Streaming compute_ssim_rgb must also match reference exactly!
+    let img_a = ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: false, pixels: pa }
+    let img_b = ffmpeg_blood.image_sheet.Image { width: w, height: h, has_alpha: false, pixels: pb }
+    let .Some(st) = ffmpeg_blood.video_metrics.compute_ssim_rgb(img_a, img_b) else {
+        assert false; return
+    }
+    assert st.ssim_r == ref_r
+    assert st.ssim_g == ref_g
+    assert st.ssim_b == ref_b
+    assert st.ssim_y == srep.ssim_y
+
+    // compare_images must agree with compare_rgb_slice exactly!
+    let .Some(irep) = ffmpeg_blood.video_metrics.compare_images(img_a, img_b) else {
+        assert false; return
+    }
+    assert irep.ssim_all == srep.ssim_all
+    assert irep.psnr_rgb == srep.psnr_rgb
+    assert irep.max_abs_diff == srep.max_abs_diff
+}
+
+test "probe_native: -skip_frame nokey parses and matches filtered RLE keyframes" {
+    let args: Vec<str> = [
+        "-v", "error",
+        "-skip_frame", "nokey",
+        "-select_streams", "v:0",
+        "-show_entries", "frame=pts_time",
+        "-of", "csv=p=0",
+        "sample.mp4",
+    ]
+    let parsed = ffmpeg_blood.probe_native.parse_ffprobe_args_with_reason(args)
+    let .Some(q) = parsed.query else { assert false; return }
+    assert q.skip_frame_nokey
+    assert q.show_frames
+    assert q.path == "sample.mp4"
+
+    provide { std.sys.Host, ffmpeg_blood.media_cli.MacMedia } {
+        if ffmpeg_blood.media_cli.MacMedia.available() != 0i32 {
+            let png = "/tmp/fb_test_nokey_src.png"
+            let mp4 = "/tmp/fb_test_nokey_src.mp4"
+            let px: Vec<u8> = []
+            let k: u64 = 0u64
+            while k < 64u64 * 64u64 {
+                px.push(120u8); px.push(180u8); px.push(240u8); px.push(255u8)
+                k = k + 1u64
+            }
+            let img = ffmpeg_blood.image_sheet.Image { width: 64u32, height: 64u32, has_alpha: true, pixels: px }
+            assert ffmpeg_blood.image_sheet.write_image_file(png, img, true, .None)
+            let frames: i32 = 0i32; let dur_s: f64 = 0.0; let eb = std.bytes.Bytes.zeroed(256u64)
+            let rc = ffmpeg_blood.media_cli.MacMedia.stitch_mp4(png, mp4, 30.0, 1.0, 64i32, 64i32, mut frames, mut dur_s, mut eb.slice_mut(0u64, 256u64))
+            assert rc == 0i32
+
+            let all_res = ffmpeg_blood.probe_native.inspect_mp4_packets_filtered_with_reason(mp4, .Some("v:0"), false)
+            let key_res = ffmpeg_blood.probe_native.inspect_mp4_packets_filtered_with_reason(mp4, .Some("v:0"), true)
+            let .Some(all_pair) = all_res.0 else { assert false; return }
+            let .Some(key_pair) = key_res.0 else { assert false; return }
+            let expected_keys: u64 = 0u64
+            for p in all_pair.1 {
+                if p.is_key { expected_keys = expected_keys + 1u64 }
+            }
+            assert key_pair.1.len() == expected_keys
+            assert expected_keys >= 1u64
+            for kp in key_pair.1 {
+                assert kp.is_key
+            }
+
+            let _ = ffmpeg_blood.mp4_faststart.remove_quiet(png)
+            let _ = ffmpeg_blood.mp4_faststart.remove_quiet(mp4)
+        }
+    }
+}
+
+test "adaptive_hls: pure-Blood HLS v7 CMAF packaging and --adaptive CLI parsing" {
+    let parsed = ffmpeg_blood.transcode_native.parse_mobile_video_args([
+        "--adaptive", "--byte-range", "--seg-seconds", "3", "--out", "/tmp/hls_out", "clip.mp4",
+    ])
+    let .Ok(opts) = parsed else { assert false; return }
+    assert opts.adaptive
+    assert opts.byte_range
+    assert opts.seg_seconds == 3u64
+    assert opts.out_path == "/tmp/hls_out"
+
+    let ladder_4k = ffmpeg_blood.transcode_native.adaptive_ladder_specs(3840u32, 2160u32, .None)
+    assert ladder_4k.len() == 3u64
+    assert ladder_4k[0u64].0 == "2k60"
+    assert ladder_4k[1u64].0 == "1080p60"
+    assert ladder_4k[2u64].0 == "720p60"
+    assert ladder_4k[0u64].1.codec == ffmpeg_blood.transcode_native.CodecChoice.Hevc
+    assert ladder_4k[2u64].1.codec == ffmpeg_blood.transcode_native.CodecChoice.H264
+
+    let ladder_720 = ffmpeg_blood.transcode_native.adaptive_ladder_specs(1280u32, 720u32, .None)
+    assert ladder_720.len() == 1u64
+    assert ladder_720[0u64].0 == "720p60"
+
+    provide { std.sys.Host, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode } {
+        if ffmpeg_blood.media_cli.MacMedia.available() != 0i32 {
+            let png = "/tmp/fb_test_hls_src.png"
+            let src = "/tmp/fb_test_hls_src.mp4"
+            let hls_dir = "/tmp/fb_test_hls_out"
+            let hls_br_dir = "/tmp/fb_test_hls_br_out"
+            let px: Vec<u8> = []
+            let y: u32 = 0u32
+            while y < 180u32 {
+                let x: u32 = 0u32
+                while x < 320u32 {
+                    px.push(((x * 255u32) / 320u32).to_u8())
+                    px.push(((y * 255u32) / 180u32).to_u8())
+                    px.push(128u8); px.push(255u8)
+                    x = x + 1u32
+                }
+                y = y + 1u32
+            }
+            let img = ffmpeg_blood.image_sheet.Image { width: 320u32, height: 180u32, has_alpha: true, pixels: px }
+            assert ffmpeg_blood.image_sheet.write_image_file(png, img, true, .None)
+            let frames: i32 = 0i32; let dur_s: f64 = 0.0; let eb = std.bytes.Bytes.zeroed(256u64)
+            let rc = ffmpeg_blood.media_cli.MacMedia.stitch_mp4(png, src, 30.0, 1.0, 320i32, 180i32, mut frames, mut dur_s, mut eb.slice_mut(0u64, 256u64))
+            assert rc == 0i32
+
+            // End-to-end adaptive HLS v7 CMAF transcode + package (.m4s mode)
+            let rc_hls = ffmpeg_blood.transcode_native.transcode_adaptive_hls(src, hls_dir, 2u64, false, true, .None, true)
+            assert rc_hls == 0i32
+            let master_b = try { std.sys.Fs.read_regular_bounded("${hls_dir}/master.m3u8", 65536u64)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+            let master_s = std.text.from_utf8_lossy(master_b.view_of())
+            assert master_s.contains("#EXT-X-VERSION:7")
+            assert master_s.contains("#EXT-X-INDEPENDENT-SEGMENTS")
+            assert master_s.contains("CODECS=\"avc1.")
+            assert master_s.contains("720p60/index.m3u8")
+
+            let idx_b = try { std.sys.Fs.read_regular_bounded("${hls_dir}/720p60/index.m3u8", 65536u64)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+            let idx_s = std.text.from_utf8_lossy(idx_b.view_of())
+            assert idx_s.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+            assert idx_s.contains("seg_0000.m4s")
+            assert idx_s.contains("#EXT-X-ENDLIST")
+
+            // Byte-range packaging mode on existing MP4
+            let rc_br = ffmpeg_blood.transcode_native.package_existing_to_hls([src.clone()], hls_br_dir, 2u64, true, true)
+            assert rc_br == 0i32
+            let idx_br_b = try { std.sys.Fs.read_regular_bounded("${hls_br_dir}/fb_test_hls_src/index.m3u8", 65536u64)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+            let idx_br_s = std.text.from_utf8_lossy(idx_br_b.view_of())
+            assert idx_br_s.contains("#EXT-X-MAP:URI=\"stream.mp4\",BYTERANGE=")
+            assert idx_br_s.contains("#EXT-X-BYTERANGE:")
+
+            let _ = ffmpeg_blood.mp4_faststart.remove_quiet(png)
+            let _ = ffmpeg_blood.mp4_faststart.remove_quiet(src)
+        }
     }
 }

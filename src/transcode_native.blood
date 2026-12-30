@@ -48,6 +48,10 @@ pub struct CliOptions {
     pub check_only: bool,
     pub metrics: bool,
     pub json: bool,
+    pub adaptive: bool,
+    pub package_only: bool,
+    pub byte_range: bool,
+    pub seg_seconds: u64,
 }
 
 pub enum CliParseResult {
@@ -397,6 +401,10 @@ pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
     let check_only = false
     let metrics = false
     let json = false
+    let adaptive = false
+    let package_only = false
+    let byte_range = false
+    let seg_seconds: u64 = 2u64
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -433,6 +441,22 @@ pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
             }
             i = i + 1u64
             suffix = args[i].clone()
+        } else if a == "--seg-seconds" {
+            if i + 1u64 >= args.len() {
+                return CliParseResult.Err("--seg-seconds requires a positive integer")
+            }
+            i = i + 1u64
+            let parsed = try {
+                std.num.parse_u64(args[i].trim())?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return CliParseResult.Err("invalid --seg-seconds value '${args[i]}'")
+                }
+            }
+            if parsed == 0u64 {
+                return CliParseResult.Err("--seg-seconds must be >= 1")
+            }
+            seg_seconds = parsed
         } else if a == "--force" || a == "-f" {
             force = true
         } else if a == "--in-place" {
@@ -443,6 +467,13 @@ pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
             metrics = true
         } else if a == "--json" {
             json = true
+        } else if a == "--adaptive" {
+            adaptive = true
+        } else if a == "--package-only" {
+            package_only = true
+            adaptive = true
+        } else if a == "--byte-range" {
+            byte_range = true
         } else if a.starts_with("-") {
             return CliParseResult.Err("unknown option: ${a}")
         } else {
@@ -454,10 +485,10 @@ pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
     if inputs.is_empty() {
         return CliParseResult.Err("at least one video file or directory is required (try --help)")
     }
-    if !out_path.is_empty() && (inputs.len() != 1u64 || in_place) {
-        return CliParseResult.Err("--out requires exactly one input file and cannot be used with --in-place")
+    if !out_path.is_empty() && !adaptive && (inputs.len() != 1u64 || in_place) {
+        return CliParseResult.Err("--out requires exactly one input file (unless --adaptive) and cannot be used with --in-place")
     }
-    if !out_path.is_empty() && preset == Preset.Auto {
+    if !out_path.is_empty() && !adaptive && preset == Preset.Auto {
         return CliParseResult.Err("--out cannot be combined with --preset auto (produces both -2k.mp4 and -mobile.mp4)")
     }
     if suffix.is_empty() {
@@ -475,6 +506,10 @@ pub fn parse_mobile_video_args(args: Vec<str>) -> CliParseResult {
         check_only,
         metrics,
         json,
+        adaptive,
+        package_only,
+        byte_range,
+        seg_seconds,
     })
 }
 
@@ -493,6 +528,12 @@ pub fn print_mobile_video_help() needs { std.sys.Stdio } {
     println_out("  60fps                     1080p60 H.264 High ~3.8 Mbps")
     println_out("  cell, ultra               720p30 HEVC hvc1 ~850 kbps")
     println_out("  auto                      Generate both <stem>-2k.mp4 and <stem>-mobile.mp4")
+    println_out("")
+    println_out("Adaptive HLS v7 / CMAF options:")
+    println_out("  --adaptive        Encode 2k60 HEVC + 1080p60 HEVC + 720p60 H.264 ladder + master.m3u8")
+    println_out("  --package-only    Package existing MP4(s) into HLS v7 CMAF without re-encoding")
+    println_out("  --byte-range      Emit single stream.mp4 + #EXT-X-BYTERANGE per variant")
+    println_out("  --seg-seconds <n> Target segment duration in seconds (default: 2)")
     println_out("")
     println_out("Options:")
     println_out("  --preset <name>   Encoding preset (default: iphone)")
@@ -876,6 +917,170 @@ priv fn audit_one(path: str, spec: PresetSpec, json: bool) -> bool
     ready
 }
 
+pub fn adaptive_ladder_specs(src_w: u32, src_h: u32, codec_override: Option<CodecChoice>) -> Vec<(str, PresetSpec)> {
+    let long_edge = if src_w >= src_h { src_w } else { src_h }
+    let rungs: Vec<(str, PresetSpec)> = []
+    if long_edge >= 2200u32 {
+        rungs.push(("2k60", resolve_spec(Preset.TwoK, codec_override)))
+    }
+    if long_edge >= 1600u32 {
+        rungs.push(("1080p60", resolve_spec(Preset.Hd1080p, codec_override)))
+    }
+    let fb_codec = codec_override ?? CodecChoice.H264
+    let is_h264 = fb_codec == CodecChoice.H264
+    rungs.push((
+        "720p60",
+        PresetSpec {
+            preset: Preset.Fps60,
+            codec: fb_codec,
+            max_long: 1280u32,
+            max_short: 720u32,
+            max_fps: 60u32,
+            avg_bitrate_bps: if is_h264 { 3200000i32 } else { 2400000i32 },
+            max_bitrate_bps: if is_h264 { 4200000i32 } else { 3200000i32 },
+            quality: 0.70,
+            gop_seconds: 2i32,
+            audio_bitrate_bps: 96000i32,
+        },
+    ))
+    rungs
+}
+
+priv fn base_filename(path: str) -> str {
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_sep >= 0i64 && (last_sep.to_u64() + 1u64) < path.len() {
+        path[(last_sep.to_u64() + 1u64)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn package_existing_to_hls(
+    inputs: Vec<str>,
+    out_dir: str,
+    seg_seconds: u64,
+    byte_range: bool,
+    json: bool,
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("hls: at least one MP4 input is required")
+        return 1i32
+    }
+    let eff_dir = if out_dir.is_empty() { "${stem_without_ext(inputs[0u64])}-hls" } else { out_dir.clone() }
+    let pack_opts = ffmpeg_blood.adaptive_hls.PackOptions {
+        target_seg_us: (if seg_seconds == 0u64 { 2u64 } else { seg_seconds }) * 1000000u64,
+        byte_range,
+    }
+    let t0 = std.sys.Clock.now()
+    let variants: Vec<ffmpeg_blood.adaptive_hls.VariantResult> = []
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let inp = inputs[i]
+        let vname = stem_without_ext(base_filename(inp))
+        if vname.is_empty() { vname = "v${i}" }
+        let vdir = "${eff_dir}/${vname}"
+        let .Some(vr) = ffmpeg_blood.adaptive_hls.package_mp4_to_dir(inp, vname, vdir, pack_opts) else {
+            std.sys.Stdio.eprintln("hls: failed to package ${inp}")
+            return 1i32
+        }
+        variants.push(move vr)
+        i = i + 1u64
+    }
+    let .Some(master_path) = ffmpeg_blood.adaptive_hls.write_master_playlist(eff_dir, variants.view_of()) else {
+        std.sys.Stdio.eprintln("hls: failed to write master.m3u8 in ${eff_dir}")
+        return 1i32
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if json {
+        println_out("{\"ok\":true,\"mode\":\"adaptive-package\",\"master\":${std.json.encode(master_path)},\"variants\":${variants.len()},\"byte_range\":${byte_range},\"elapsed_ms\":${fmt_f64_2(elapsed_ms)}}")
+    } else {
+        println_out("OK ${master_path} (${variants.len()} variant(s), ${fmt_f64_2(elapsed_ms)}ms)")
+        let vi: u64 = 0u64
+        while vi < variants.len() {
+            let v = variants[vi]
+            println_out("  ${v.name}: ${v.width}x${v.height}@${ffmpeg_blood.adaptive_hls.fmt_fps_3dp(v.fps_num, v.fps_den)} ${v.codecs} avg=${v.avg_bandwidth_bps / 1000u64}kbps peak=${v.peak_bandwidth_bps / 1000u64}kbps ${v.segment_count} seg(s) ${v.total_bytes}B")
+            vi = vi + 1u64
+        }
+    }
+    0i32
+}
+
+pub fn transcode_adaptive_hls(
+    input_path: str,
+    out_dir: str,
+    seg_seconds: u64,
+    byte_range: bool,
+    force: bool,
+    codec_override: Option<CodecChoice>,
+    json: bool,
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode } {
+    let (src_w, src_h, _src_fps, _src_bytes, _src_dur, src_has_audio, _src_tag) = probe_source_dims_fps(input_path)
+    if src_w == 0u32 || src_h == 0u32 {
+        std.sys.Stdio.eprintln("hls: failed to probe source dimensions: ${input_path}")
+        return 1i32
+    }
+    let eff_dir = if out_dir.is_empty() { "${stem_without_ext(input_path)}-hls" } else { out_dir.clone() }
+    let tmp_dir = "${eff_dir}/.renditions"
+    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("hls: failed to create ${tmp_dir}")
+            return 1i32
+        }
+    }
+
+    let rungs = adaptive_ladder_specs(src_w, src_h, codec_override)
+    let pack_opts = ffmpeg_blood.adaptive_hls.PackOptions {
+        target_seg_us: (if seg_seconds == 0u64 { 2u64 } else { seg_seconds }) * 1000000u64,
+        byte_range,
+    }
+    let t0 = std.sys.Clock.now()
+    let variants: Vec<ffmpeg_blood.adaptive_hls.VariantResult> = []
+    let ri: u64 = 0u64
+    while ri < rungs.len() {
+        let pair = rungs[ri]
+        let rname = pair.0
+        let spec = pair.1
+        let mp4_path = "${tmp_dir}/${rname}.mp4"
+        let outcome = transcode_single(input_path, mp4_path, spec, force, false, src_has_audio)
+        if !outcome.ok {
+            std.sys.Stdio.eprintln("hls: failed to encode rung ${rname}: ${outcome.error}")
+            return 1i32
+        }
+        let vdir = "${eff_dir}/${rname}"
+        let .Some(vr) = ffmpeg_blood.adaptive_hls.package_mp4_to_dir(mp4_path, rname, vdir, pack_opts) else {
+            std.sys.Stdio.eprintln("hls: failed to package rung ${rname}")
+            return 1i32
+        }
+        variants.push(move vr)
+        ri = ri + 1u64
+    }
+    let .Some(master_path) = ffmpeg_blood.adaptive_hls.write_master_playlist(eff_dir, variants.view_of()) else {
+        std.sys.Stdio.eprintln("hls: failed to write master.m3u8 in ${eff_dir}")
+        return 1i32
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+    if json {
+        println_out("{\"ok\":true,\"mode\":\"adaptive\",\"master\":${std.json.encode(master_path)},\"variants\":${variants.len()},\"byte_range\":${byte_range},\"elapsed_ms\":${fmt_f64_2(elapsed_ms)}}")
+    } else {
+        println_out("OK ${master_path} (${variants.len()} rung(s), ${fmt_f64_2(elapsed_ms)}ms)")
+        let vi: u64 = 0u64
+        while vi < variants.len() {
+            let v = variants[vi]
+            println_out("  ${v.name}: ${v.width}x${v.height}@${ffmpeg_blood.adaptive_hls.fmt_fps_3dp(v.fps_num, v.fps_den)} ${v.codecs} avg=${v.avg_bandwidth_bps / 1000u64}kbps peak=${v.peak_bandwidth_bps / 1000u64}kbps ${v.segment_count} seg(s) ${v.total_bytes}B")
+            vi = vi + 1u64
+        }
+    }
+    0i32
+}
+
 pub fn run_mobile_video_cli(args: Vec<str>) -> i32
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ffmpeg_blood.media_cli.MacMedia, ffmpeg_blood.video_frames.VtDecode }
 {
@@ -891,10 +1096,23 @@ pub fn run_mobile_video_cli(args: Vec<str>) -> i32
         CliParseResult.Ok(o) => o,
     }
 
+    if opts.package_only {
+        return package_existing_to_hls(opts.inputs, opts.out_path, opts.seg_seconds, opts.byte_range, opts.json)
+    }
+
     let files = collect_video_inputs(opts.inputs, opts.suffix)
     if files.is_empty() {
         std.sys.Stdio.eprintln("mobile-video: no video files found")
         return 1i32
+    }
+
+    if opts.adaptive {
+        let any_failed = false
+        for f in files {
+            let rc = transcode_adaptive_hls(f, opts.out_path, opts.seg_seconds, opts.byte_range, opts.force, opts.codec_override, opts.json)
+            if rc != 0i32 { any_failed = true }
+        }
+        return if any_failed { 1i32 } else { 0i32 }
     }
 
     if opts.check_only {
